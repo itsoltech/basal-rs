@@ -632,6 +632,24 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             }
             _ => {}
         }
+        if m.model_options.gemma_host_layers.unwrap_or(0) > 0 {
+            let check = || -> Result<()> {
+                anyhow::ensure!(placement.split().is_none(), "gemma_host_layers is incompatible with layer_split");
+                if let Some(dir) = model_dir.as_deref() {
+                    let two_way = basal_core::manifest::TwoWay::load(dir)?.is_some();
+                    m.model_options.check_host_layers(&architecture(dir)?, two_way)?;
+                }
+                Ok(())
+            };
+            if let Err(e) = check() {
+                r.fail(
+                    "models",
+                    format!("{}: {e:#}", config::describe(m)),
+                    "remove gemma_host_layers or select a valid layer count for a two-way Gemma model on one device",
+                );
+                continue;
+            }
+        }
         let checkpoint = bytes;
         if quantization != basal_gpu::Quantization::None {
             bytes = quantized_bytes(r, m, model_dir.as_deref(), bytes, quantization);

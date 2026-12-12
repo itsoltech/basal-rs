@@ -494,7 +494,10 @@ impl DispatchRule {
                 if o.mode == InferenceMode::Balanced {
                     return Err(PlanError::Inference(InferenceConfigError::UnsupportedBalanced));
                 }
+                // A padded two-way batch carries a device-local mask. Only
+                // activations cross stage boundaries in a split.
                 let ops = if BackendKind::gemma() == BackendKind::Cuda
+                    && gpus.stages() == 1
                     && o.kernels == Kernels::Fused
                     && o.mode == InferenceMode::Auto
                     && o.reproducibility != Reproducibility::Pinned

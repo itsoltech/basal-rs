@@ -56,7 +56,7 @@ impl TokenCheck {
         for (k, (x, y)) in ao.iter().zip(&bo).enumerate() {
             self.orders += 1;
             // Older reference exports have no mask metadata.
-            if x["two_way"].is_boolean() && y["two_way"].is_boolean() && x["two_way"] != y["two_way"] {
+            if x.get("two_way").is_some() && (!x["two_way"].is_boolean() || x["two_way"] != y["two_way"]) {
                 diffs.push(format!("order {k}: two_way"));
             }
             for field in ["prompt", "input_ids", "letter_ids", "perm"] {

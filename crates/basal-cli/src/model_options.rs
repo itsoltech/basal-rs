@@ -83,6 +83,22 @@ pub(crate) struct ModelOptions {
 }
 
 impl ModelOptions {
+    pub(crate) fn check_host_layers(
+        &self,
+        config: &basal_core::architecture::Architecture,
+        two_way: bool,
+    ) -> Result<()> {
+        if let Some(layers) = self.gemma_host_layers.filter(|&n| n > 0) {
+            ensure!(
+                matches!(config, basal_core::architecture::Architecture::Gemma4(_))
+                    && two_way
+                    && layers <= config.num_layers(),
+                "gemma_host_layers needs a two-way Gemma checkpoint and cannot exceed its layer count"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_set(&self) -> bool {
         self.gemma_host_layers.is_some()
             || self.early_exit.is_some()
@@ -422,14 +438,7 @@ impl ModelOptions {
             },
         )
         .context("loading model prompt and calibration settings")?;
-        if let Some(layers) = self.gemma_host_layers.filter(|&n| n > 0) {
-            ensure!(
-                matches!(manifest.config, basal_core::architecture::Architecture::Gemma4(_))
-                    && manifest.two_way.is_some()
-                    && layers <= manifest.config.num_layers(),
-                "gemma_host_layers needs a two-way Gemma checkpoint and cannot exceed its layer count"
-            );
-        }
+        self.check_host_layers(&manifest.config, manifest.two_way.is_some())?;
         // Local log: unlike the metadata, it may name the fitted and served identities.
         let provenance = &manifest.calibration_provenance;
         if let Some(warning) = &manifest.calibration_unvalidated {

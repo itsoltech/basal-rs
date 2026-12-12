@@ -97,6 +97,8 @@ pub struct GemmPin {
 pub enum PlanFeature {
     /// The first stage computes Gemma attention products in FP16.
     F16AttentionProducts,
+    /// The two-way Gemma profile can batch short rows without a table.
+    BatchedGemma,
 }
 
 /// How the main lane of `basal serve` collects requests.
@@ -123,6 +125,11 @@ impl SchedulingPolicy {
         match self {
             Self::CoalesceReturning { requires: PlanFeature::F16AttentionProducts, .. }
                 if plan.first_stage_attention_products() == Some(AttentionProducts::F16) =>
+            {
+                self
+            }
+            Self::CoalesceReturning { requires: PlanFeature::BatchedGemma, .. }
+                if plan.gemm().fallback == basal_gpu::GemmFallback::Batched =>
             {
                 self
             }
@@ -374,8 +381,16 @@ static LLAMA_GENERIC: Profile = llama("llama-generic.v1", LLAMA_V1, GEMM_ANY_V1)
 /// Profile of a Gemma model without a dedicated profile: BF16 `auto`, FP32 attention products.
 static GEMMA_GENERIC: Profile = gemma("gemma-generic.v1", GEMMA_V1, GEMM_ANY_V1, SchedulingPolicy::Immediate);
 
-static GEMMA_TWO_WAY: Profile =
-    gemma("gemma-two-way.v1", DispatchRule::GemmaTwoWayV1, GEMM_ANY_V1, SchedulingPolicy::Immediate);
+static GEMMA_TWO_WAY: Profile = gemma(
+    "gemma-two-way.v1",
+    DispatchRule::GemmaTwoWayV1,
+    GEMM_ANY_V1,
+    SchedulingPolicy::CoalesceReturning {
+        window: Duration::from_millis(1),
+        idle: Duration::from_millis(50),
+        requires: PlanFeature::BatchedGemma,
+    },
+);
 
 static OMNI_PICO: Profile = Profile {
     id: "basal-omni-pico.v4",

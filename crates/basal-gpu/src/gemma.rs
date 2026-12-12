@@ -280,8 +280,9 @@ impl GemmaBackend {
         let host = |name: &str, shape: &[usize]| -> Result<Tensor> {
             crate::check(&st, name, shape)?;
             let view = st.get(name)?;
-            let weight = Tensor::from_raw_buffer(view.data(), DType::BF16, shape, &Device::Cpu)?;
-            Ok(weight.to_dtype(precision.storage())?)
+            // Keep host weights in their published format. The GPU casts only
+            // selected PLE rows and active projections to the compute dtype.
+            Ok(Tensor::from_raw_buffer(view.data(), DType::BF16, shape, &Device::Cpu)?)
         };
         let root = if cfg.text_only { "model" } else { "model.language_model" };
         let h = cfg.hidden;
@@ -640,11 +641,15 @@ impl GemmaBackend {
         let gate = self.project(input, &layer.gate, adapters.map(|a| &a.gate))?;
         let up = self.project(input, &layer.up, adapters.map(|a| &a.up))?;
         let down = adapters.map(|a| &a.down);
+        self.project(&self.gelu_mul(&gate, &up)?, &layer.down, down)
+    }
+
+    fn gelu_mul(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
         if self.optimized {
-            return self.project(&crate::gemma_ops::gelu_mul(&gate, &up, self.two_way.is_some())?, &layer.down, down);
+            return Ok(crate::gemma_ops::gelu_mul(gate, up, self.two_way.is_some())?);
         }
-        self.project(&(self.gelu(&gate)? * up)?, &layer.down, down)
+        Ok((self.gelu(gate)? * up)?)
     }
 
     /// An invariant table takes precedence. The adaptive two-way CUDA profile also
@@ -1256,7 +1261,10 @@ impl GemmaBackend {
             }
             x = (x + self.decoder_norm(&mlp, Some(&l.post_mlp_norm), self.cfg.rms_eps)?)?;
             if let (Some(ple), Some(gate), Some(proj), Some(w)) = (ple, &l.ple_gate, &l.ple_projection, &l.ple_norm) {
-                let signal = (self.gelu(&self.linear(&x, gate)?)? * ple.narrow(2, i, 1)?.squeeze(2)?)?;
+                let gate = self.linear(&x, gate)?;
+                let up = ple.narrow(2, i, 1)?.squeeze(2)?;
+                let signal =
+                    if self.two_way.is_some() { self.gelu_mul(&gate, &up)? } else { (self.gelu(&gate)? * up)? };
                 x = (x + self.decoder_norm(&self.linear(&signal, proj)?, Some(w), self.cfg.rms_eps)?)?;
             }
             x = self.layer_scale(&x, &l.scalar)?;
