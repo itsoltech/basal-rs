@@ -7,20 +7,16 @@ import struct
 
 
 def project(a):
+    if a is None:
+        return None
+    if "error" in a and "type" not in a:
+        return {"error": a["error"], "code": a["code"], "decision_rules_code": a.get("decision_rules_code")}
     kind = a["type"]
-    if kind == "classify":
-        keys = ['labels','set_confidence'] if a.get('labels') is not None else ['label','top_label','confidence','automated']
-        return {"type":kind,"experimental":a['experimental'],"scores":a['scores'],**{k:a[k] for k in keys}}
-    if kind == 'extract':
-        # Typed DTOs represent absent optional wire fields as null. Require the common fields;
-        # normalize only optional diagnostics, preserving their values when present.
-        fields = {name: {**{key:field[key] for key in ('value','confidence','source','calibration')},
-                         **{key:field.get(key) for key in ('probabilities','present_probability','line_probability','span_probability','text','start','end','error')}}
-                  for name,field in a['fields'].items()}
-        return {'type':kind,'experimental':a['experimental'],'data':a['data'],'fields':fields}
-    if kind in ('verify','compress'):
-        keys={'verify':['claims','all_supported','not_supported'], 'compress':['compressed','kept','units','unit','original_chars','compressed_chars','ratio']}[kind]
-        return {"type":kind,"experimental":a['experimental'],**{k:a[k] for k in keys}}
+    if kind == "rank":
+        ranking = [{"key": entry["key"], "score": entry["score"],
+                    "choice": entry.get("choice"), "yes": entry.get("yes")} for entry in a["ranking"]]
+        return {"type": kind, "experimental": a["experimental"], "top": a["top"],
+                "candidates": a["candidates"], "requests": a["requests"], "ranking": ranking}
     common = {"type": kind, "probabilities": a["probabilities"]}
     if kind in ("choice", "noul", "score", "act"):
         common["confidence"] = a["confidence"]
@@ -57,8 +53,15 @@ def bits(value):
 
 def usage(raw):
     u = raw["usage"]
-    return {**{key: u.get(key) for key in ("input_tokens", "output_tokens", "questions", "branches", "longest_prompt_tokens", "second_order_branches", "media")},
+    return {**{key: u.get(key) for key in ("input_tokens", "output_tokens", "questions", "branches", "longest_prompt_tokens", "second_order_branches", "media", "skipped", "errors", "requests")},
             **{key: u[key] for key in ("lane", "truncated", "think_questions") if key in u}}
+
+
+def trace(raw):
+    # .NET and Rust DTOs emit null for absent optional trace fields (e.g. rank).
+    return {name: {**{k: item.get(k) for k in ("candidates", "probabilities", "chosen", "threshold")},
+                   "action": item["action"], "reason": item["reason"]}
+            for name, item in (raw.get("trace") or {}).items()}
 
 
 def answer_additions(raw):
@@ -66,7 +69,15 @@ def answer_additions(raw):
     # nested/unknown keys and presence, but compare only the presence of measured ms.
     result = {}
     for name, answer in raw.get("answers", {}).items():
+        if answer is None:
+            continue
         additions = {key: answer[key] for key in ("think", "meta") if key in answer}
+        for key in ("coverage", "answer_set", "coverage_note", "abstain", "review"):
+            if answer.get(key) is not None:
+                additions[key] = answer[key]
+        if answer.get("decision") is not None:
+            decision = answer["decision"]
+            additions["decision"] = {"rules_id": None, "rules_sha256": None, "experimental": None, **decision}
         if "think" in additions and isinstance(additions["think"], dict) and "ms" in additions["think"]:
             additions["think"] = {**additions["think"], "ms": "<timing>"}
         if additions:
@@ -75,7 +86,12 @@ def answer_additions(raw):
 
 
 def audit(directory):
-    references = {x["case"]: x for x in map(json.loads, (directory / "native.jsonl").read_text().splitlines())}
+    references = {}
+    for line in (directory / "native.jsonl").read_text().splitlines():
+        item = json.loads(line)
+        if item["case"] in references:
+            raise ValueError("duplicate native reference")
+        references[item["case"]] = item["raw"]
     observations = []
     for path in sorted(directory.glob("sdk-*.jsonl")):
         observations.extend(json.loads(line) for line in path.read_text().splitlines())
@@ -85,6 +101,17 @@ def audit(directory):
     if set(references)!=set(method["case_ids"]):raise ValueError("incomplete native references")
     if not expected_ids: raise ValueError("empty measurement method")
     issues, counts, seen = [], {}, set()
+    for case, ids in method.get("question_ids", {}).items():
+        raw = references[case]
+        answers = raw["answers"]
+        if set(answers) != set(ids):
+            issues.append({"case": case, "reason": "native answer IDs differ from request"})
+        if method["request_options"][case].get("trace") and set(trace(raw)) != set(ids):
+            issues.append({"case": case, "reason": "incomplete native trace"})
+        skipped = {key for key, value in answers.items() if value is None}
+        errors = [key for key in ids if "error" in (answers.get(key) or {})]
+        if skipped != set(raw["usage"].get("skipped", [])) or errors != raw["usage"].get("errors", []):
+            issues.append({"case": case, "reason": "native answer statuses differ from usage"})
     discovery = json.loads((directory / "native-models.json").read_text())["models"]
     discovery_seen = set()
     check_seen = set()
@@ -113,14 +140,16 @@ def audit(directory):
         if identity in seen:issues.append({"sdk":key,"case":record["case"],"reason":"duplicate observation"})
         seen.add(identity)
         counts[key] = counts.get(key, 0) + 1
-        reference = references[record["case"]]["raw"]
         try:
+            reference = references[record["case"]]
             expected = {k: project(v) for k, v in reference["answers"].items()}
             actual = {k: project(v) for k, v in record["answers"].items()}
             if bits(expected) != bits(actual): issues.append({"sdk": key, "case": record["case"], "reason": "decoded answer differs", "expected": expected, "actual": actual})
             if bits(usage(reference)) != bits(usage(record["raw"])): issues.append({"sdk": key, "case": record["case"], "reason": "usage differs"})
+            if bits(trace(reference)) != bits(trace(record["raw"])):
+                issues.append({"sdk": key, "case": record["case"], "reason": "trace differs"})
             if bits(answer_additions(reference)) != bits(answer_additions(record["raw"])):
-                issues.append({"sdk": key, "case": record["case"], "reason": "raw think/meta or presence differs"})
+                issues.append({"sdk": key, "case": record["case"], "reason": "answer metadata differs"})
             if reference["model"] != record["raw"]["model"]: issues.append({"sdk": key, "case": record["case"], "reason": "model differs"})
         except (KeyError, TypeError, ValueError) as error:
             issues.append({"sdk": key, "case": record["case"], "reason": "incomplete result", "error": type(error).__name__})

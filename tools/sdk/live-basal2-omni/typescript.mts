@@ -33,16 +33,17 @@ for(const c of cases) {
       case 'multi':questions[key]=api.multi(q.instructions,q.criteria,q);break;
       case 'act':questions[key]=api.act(q.instructions,q.costs,q);break;
       case 'tool':questions[key]=api.tool(q.instructions,q.tools,q);break;
-      case 'classify':questions[key]=api.classify(q.instructions??'',q.labels,q);break;
-      case 'verify':questions[key]=api.verify(q.instructions??'',q.claims,q);break;
-      case 'compress':questions[key]=api.compress(q.instructions??'',q);break;
-      case 'extract':questions[key]=api.extract(q.instructions??'',q.schema);break;
+      case 'rank': {
+        const {type, instructions, candidates, ...options} = q;
+        questions[key] = api.rank(instructions, candidates, options);
+        break;
+      }
       default:throw new Error('unsupported diagnostic case');
     }
   }
   const options:DecisionOptions={
     ...(process.env.BASAL_MODEL===undefined?{}:{model:process.env.BASAL_MODEL}),
-    ...Object.fromEntries(['lang','detail','facts','think','think_text','early_exit'].filter(k=>Object.hasOwn(c,k)).map(k=>[k,c[k]])),
+    ...Object.fromEntries(['lang','detail','errors','trace','think','think_text','early_exit'].filter(k=>Object.hasOwn(c,k)).map(k=>[k,c[k]])),
   };
   if(c.media)options.media=c.media.map((m:any)=>{
     const bytes=readFileSync(join(root,m.file));
@@ -57,6 +58,10 @@ for(const c of cases) {
       route:api.tool(c.questions.route.instructions,c.questions.route.tools as ToolDefinition[],c.questions.route),
       labels:api.multi(c.questions.labels.instructions,c.questions.labels.criteria,c.questions.labels),
     },options);
+    if (!named.answers.route || api.isQuestionError(named.answers.route) ||
+        !named.answers.labels || api.isQuestionError(named.answers.labels)) {
+      throw new Error('named-api requires two successful answers');
+    }
     const call:boolean=named.answers.route.call;
     const selected:string[]=named.answers.labels.selected;
     console.log(JSON.stringify({sdk:sdk+'-named',case:c.id,answers:named.answers,raw:named.raw,inference:{call,selected}}));

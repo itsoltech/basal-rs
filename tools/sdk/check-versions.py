@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check independent SDK manifest/lock versions and a selected SDK release tag."""
+"""Check SDK manifest/lock versions, the selected release tag and independent OpenAPI versions."""
 
 import argparse
 import json
@@ -29,11 +29,12 @@ def main() -> None:
     versions = {name: read_version(root, name) for name in ((sdk,) if sdk else SDKS)}
     if tag_version is not None and versions[sdk] != tag_version:
         raise SystemExit(f"Expected sdk-{sdk}-v{versions[sdk]}, got {args.tag!r}")
-    if sdk is None:
-        # The maintained API description has its own version, independent of packages.
-        contract = json.loads((root / "contracts/basal/openapi.json").read_text())["info"]["version"]
+    # All four packages consume these APIs. Neither contract follows the package release cycle.
+    for name in ("basal", "batches"):
+        path = root / "contracts" / name / "openapi.json"
+        contract = json.loads(path.read_text())["info"]["version"]
         if not isinstance(contract, str) or not re.fullmatch(STABLE_VERSION, contract):
-            raise SystemExit("Contract description version must be X.Y.Z")
+            raise SystemExit(f"{name} contract description version must be X.Y.Z")
     if args.github_output:
         with args.github_output.open("a") as output:
             output.write(f"sdk={sdk}\nversion={versions[sdk]}\n")
