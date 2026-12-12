@@ -101,13 +101,11 @@ qwen35_recurrent_wide_f32(const float *qkv, const float *gates,
   qwen35_recurrent<2>(qkv, gates, initial, out, tokens, heads);
 }
 
-// Reorder independent attention matrices and expand GQA heads. FP16 -> FP32
-// is exact; this replaces gather, permutation, copies and casts, not
-// arithmetic.
-extern "C" __global__ void
-gemma_attention_pack_f32(const __half *x, float *out, unsigned tokens,
-                         unsigned source_heads, unsigned heads, unsigned dim,
-                         unsigned total, unsigned transpose) {
+// Reorder independent attention matrices, expand GQA heads and widen FP16 or BF16 to FP32.
+template <typename T>
+__device__ void gemma_attention_pack(const T *x, float *out, unsigned tokens,
+                                     unsigned source_heads, unsigned heads, unsigned dim,
+                                     unsigned total, unsigned transpose) {
   const unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
   if (id >= total)
     return;
@@ -118,7 +116,21 @@ gemma_attention_pack_f32(const __half *x, float *out, unsigned tokens,
   const unsigned source_head = head / (heads / source_heads);
   const unsigned source =
       ((batch * tokens + token) * source_heads + source_head) * dim + feature;
-  out[id] = __half2float(x[source]);
+  out[id] = to_f(x[source]);
+}
+
+extern "C" __global__ void
+gemma_attention_pack_f32(const __half *x, float *out, unsigned tokens,
+                         unsigned source_heads, unsigned heads, unsigned dim,
+                         unsigned total, unsigned transpose) {
+  gemma_attention_pack(x, out, tokens, source_heads, heads, dim, total, transpose);
+}
+
+extern "C" __global__ void
+gemma_attention_pack_bf16_f32(const __nv_bfloat16 *x, float *out, unsigned tokens,
+                              unsigned source_heads, unsigned heads, unsigned dim,
+                              unsigned total, unsigned transpose) {
+  gemma_attention_pack(x, out, tokens, source_heads, heads, dim, total, transpose);
 }
 
 // Qwen zero-centered RMSNorm. Match Candle's fast_sum halving tree and separate FP32 rounding points.
@@ -315,6 +327,27 @@ extern "C" __global__ void gemma_scale_f16(const __half *x, const __half *scale,
     if (id < total) out[id] = from_f<__half>(__fmul_rn(to_f(x[id]), to_f(scale[0])));
 }
 
+// Candle's BF16 rotate-half uses two separately rounded BF16 products before the BF16 add.
+extern "C" __global__ void gemma_rope_bf16(const __nv_bfloat16 *x, const __nv_bfloat16 *cos,
+                                           const __nv_bfloat16 *sin, __nv_bfloat16 *out,
+                                           unsigned tokens, unsigned heads, unsigned dim, unsigned total) {
+    const unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= total) return;
+    const unsigned feature = id % dim;
+    const unsigned half = dim / 2;
+    const unsigned paired = id - feature + (feature < half ? feature + half : feature - half);
+    const unsigned angle = ((id / dim / heads) % tokens) * dim + feature;
+    const __nv_bfloat16 rotated = feature < half ? -x[paired] : x[paired];
+    const __nv_bfloat16 a = __hmul_rn(x[id], cos[angle]);
+    const __nv_bfloat16 b = __hmul_rn(rotated, sin[angle]);
+    out[id] = __hadd_rn(a, b);
+}
+
+extern "C" __global__ void gemma_scale_bf16(const __nv_bfloat16 *x, const __nv_bfloat16 *scale,
+                                            __nv_bfloat16 *out, unsigned total) {
+    const unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id < total) out[id] = x[id] * scale[0];
+}
 
 // Candle 0.11.0 gelu_fwd (Apache-2.0): the same half intermediates and tanh conversion.
 // The product with up is rounded only after the GELU result has been rounded to half.
@@ -328,6 +361,21 @@ extern "C" __global__ void gemma_gelu_mul_f16(const __half *gate, const __half *
     const __half argument = static_cast<__half>(0.7978845608028654) * alpha;
     const __half t = __float2half(tanhf(__half2float(argument)));
     const __half gelu = static_cast<__half>(0.5) * x * (static_cast<__half>(1.0) + t);
+    out[id] = gelu * up[id];
+}
+
+// Cortex and Omni 2 use Candle 0.11.0 gelu_fwd<float> (Apache-2.0).
+// Allow the same FP32 contraction in alpha, then round GELU to BF16 before the product.
+extern "C" __global__ void gemma_gelu_mul_bf16(const __nv_bfloat16 *gate, const __nv_bfloat16 *up,
+                                               __nv_bfloat16 *out, unsigned total) {
+    const unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= total) return;
+    const float x = __bfloat162float(gate[id]);
+    const float square = x * x;
+    const float cube = square * x;
+    const float alpha = x + 0.044715f * cube;
+    const float t = tanhf(0.7978845608028654f * alpha);
+    const __nv_bfloat16 gelu = __float2bfloat16_rn(0.5f * x * (1.0f + t));
     out[id] = gelu * up[id];
 }
 

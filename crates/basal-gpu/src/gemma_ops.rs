@@ -1,21 +1,50 @@
-//! CUDA element-wise operations with Gemma's original FP16 rounding points.
+//! Gemma CUDA operations with the FP16 and BF16 rounding points of the corresponding Candle paths.
 
-use candle_core::backend::BackendDevice;
+use candle_core::backend::{BackendDevice, BackendStorage};
 use candle_core::cuda_backend::{
-    cudarc::driver::{LaunchConfig, PushKernelArg},
-    CudaStorageSlice, WrapErr,
+    cudarc::driver::{CudaView, LaunchConfig, PushKernelArg},
+    CudaDType, CudaStorageSlice, WrapErr,
 };
 use candle_core::{CpuStorage, CudaStorage, CustomOp1, CustomOp2, CustomOp3, Layout, Result, Shape, Tensor};
 
+use crate::fused::cu;
+
+// Keep the kernel name and typed buffers in sync without building a name on every launch.
+macro_rules! half_kernel {
+    ($input:expr, $f16:expr, $bf16:expr, |$ty:ident, $name:ident| $body:block) => {
+        match &$input.slice {
+            CudaStorageSlice::F16(_) => {
+                type $ty = half::f16;
+                let $name = $f16;
+                $body
+            }
+            CudaStorageSlice::BF16(_) => {
+                type $ty = half::bf16;
+                let $name = $bf16;
+                $body
+            }
+            _ => candle_core::bail!("Gemma fused operation requires FP16 or BF16"),
+        }
+    };
+}
+
 fn contiguous(layout: &Layout) -> Result<(usize, usize)> {
     layout.contiguous_offsets().ok_or_else(|| candle_core::Error::Msg("Gemma fused operand must be contiguous".into()))
+}
+
+fn view<'a, T: CudaDType>(storage: &'a CudaStorage, layout: &Layout) -> Result<CudaView<'a, T>> {
+    let (start, end) = contiguous(layout)?;
+    storage
+        .as_cuda_slice::<T>()?
+        .try_slice(start..end)
+        .ok_or_else(|| candle_core::Error::Msg("Gemma fused operand exceeds CUDA storage".into()))
 }
 
 struct Rope;
 
 impl CustomOp3 for Rope {
     fn name(&self) -> &'static str {
-        "gemma-rope-f16"
+        "gemma-rope"
     }
 
     fn cpu_fwd(
@@ -27,7 +56,7 @@ impl CustomOp3 for Rope {
         _: &CpuStorage,
         _: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
-        candle_core::bail!("Gemma fused RoPE requires CUDA FP16")
+        candle_core::bail!("Gemma fused RoPE requires CUDA FP16 or BF16")
     }
 
     fn cuda_fwd(
@@ -44,7 +73,7 @@ impl CustomOp3 for Rope {
         if [batch, tokens, heads, dim].iter().any(|&d| d == 0 || d > u32::MAX as usize)
             || dim % 2 != 0
             || count > u32::MAX as usize
-            || count.checked_mul(std::mem::size_of::<half::f16>()).is_none()
+            || count.checked_mul(x.dtype().size_in_bytes()).is_none()
             || cl.shape().dims4()? != (1, tokens, 1, dim)
             || sl.shape() != cl.shape()
             || !x.device.same_device(&cos.device)
@@ -52,30 +81,24 @@ impl CustomOp3 for Rope {
         {
             candle_core::bail!("invalid Gemma fused RoPE shape or device");
         }
-        let (xs, xe) = contiguous(xl)?;
-        let (cs, ce) = contiguous(cl)?;
-        let (ss, se) = contiguous(sl)?;
         let dev = x.device.clone();
-        let (CudaStorageSlice::F16(x), CudaStorageSlice::F16(cos), CudaStorageSlice::F16(sin)) =
-            (&x.slice, &cos.slice, &sin.slice)
-        else {
-            candle_core::bail!("Gemma fused RoPE requires FP16 operands");
-        };
-        let (x, cos, sin) = (x.slice(xs..xe), cos.slice(cs..ce), sin.slice(ss..se));
-        // SAFETY: the owned output has count FP16 elements; the kernel below initializes
-        // every element on the device's stream before any tensor can read it.
-        let mut output = unsafe { dev.alloc::<half::f16>(count)? };
-        let kernel = crate::fused::cu::func(&dev, "gemma_rope_f16", "basal_fused", crate::fused::cu::ptx)?;
-        let mut args = kernel.builder();
-        let (tokens, heads, dim, count) = (tokens as u32, heads as u32, dim as u32, count as u32);
-        args.arg(&x).arg(&cos).arg(&sin).arg(&mut output).arg(&tokens).arg(&heads).arg(&dim).arg(&count);
-        // SAFETY: validated contiguous X[B,N,H,D] and cos/sin[1,N,1,D] share one
-        // device; D is nonzero/even and every dimension and element index fits u32.
-        // The kernel writes each output once and reads only the paired feature and
-        // the current token's cos/sin. The builder tracks buffer access on this
-        // stream; input views and owned output stay alive through enqueue.
-        unsafe { args.launch(LaunchConfig::for_num_elems(count)) }.w()?;
-        Ok((CudaStorage { slice: CudaStorageSlice::F16(output), device: dev }, xl.shape().clone()))
+        half_kernel!(x, "gemma_rope_f16", "gemma_rope_bf16", |T, name| {
+            let x = view::<T>(x, xl)?;
+            let cos = view::<T>(cos, cl)?;
+            let sin = view::<T>(sin, sl)?;
+            // SAFETY: the kernel initializes every element of this owned output on the device's
+            // stream before the returned tensor can be consumed.
+            let mut output = unsafe { dev.alloc::<T>(count)? };
+            let kernel = cu::func(&dev, name, "basal_fused", cu::ptx)?;
+            let mut args = kernel.builder();
+            let (tokens, heads, dim, count) = (tokens as u32, heads as u32, dim as u32, count as u32);
+            args.arg(&x).arg(&cos).arg(&sin).arg(&mut output).arg(&tokens).arg(&heads).arg(&dim).arg(&count);
+            // SAFETY: contiguous X[B,N,H,D] and cos/sin[1,N,1,D] share a device and match the kernel dtype.
+            // D is positive and even, so paired features are in bounds. All indices fit u32. Each output
+            // is written once. The builder tracks stream accesses and all buffers live through enqueue.
+            unsafe { args.launch(LaunchConfig::for_num_elems(count)) }.w()?;
+            Ok((CudaStorage::wrap_cuda_slice(output, dev), xl.shape().clone()))
+        })
     }
 }
 
@@ -91,54 +114,46 @@ enum Pointwise {
 impl CustomOp2 for Pointwise {
     fn name(&self) -> &'static str {
         match self {
-            Self::Scale => "gemma-scale-f16",
-            Self::GeluMul => "gemma-gelu-mul-f16",
+            Self::Scale => "gemma-scale",
+            Self::GeluMul => "gemma-gelu-mul",
         }
     }
 
     fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
-        candle_core::bail!("Gemma fused pointwise operation requires CUDA FP16")
+        candle_core::bail!("Gemma fused pointwise operation requires CUDA FP16 or BF16")
     }
 
     fn cuda_fwd(&self, x: &CudaStorage, xl: &Layout, rhs: &CudaStorage, rl: &Layout) -> Result<(CudaStorage, Shape)> {
         let count = xl.shape().elem_count();
-        let rhs_valid = match self {
-            Self::Scale => rl.shape().elem_count() == 1,
-            Self::GeluMul => rl.shape() == xl.shape(),
+        let (f16, bf16) = match self {
+            Self::Scale if rl.shape().elem_count() == 1 => ("gemma_scale_f16", "gemma_scale_bf16"),
+            Self::GeluMul if rl.shape() == xl.shape() => ("gemma_gelu_mul_f16", "gemma_gelu_mul_bf16"),
+            _ => candle_core::bail!("invalid Gemma fused pointwise operand shape"),
         };
         if count == 0
             || count > u32::MAX as usize
-            || count.checked_mul(std::mem::size_of::<half::f16>()).is_none()
-            || !rhs_valid
+            || count.checked_mul(x.dtype().size_in_bytes()).is_none()
             || !x.device.same_device(&rhs.device)
         {
             candle_core::bail!("invalid Gemma fused pointwise shape or device");
         }
-        let (xs, xe) = contiguous(xl)?;
-        let (ss, se) = contiguous(rl)?;
         let dev = x.device.clone();
-        let (CudaStorageSlice::F16(x), CudaStorageSlice::F16(rhs)) = (&x.slice, &rhs.slice) else {
-            candle_core::bail!("Gemma fused pointwise operation requires FP16 operands");
-        };
-        let (x, rhs) = (x.slice(xs..xe), rhs.slice(ss..se));
-        // SAFETY: this owned FP16 output is fully initialized by the same-stream
-        // kernel below before it becomes visible through a returned tensor.
-        let mut output = unsafe { dev.alloc::<half::f16>(count)? };
-        let name = match self {
-            Self::Scale => "gemma_scale_f16",
-            Self::GeluMul => "gemma_gelu_mul_f16",
-        };
-        let kernel = crate::fused::cu::func(&dev, name, "basal_fused", crate::fused::cu::ptx)?;
-        let mut args = kernel.builder();
-        let count = count as u32;
-        args.arg(&x).arg(&rhs).arg(&mut output).arg(&count);
-        // SAFETY: contiguous FP16 operands share this device. The selected kernel
-        // reads either the validated one-element scale or a same-shaped second
-        // input. X and output have count elements and count fits u32. Each thread
-        // writes its output once. The
-        // builder tracks stream accesses and all buffers survive through enqueue.
-        unsafe { args.launch(LaunchConfig::for_num_elems(count)) }.w()?;
-        Ok((CudaStorage { slice: CudaStorageSlice::F16(output), device: dev }, xl.shape().clone()))
+        half_kernel!(x, f16, bf16, |T, name| {
+            let x = view::<T>(x, xl)?;
+            let rhs = view::<T>(rhs, rl)?;
+            // SAFETY: this owned output is fully initialized by the same-stream kernel below
+            // before it becomes visible through a returned tensor.
+            let mut output = unsafe { dev.alloc::<T>(count)? };
+            let kernel = cu::func(&dev, name, "basal_fused", cu::ptx)?;
+            let mut args = kernel.builder();
+            let count = count as u32;
+            args.arg(&x).arg(&rhs).arg(&mut output).arg(&count);
+            // SAFETY: contiguous operands share a device and match the kernel dtype. The RHS is the
+            // validated scalar or a same-shaped input. Each thread writes one distinct output, and count
+            // fits u32. The builder tracks stream accesses and all buffers live through enqueue.
+            unsafe { args.launch(LaunchConfig::for_num_elems(count)) }.w()?;
+            Ok((CudaStorage::wrap_cuda_slice(output, dev), xl.shape().clone()))
+        })
     }
 }
 
@@ -146,7 +161,7 @@ pub(crate) fn scale(x: &Tensor, scale: &Tensor) -> Result<Tensor> {
     x.contiguous()?.apply_op2_no_bwd(scale, &Pointwise::Scale)
 }
 
-/// Keep Candle's FP16 GELU intermediates, then its FP16 element-wise product.
+/// Preserve FP16 GELU intermediates for FP16 gates. BF16 gates use FP32 GELU rounded to BF16 before the product.
 pub(crate) fn gelu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
     gate.contiguous()?.apply_op2_no_bwd(&up.contiguous()?, &Pointwise::GeluMul)
 }
@@ -162,7 +177,7 @@ impl CustomOp1 for AttentionPack {
     }
 
     fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
-        candle_core::bail!("Gemma attention packing requires CUDA FP16")
+        candle_core::bail!("Gemma attention packing requires CUDA FP16 or BF16")
     }
 
     fn cuda_fwd(&self, x: &CudaStorage, layout: &Layout) -> Result<(CudaStorage, Shape)> {
@@ -178,49 +193,42 @@ impl CustomOp1 for AttentionPack {
         {
             candle_core::bail!("invalid Gemma attention packing heads");
         }
-        let (start, end) = contiguous(layout)?;
-        let CudaStorageSlice::F16(input) = &x.slice else {
-            candle_core::bail!("Gemma attention packing requires FP16 input");
-        };
-        let input = input.slice(start..end);
         let dev = x.device.clone();
-        // SAFETY: the kernel initializes all count owned FP32 elements on this
-        // device's stream before the returned tensor can be consumed.
-        let mut output = unsafe { dev.alloc::<f32>(count)? };
-        let kernel = crate::fused::cu::func(&dev, "gemma_attention_pack_f32", "basal_fused", crate::fused::cu::ptx)?;
-        let mut args = kernel.builder();
-        let (tokens, source_heads, heads, dim, count, transpose) = (
-            tokens as u32,
-            source_heads as u32,
-            self.heads as u32,
-            dim as u32,
-            count as u32,
-            u32::from(self.transpose),
-        );
-        args.arg(&input)
-            .arg(&mut output)
-            .arg(&tokens)
-            .arg(&source_heads)
-            .arg(&heads)
-            .arg(&dim)
-            .arg(&count)
-            .arg(&transpose);
-        // SAFETY: a nonempty contiguous [B,N,H,D] FP16 input has H > 0 and the
-        // target head count is a positive multiple of H. Both input and output
-        // element counts fit u32, so each mapped source index is in bounds.
-        // Each thread writes one distinct output. Buffer access is tracked on
-        // this stream and both allocations survive through enqueue.
-        unsafe { args.launch(LaunchConfig::for_num_elems(count)) }.w()?;
-        let shape = if self.transpose {
-            (batch * self.heads, dim as usize, tokens as usize)
-        } else {
-            (batch * self.heads, tokens as usize, dim as usize)
-        };
-        Ok((CudaStorage { slice: CudaStorageSlice::F32(output), device: dev }, shape.into()))
+        let shape = if self.transpose { (batch * self.heads, dim, tokens) } else { (batch * self.heads, tokens, dim) };
+        half_kernel!(x, "gemma_attention_pack_f32", "gemma_attention_pack_bf16_f32", |T, name| {
+            let input = view::<T>(x, layout)?;
+            // SAFETY: the kernel initializes all count owned FP32 elements on this
+            // device's stream before the returned tensor can be consumed.
+            let mut output = unsafe { dev.alloc::<f32>(count)? };
+            let kernel = cu::func(&dev, name, "basal_fused", cu::ptx)?;
+            let mut args = kernel.builder();
+            let (tokens, source_heads, heads, dim, count, transpose) = (
+                tokens as u32,
+                source_heads as u32,
+                self.heads as u32,
+                dim as u32,
+                count as u32,
+                u32::from(self.transpose),
+            );
+            args.arg(&input)
+                .arg(&mut output)
+                .arg(&tokens)
+                .arg(&source_heads)
+                .arg(&heads)
+                .arg(&dim)
+                .arg(&count)
+                .arg(&transpose);
+            // SAFETY: the contiguous [B,N,H,D] input matches the kernel dtype. Target heads are a
+            // positive multiple of H. Both element counts fit u32, so mapped indices are in bounds.
+            // Each thread writes one distinct FP32 output. The builder tracks stream accesses and
+            // both allocations live through enqueue.
+            unsafe { args.launch(LaunchConfig::for_num_elems(count)) }.w()?;
+            Ok((CudaStorage::wrap_cuda_slice(output, dev), shape.into()))
+        })
     }
 }
 
-/// Reorder `[B,N,H,D]`, repeat GQA heads and widen FP16 to FP32 in one pass.
+/// Reorder `[B,N,H,D]`, repeat GQA heads and widen FP16 or BF16 to FP32 in one pass.
 pub(crate) fn attention_pack(x: &Tensor, heads: usize, transpose: bool) -> Result<Tensor> {
     x.contiguous()?.apply_op1_no_bwd(&AttentionPack { heads, transpose })
 }
