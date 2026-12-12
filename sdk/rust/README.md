@@ -62,7 +62,8 @@ let topic = choice("What is the topic?", &[("order", "Order"), ("other", "Other"
 let refund = noul_with_options("Is the customer requesting a refund?", EvidenceOptions {
     coverage: Some(0.9), max_error: Some(0.05),
     decision_rule: Some("builtin:argmax-v1"), ..Default::default()
-})?.ask_if("topic", &["order"])?;
+})?.with_criteria(&[("true", "Asks for money back"), ("false", "Other request")])?
+   .ask_if("topic", &["order"])?;
 let questions = questions! { topic: &topic, refund: &refund }?;
 let response = client.decide_with_options("Please refund order 4471.", &questions,
     DecisionOptions { errors: Some(ErrorMode::PerQuestion), trace: Some(true), ..Default::default() }
@@ -78,6 +79,9 @@ if let Some(trace) = response.trace("refund") {
 }
 # Ok(()) }
 ```
+
+Use `with_criteria` on `noul` or `noul_with_options` to describe either or both sides.
+The server supplies the default wording for each omitted side.
 
 Chain `ask_if` calls for different IDs to require all conditions. Match choice keys,
 noul answers (`yes`/`no` or `true`/`false`) or score levels by key or text.
@@ -116,7 +120,8 @@ experimental. The server determines availability for the selected model and mode
 
 `trace: Some(true)` requests a `QuestionTrace` per key, including skips and
 failures. `action` and `reason` explain the decision. The other fields can be
-absent or null. A sampled answer may also have `answer.raw.review == Some(true)`.
+absent or null. For `chosen`, an explicit null (including a skip) is `Some(Value::Null)`
+and an omitted field is `None`. A sampled answer may also have `answer.raw.review == Some(true)`.
 Use `response.review(id)` for the same marker by key. The native response exposes
 `trace` separately from `answers`.
 
@@ -320,6 +325,13 @@ feature preserves binary64 values when parsing wire probabilities. The SDK also 
 Add `serde_json` directly (`cargo add serde_json --features preserve_order`) to construct structured JSON
 with its `json!` macro.
 
+For scalar keys such as `criteria: [10, 20]`, use `client.decide_request(&request)`.
+The raw `Answer` fields `choice`, `answer`, `action` and `refused` preserve strings, numbers,
+booleans and null as `Option<serde_json::Value>`. A selected null is `Some(Value::Null)`.
+A missing field is `None`. Match `answer_set` and `selected` on `AnswerKeys::Text` for string
+lists (including empty lists) or `AnswerKeys::Scalars` for lists containing other scalars.
+The keys in `probabilities` and `expected_costs` are always strings.
+
 `models()` reads `/v1/models`. Use `Client::with_options(ClientOptions { ... })`
 for an API key, a different timeout or response limit. The timeout (default 120 seconds) includes response-body reading.
 Dropping the request future cancels client-side I/O. Clone/reuse the client to share its connection pool.
@@ -333,7 +345,8 @@ oversized responses return `Error::ResponseTooLarge`, deadlines return `Error::T
 
 `Error::Http` provides `status`, `body` and raw `retry_after`. `Error::Transport`, `Error::Encode` and
 `Error::Protocol` preserve their causes. No automatic retries or redirects. Responses deserialize into
-native DTOs; extra JSON fields are retained. HTTP 422 and overload 529 remain distinct.
+native DTOs with extra JSON fields retained. Native overload returns HTTP 503 with
+`body["code"] == "OVERLOADED"` and a `Retry-After` header. Other errors can also return 503.
 `Display` and `Debug` omit HTTP bodies and nested transport details; access them explicitly when needed.
 
 Native choice/score accepts 2–255 options for format-2 models (older model limits are checked by the server); multi uses independent probabilities and `set_confidence`.
@@ -347,8 +360,8 @@ Starting with **0.2.0**, `questions!` infers the answer kind for each named fiel
 request keys. A definition or its clone can appear under several keys; each field reads its own
 answer. Expressions are evaluated once. `response.answers()?` returns borrowed views with required
 fields, so `answers.department.choice` is `&str` and `answers.urgent.noul` is `f64`, without optional
-fields or casts. Choice keys remain strings in Rust; the SDK validates them against the requested
-criteria at runtime. `?` propagates a validation error, rather than unwrapping a nullable field.
+fields or casts. The typed builders use text keys and validate the returned choice against the
+requested criteria. `?` propagates a validation error.
 
 For keys loaded dynamically, use the ordered map builder:
 

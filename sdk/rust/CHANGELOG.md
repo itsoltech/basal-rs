@@ -20,6 +20,11 @@
   or call `.required()?` to borrow a successful answer. `AnswerResult` gains
   `Skipped`, `Error` and `Rank`. The named `questions!` view still requires successful
   answers. Use `response.answer(id)?` for mixed results.
+- Raw `Answer` fields `choice`, `answer`, `action` and `refused` now use `Option<Value>`.
+  `selected` and `answer_set` use `Option<AnswerKeys>` to retain scalar key types.
+  `QuestionTrace.chosen` distinguishes JSON null from an omitted field.
+  Typed answers still borrow text keys as `&str` and `&[String]`.
+- Add `NoulQuestion::with_criteria` for custom `true` and `false` descriptions.
 - New optional fields on request options and response types may break exhaustive
   struct literals. Use constructors and `..Default::default()` for options.
   `EvidenceOptions` now borrows the rule ID. Named wire fields such as `max_error`,

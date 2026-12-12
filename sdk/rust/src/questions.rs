@@ -1,9 +1,9 @@
 //! Typed question factories and checked result views, without a schema/runtime dependency.
 
 use crate::{
-    Answer, AnswerOutcome, DecisionInfo, DecisionRequest, DecisionResponse, Error, ErrorMode, EvidenceSpan, Language,
-    MediaDetail, MediaFile, MediaInput, Question, QuestionError, QuestionTrace, QuestionType, RankAnswer, RankKind,
-    Ranking, ToolRanking, Usage,
+    Answer, AnswerKeys, AnswerOutcome, DecisionInfo, DecisionRequest, DecisionResponse, Error, ErrorMode, EvidenceSpan,
+    Language, MediaDetail, MediaFile, MediaInput, Question, QuestionError, QuestionTrace, QuestionType, RankAnswer,
+    RankKind, Ranking, ToolRanking, Usage,
 };
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -318,6 +318,20 @@ pub struct ActAnswer<'a> {
 fn result_number(value: Option<f64>) -> Result<f64, Error> {
     value.filter(|v| v.is_finite()).ok_or(Error::InvalidResponse("missing or non-finite answer field"))
 }
+fn text_key(key: Option<&Value>) -> Result<Option<&str>, Error> {
+    match key {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        _ => Err(Error::InvalidResponse("expected a text option key")),
+    }
+}
+fn text_keys(keys: Option<&AnswerKeys>) -> Result<Option<&[String]>, Error> {
+    match keys {
+        None => Ok(None),
+        Some(AnswerKeys::Text(values)) => Ok(Some(values)),
+        Some(AnswerKeys::Scalars(_)) => Err(Error::InvalidResponse("expected text option keys")),
+    }
+}
 macro_rules! kind {
     ($name:ident, $view:ident, $variant:ident, $answer:ident, $body:block) => {
         #[doc = concat!("Result marker for ", stringify!($variant), " questions.")]
@@ -337,11 +351,11 @@ macro_rules! kind {
 }
 kind!(ChoiceKind, ChoiceAnswer, Choice, a, {
     Ok(ChoiceAnswer {
-        choice: a.choice.as_deref().ok_or(Error::InvalidResponse("missing choice"))?,
+        choice: text_key(a.choice.as_ref())?.ok_or(Error::InvalidResponse("missing choice"))?,
         confidence: result_number(a.confidence)?,
         probabilities: &a.probabilities,
         coverage: a.coverage,
-        answer_set: a.answer_set.as_deref(),
+        answer_set: text_keys(a.answer_set.as_ref())?,
         coverage_note: a.coverage_note.as_deref(),
         abstain: a.abstain,
         max_error: a.max_error.as_deref(),
@@ -355,7 +369,7 @@ kind!(NoulKind, NoulAnswer, Noul, a, {
         confidence: result_number(a.confidence)?,
         probabilities: &a.probabilities,
         coverage: a.coverage,
-        answer_set: a.answer_set.as_deref(),
+        answer_set: text_keys(a.answer_set.as_ref())?,
         coverage_note: a.coverage_note.as_deref(),
         abstain: a.abstain,
         max_error: a.max_error.as_deref(),
@@ -371,7 +385,7 @@ kind!(ScoreKind, ScoreAnswer, Score, a, {
         legend: a.legend.as_ref().ok_or(Error::InvalidResponse("missing legend"))?,
         probabilities: &a.probabilities,
         coverage: a.coverage,
-        answer_set: a.answer_set.as_deref(),
+        answer_set: text_keys(a.answer_set.as_ref())?,
         coverage_note: a.coverage_note.as_deref(),
         abstain: a.abstain,
         max_error: a.max_error.as_deref(),
@@ -395,7 +409,8 @@ fn selection<'a>(a: &'a Answer, selected: &'a [String]) -> Result<MultiAnswer<'a
     })
 }
 kind!(MultiKind, MultiAnswer, Multi, a, {
-    selection(a, a.selected.as_deref().ok_or(Error::InvalidResponse("missing selected labels"))?)
+    let selected = text_keys(a.selected.as_ref())?.ok_or(Error::InvalidResponse("missing selected labels"))?;
+    selection(a, selected)
 });
 kind!(ActKind, ActAnswer, Act, a, {
     let costs = a.expected_costs.as_ref().ok_or(Error::InvalidResponse("missing expected costs"))?;
@@ -408,8 +423,8 @@ kind!(ActKind, ActAnswer, Act, a, {
         .filter(|v| matches!(*v, "validated" | "unvalidated" | "text"))
         .ok_or(Error::InvalidResponse("invalid calibration"))?;
     Ok(ActAnswer {
-        action: a.action.as_deref().ok_or(Error::InvalidResponse("missing action"))?,
-        answer: a.answer.as_deref().ok_or(Error::InvalidResponse("missing outcome"))?,
+        action: text_key(a.action.as_ref())?.ok_or(Error::InvalidResponse("missing action"))?,
+        answer: text_key(a.answer.as_ref())?.ok_or(Error::InvalidResponse("missing outcome"))?,
         confidence: result_number(a.confidence)?,
         calibration,
         expected_costs: costs,
@@ -516,6 +531,17 @@ pub type ActQuestion = QuestionSpec<ActKind>;
 /// Tool routing definition.
 pub type ToolQuestion = QuestionSpec<ToolKind>;
 
+impl NoulQuestion {
+    /// Describe either or both sides of a yes/no question. The server supplies omitted descriptions.
+    pub fn with_criteria(mut self, values: &[(&str, &str)]) -> Result<Self, Error> {
+        if values.iter().any(|(key, _)| !matches!(*key, "true" | "false")) {
+            return Err(Error::InvalidRequest("noul criteria must use true or false keys"));
+        }
+        Arc::make_mut(&mut self.data).criteria = Some(criteria(values, 0, 2)?);
+        Ok(self)
+    }
+}
+
 pub(super) fn text(value: &str) -> Result<(), Error> {
     if value.trim().is_empty() {
         Err(Error::InvalidRequest("expected nonempty text"))
@@ -585,7 +611,7 @@ pub fn choice_with_options(
     }
     Ok(QuestionSpec::new(q))
 }
-/// Read a yes/no probability.
+/// Read a yes/no probability. Customize the descriptions with [`NoulQuestion::with_criteria`].
 pub fn noul_with_options(instructions: &str, options: EvidenceOptions<'_>) -> Result<NoulQuestion, Error> {
     let mut q = base(QuestionType::Noul, instructions, options.evidence)?;
     plain_options(&mut q, options.coverage, options.max_error, options.decision_rule)?;
@@ -760,7 +786,7 @@ impl Entry {
         if answer.coverage.is_some_and(|level| !(0.0 < level && level < 1.0)) {
             return Err(Error::InvalidResponse("invalid coverage"));
         }
-        if let Some(set) = &answer.answer_set {
+        if let Some(set) = text_keys(answer.answer_set.as_ref())? {
             if set.is_empty() || set.iter().any(|key| !answer.probabilities.contains_key(key)) {
                 return Err(Error::InvalidResponse("invalid answer set"));
             }
@@ -789,17 +815,17 @@ impl Entry {
         if answer.probabilities.values().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
             return Err(Error::InvalidResponse("invalid probabilities"));
         }
-        if let Some(key) = &answer.choice {
+        if let Some(key) = text_key(answer.choice.as_ref())? {
             if self.data.criteria.as_ref().is_none_or(|v| v.get(key).is_none()) {
                 return Err(Error::InvalidResponse("unknown choice"));
             }
         }
-        if let Some(keys) = &answer.selected {
+        if let Some(keys) = text_keys(answer.selected.as_ref())? {
             if keys.iter().any(|key| self.data.criteria.as_ref().is_none_or(|v| v.get(key).is_none())) {
                 return Err(Error::InvalidResponse("unknown multi label"));
             }
         }
-        if let Some(action) = &answer.action {
+        if let Some(action) = text_key(answer.action.as_ref())? {
             if self.data.extra.get("costs").is_none_or(|v| v.get(action).is_none()) {
                 return Err(Error::InvalidResponse("unknown action"));
             }

@@ -111,7 +111,13 @@ fn definitions(case: &Value) -> Result<Questions> {
                     },
                 )?,
             )?,
-            Some("noul") => add(result, id, q, noul_with_options(instructions, options)?)?,
+            Some("noul") => {
+                let mut question = noul_with_options(instructions, options)?;
+                if q["criteria"].is_object() {
+                    question = question.with_criteria(&values)?;
+                }
+                add(result, id, q, question)?
+            }
             Some("score") => {
                 let levels: Vec<_> = q["criteria"]
                     .as_array()

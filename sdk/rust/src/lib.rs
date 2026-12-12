@@ -164,7 +164,18 @@ impl DecisionRequest {
     }
 }
 
+// A list criterion can itself be null. Only an absent field should produce None.
+fn deserialize_key<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    let key = Value::deserialize(deserializer)?;
+    if key.is_array() || key.is_object() {
+        return Err(serde::de::Error::custom("expected a scalar option key"));
+    }
+    Ok(Some(key))
+}
+
 /// Native answer. Fields used by other question types are absent. Unknown fields are retained in `extra`.
+/// Scalar keys retain their JSON type, including `Some(Value::Null)` for a selected null key.
+/// Object keys in `probabilities` and `expected_costs` are always strings.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Answer {
     /// Question type.
@@ -176,7 +187,8 @@ pub struct Answer {
     /// Native max probability for choice, noul, score and act. Multi uses `set_confidence`.
     pub confidence: Option<f64>,
     /// Chosen key for choice.
-    pub choice: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_key")]
+    pub choice: Option<Value>,
     /// P(yes) for noul.
     pub noul: Option<f64>,
     /// Weighted zero-based score.
@@ -184,21 +196,24 @@ pub struct Answer {
     /// Displayed option texts for score, indexed by key.
     pub legend: Option<indexmap::IndexMap<String, String>>,
     /// Selected keys for multi.
-    pub selected: Option<Vec<String>>,
+    pub selected: Option<AnswerKeys>,
     /// Multi selection threshold.
     pub threshold: Option<f64>,
     /// Probability of precisely the selected set for multi.
     pub set_confidence: Option<f64>,
-    /// Chosen action for act.
-    pub action: Option<String>,
+    /// Chosen action for act. Shorthand costs can use the outcome key as the action.
+    #[serde(default, deserialize_with = "deserialize_key")]
+    pub action: Option<Value>,
     /// Most probable outcome for act.
-    pub answer: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_key")]
+    pub answer: Option<Value>,
     /// Expected costs by action for act.
     pub expected_costs: Option<indexmap::IndexMap<String, f64>>,
     /// Calibration status for act.
     pub calibration: Option<String>,
     /// Refused automatic action for act.
-    pub refused: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_key")]
+    pub refused: Option<Value>,
     /// Message when the requested certified threshold is unavailable.
     pub max_error: Option<String>,
     /// Evidence offsets count Unicode characters, not bytes or UTF-16 code units.
@@ -232,7 +247,7 @@ pub struct Answer {
     /// Requested coverage for choice, noul or score.
     pub coverage: Option<f64>,
     /// Most probable key first, with all keys when coverage was unavailable.
-    pub answer_set: Option<Vec<String>>,
+    pub answer_set: Option<AnswerKeys>,
     /// Why the server returned all options.
     pub coverage_note: Option<String>,
     /// Whether a choice, noul or score answer should be withheld from automation.
@@ -381,7 +396,7 @@ pub enum Error {
     Timeout,
     /// Actual streamed response exceeds the configured limit.
     ResponseTooLarge,
-    /// Non-success response, including native validation 422 and overload 529.
+    /// Non-success response, including native validation 422 and overload 503 (`OVERLOADED`).
     Http {
         /// HTTP status code.
         status: u16,

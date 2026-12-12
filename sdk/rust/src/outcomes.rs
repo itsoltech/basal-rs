@@ -75,6 +75,30 @@ impl AnswerOutcome {
     }
 }
 
+/// Ordered keys in a native answer set or multi selection.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged, try_from = "Vec<Value>")]
+pub enum AnswerKeys {
+    /// String keys, including the empty selection. Typed answers borrow this slice.
+    Text(Vec<String>),
+    /// At least one number, boolean or null. Mixed lists retain all keys in wire order.
+    Scalars(Vec<Value>),
+}
+
+impl TryFrom<Vec<Value>> for AnswerKeys {
+    type Error = serde_json::Error;
+
+    fn try_from(keys: Vec<Value>) -> Result<Self, Self::Error> {
+        if keys.iter().all(Value::is_string) {
+            return serde_json::from_value(Value::Array(keys)).map(Self::Text);
+        }
+        if keys.iter().any(|key| key.is_array() || key.is_object()) {
+            return Err(serde::de::Error::custom("expected scalar option keys"));
+        }
+        Ok(Self::Scalars(keys))
+    }
+}
+
 /// Native `ranking` has different entries for tool and rank questions.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "Value")]
@@ -123,6 +147,10 @@ pub struct DecisionInfo {
     pub extra: Map<String, Value>,
 }
 
+fn deserialize_chosen<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
 /// Explanation returned alongside a decision when tracing is enabled.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct QuestionTrace {
@@ -134,7 +162,8 @@ pub struct QuestionTrace {
     pub candidates: Option<Vec<String>>,
     /// Probabilities from the answer.
     pub probabilities: Option<IndexMap<String, f64>>,
-    /// Chosen option, action, tool or list of labels.
+    /// Chosen option, action, tool or list of labels. Explicit null is preserved, including on skips.
+    #[serde(default, deserialize_with = "deserialize_chosen", skip_serializing_if = "Option::is_none")]
     pub chosen: Option<Value>,
     /// Applied confidence or label threshold, when available.
     pub threshold: Option<f64>,
