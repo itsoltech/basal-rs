@@ -144,9 +144,12 @@ impl Settings {
                 admit(size)?;
             }
             let parsed = parsed.and_then(|mut rank| {
-                let whole = eligible.is_some_and(|size| {
-                    self.fits(&rank, &state, &fields, q["instructions"].as_str().unwrap_or_default(), size)
-                });
+                // At or below the automatic chunk size either probe outcome gives one
+                // identical screen. Keep the admission check and reuse its byte count.
+                let whole = rank.len() > crate::rank::CHUNK
+                    && eligible.is_some_and(|size| {
+                        self.fits(&rank, &state, &fields, q["instructions"].as_str().unwrap_or_default(), size)
+                    });
                 rank.prepare_session(state_bytes, probe, whole)?;
                 Ok(rank)
             });

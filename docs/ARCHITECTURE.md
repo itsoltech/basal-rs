@@ -620,19 +620,29 @@ strategie (`basal eval-choice-set --strategies`) służą do porównań.
 
 ## Serwer
 
-Handlery HTTP (tokio) przekazują żądania do wątku modelu z pola `model`
-(`/v1/basal` bez tego pola: do modelu domyślnego). Wątek
-tokenizuje i planuje każde żądanie przy przyjściu (błędy walidacji wracają
-od razu), szacuje jego koszt liczbą tokenów po współdzieleniu prefiksów i
-układa kolejkę:
+Handlery HTTP przekazują żądania do wątku wybranego modelu. Bez pola
+`model` trasa `/v1/basal` używa modelu domyślnego. Wątek tokenizuje i planuje
+żądania po odebraniu ich z kanału. Błędy walidacji zwraca od razu.
 
-- `hrrn` (domyślnie): najwyższy stosunek (czekanie + szacowany czas) /
-  szacowany czas; krótkie żądania wyprzedzają długie, a długie awansują z
-  czasem oczekiwania.
-- `fifo`: kolejność przyjścia.
+- Domyślne `hrrn` wybiera największy stosunek sumy czasu oczekiwania
+  i szacowanego czasu wykonania do szacowanego czasu wykonania. Krótsze
+  żądania mogą wyprzedzić dłuższe. Priorytet rośnie z czasem oczekiwania.
+- `fifo` zachowuje kolejność przyjścia. Przy polityce `Immediate`, gdy nie
+  było zaległości, a początkowa grupa zawierała wyłącznie małe podżądania
+  rankingu, wątek po ich zaplanowaniu dobiera bez czekania do ośmiu kolejnych.
+  Dotyczy to oceny kandydatów i końcowego wyboru o oszacowanej wielkości
+  rozwiniętego tekstu do 16 KiB na podżądanie. Pierwsze inne zadanie otwiera
+  kolejny odczyt kanału. Żądania mogą pochodzić z różnych sesji.
 
-Partia to pierwsze żądanie z kolejki i każde następne, które mieści się w
-`--max-batch-tokens`; pytania wszystkich żądań partii dzielą forwardy.
+HRRN i osobny tor długich żądań wymagają oszacowania kosztu każdego
+żądania w tokenach. FIFO bez drugiego toru pomija tę kalkulację.
+W obu politykach partia obejmuje pierwsze żądanie z kolejki i każde
+następne, które mieści się we wspólnym budżecie `--max-batch-tokens`.
+Dla modeli ze współdzieleniem prefiksów liczymy tylko nowe krawędzie drzewa.
+Od ośmiu promptów w grupie obliczenie przyrostu sortuje tymczasowe referencje.
+W porządku leksykograficznym bezpośredni poprzednik daje najdłuższy wspólny
+prefiks spośród wcześniejszych promptów grupy. Kolejność pakowania i odczytu
+wyników pozostaje bez zmian. Skład partii online zależy od czasu przyjścia zadań.
 Żądania porzucone przez klienta są pomijane, a ponad `--max-inflight` żądań
 w toku dostaje 503 lub 529 w TypeSafe z `Retry-After: 1`.
 `--max-large-inflight` / `max_large_inflight` ogranicza pulę rozwiniętych

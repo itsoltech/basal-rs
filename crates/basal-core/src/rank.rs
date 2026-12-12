@@ -21,7 +21,7 @@ use crate::{
 /// Default cap across all rank questions in a request.
 pub const MAX_CANDIDATES: usize = 10_000;
 const MAX_CHUNK: usize = 1_000;
-const CHUNK: usize = 50;
+pub(crate) const CHUNK: usize = 50;
 const TOP: usize = 20;
 const PLACEHOLDER: &str = "{candidate}";
 
