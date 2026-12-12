@@ -1,11 +1,13 @@
 //! Hugging Face tokenizer of the checkpoint and the letter-id check of upstream `prompt.letter_ids`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Mutex;
 
 use anyhow::{anyhow, ensure, Context, Result};
-use std::str::FromStr;
+use regex::Regex;
 
 use crate::prompt::{ChatStyle, PromptFormat};
 
@@ -13,6 +15,7 @@ type CodeCache = HashMap<(PromptFormat, usize), Option<Vec<u32>>>;
 
 pub struct BasalTokenizer {
     inner: tokenizers::Tokenizer,
+    special_names: Option<Regex>,
     letters: Mutex<CodeCache>,
 }
 
@@ -57,7 +60,7 @@ impl BasalTokenizer {
                 "unsupported Qwen3.5 pre-tokenizer"
             );
         } else {
-            // basal-1.0 ships "always" and transformers 5 runs it as "first"; basal-1.5 ships "first".
+            // basal-1.0 and 3.0 ship "always" and transformers 5 runs it as "first"; basal-1.5 ships "first".
             let pre = json.get_mut("pre_tokenizer").context("tokenizer.json: pre_tokenizer missing")?;
             let scheme = pre.get("prepend_scheme").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let mut want = serde_json::json!({"type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "first", "split": false});
@@ -75,7 +78,40 @@ impl BasalTokenizer {
         // (transformers disables it for calls without `truncation=`), so prompts are never cut here either.
         inner.with_truncation(None).map_err(|e| anyhow!("{}: {e}", path.display()))?;
         inner.with_padding(None);
-        Ok(Self { inner, letters: Mutex::new(HashMap::new()) })
+        let names: Vec<_> = inner
+            .get_added_tokens_decoder()
+            .into_values()
+            .filter(|t| t.special && t.content.chars().nth(1).is_some() && !t.content.trim().is_empty())
+            .map(|t| regex::escape(&t.content))
+            .collect();
+        let special_names = if names.is_empty() {
+            None
+        } else {
+            Some(Regex::new(&names.join("|")).context("compiling tokenizer special names")?)
+        };
+        Ok(Self { inner, special_names, letters: Mutex::new(HashMap::new()) })
+    }
+
+    /// Escape user text before rendering. Added special tokens are recognized even with add_special_tokens=false.
+    /// Resume after the first character to break overlapping token names, as in upstream prompt.defang.
+    pub fn defang<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let Some(names) = &self.special_names else {
+            return Cow::Borrowed(text);
+        };
+        let mut start = 0;
+        let mut out = String::new();
+        while let Some(m) = names.find_at(text, start) {
+            let first = m.as_str().chars().next().expect("special token names are non-empty");
+            let end = m.start() + first.len_utf8();
+            out.push_str(&text[start..end]);
+            out.push('\u{200b}');
+            start = end;
+        }
+        if start == 0 {
+            return Cow::Borrowed(text);
+        }
+        out.push_str(&text[start..]);
+        Cow::Owned(out)
     }
 
     /// `tok(text, add_special_tokens=False).input_ids`

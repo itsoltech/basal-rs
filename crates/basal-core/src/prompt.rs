@@ -1,8 +1,10 @@
-//! Trained prompt protocol and format-2 layouts from upstream v2.4.1 `basal/prompt.py` (b20f0f9b). The fixed
+//! Trained prompt protocol and supported format-2 layouts from upstream `basal/prompt.py`. The fixed
 //! system/user templates, option codes, chat template and answer prefill `{"answer": "` determine the readout.
 //! Existing render entry points retain the canonical layout.
 
 use std::fmt;
+
+use unicode_normalization::UnicodeNormalization;
 
 /// The trained prompt contract, selected by basal.json; never inferred from the model name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize)]
@@ -103,7 +105,8 @@ impl OptionOrders {
             "2" => Ok(Self::Two),
             "auto" => Ok(Self::Auto),
             _ => {
-                let n = s.strip_prefix("2le").and_then(|x| x.parse::<usize>().ok());
+                let n =
+                    s.strip_prefix("2le").filter(|x| !x.starts_with(['+', '0'])).and_then(|x| x.parse::<usize>().ok());
                 match n {
                     Some(n) if n >= 2 => Ok(Self::TwoBelow(n)),
                     _ => anyhow::bail!("orders must be 1, 2, auto or 2le<N> (N >= 2), got {s:?}"),
@@ -261,13 +264,17 @@ pub fn template(lang: Lang) -> &'static Template {
     }
 }
 
-/// Polish if the text contains a Polish diacritic, English otherwise (upstream heuristic, kept as is).
+/// Match upstream's language heuristic, including decomposed Polish letters. Never normalize the prompt itself.
 pub fn lang_of(text: &str) -> Lang {
-    if text.chars().any(|c| PL_CHARS.contains(c)) {
-        Lang::Pl
-    } else {
-        Lang::En
+    for c in text.chars() {
+        if PL_CHARS.contains(c) {
+            return Lang::Pl;
+        }
+        if matches!(c, '\u{301}' | '\u{307}' | '\u{328}') {
+            return if text.nfc().any(|ch| PL_CHARS.contains(ch)) { Lang::Pl } else { Lang::En };
+        }
     }
+    Lang::En
 }
 
 /// Python `str.format` for the three named fields of the user template. Substituted values are not re-scanned.

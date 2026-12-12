@@ -2,10 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::manifest::{read_json, ModelLoadOptions};
 use crate::prompt::{OptionOrders, PromptLayout};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -34,6 +35,7 @@ pub struct CalibrationProvenance {
     pub identity_warning: Option<String>,
     fitted_model: Option<String>,
     fitted_revision: Option<String>,
+    content_verified: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -44,11 +46,14 @@ impl CalibrationProvenance {
     /// Only explicit files require identity checks. A warning preserves temperatures and certificates;
     /// strict mode refuses the file. Call again with the configured identity if it was not known at load time.
     pub fn check_identity(&self, served: ServedIdentity<'_>) -> Result<Option<String>, CalibrationIdentityError> {
-        let warning = if self.explicit && !self.off {
-            calibration_identity_mismatch(self.fitted_model.as_deref(), self.fitted_revision.as_deref(), served)
-        } else {
-            None
-        };
+        // A local copy can have a different directory name. Two known HF revisions still need comparison.
+        let both_revisions = self.fitted_revision.as_deref().is_some_and(|s| !s.is_empty())
+            && served.revision.is_some_and(|s| !s.is_empty());
+        if !self.explicit || self.off || (self.content_verified && !both_revisions) {
+            return Ok(None);
+        }
+        let warning =
+            calibration_identity_mismatch(self.fitted_model.as_deref(), self.fitted_revision.as_deref(), served);
         if self.strict {
             if let Some(why) = &warning {
                 return Err(CalibrationIdentityError(why.clone()));
@@ -85,7 +90,8 @@ pub fn calibration_identity_mismatch(
 
 fn read(path: &Path) -> Result<(Value, String)> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let data = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    let data: Value = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    ensure!(data.is_object(), "{}: calibration must be an object", path.display());
     Ok((data, format!("{:x}", Sha256::digest(&bytes))))
 }
 
@@ -119,40 +125,217 @@ fn fitted_orders(data: &Value) -> Result<Option<OptionOrders>> {
         .transpose()
 }
 
-pub(crate) fn load(
-    dir: &Path,
-    source: CalibrationSource<'_>,
-    layout: PromptLayout,
-    orders: OptionOrders,
-    strict: bool,
-    identity: Option<ServedIdentity<'_>>,
-) -> Result<(Value, CalibrationProvenance, Option<String>)> {
-    let explicit = matches!(source, CalibrationSource::File(_));
-    let off = matches!(source, CalibrationSource::Off);
-    let mut path = match source {
-        CalibrationSource::File(path) => path.to_path_buf(),
-        _ => {
-            let candidate = dir.join(format!("CALIBRATION.{layout}.json"));
-            if layout != PromptLayout::Canonical && candidate.exists() {
-                candidate
-            } else {
-                dir.join("CALIBRATION.json")
+/// Prefer the requested layout, then canonical. Return whether LlamaGraph fell back to another engine.
+fn automatic_file(dir: &Path, layout: PromptLayout, engine: Option<&str>) -> Result<(PathBuf, bool)> {
+    let variants: &[&str] = match engine {
+        Some("llamagraph") => &[".llamagraph", ""],
+        Some("fp8") => &[".fp8", ""],
+        _ => &[""],
+    };
+    let requested = (layout != PromptLayout::Canonical).then(|| format!(".{layout}"));
+    for suffix in requested.as_deref().into_iter().chain([""]) {
+        for (index, variant) in variants.iter().enumerate() {
+            let path = dir.join(format!("CALIBRATION{variant}{suffix}.json"));
+            if path.try_exists()? {
+                let fallback = index != 0 && engine == Some("llamagraph");
+                return Ok((path, fallback));
             }
         }
+    }
+    Ok((dir.join("CALIBRATION.json"), false))
+}
+
+/// Upstream 3.0.5 server.model_content_id for the flat native checkpoints.
+/// Bind thresholds to the actual bytes, including tokenizer, configuration and sidecars.
+/// A nested model layout is outside this contract and cannot validate a certificate.
+fn model_content_id(dir: &Path) -> Result<Option<String>> {
+    use std::io::Read;
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().into_string().map_err(|_| anyhow::anyhow!("non-UTF8 model filename"))?;
+        if name.starts_with('.')
+            || name.starts_with("SHA256SUMS")
+            || name.starts_with("LICENSE")
+            || (name.starts_with("CALIBRATION") && name.ends_with(".json"))
+            || [".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"].iter().any(|ext| name.ends_with(ext))
+            || name == "prepared"
+        {
+            continue;
+        }
+        if !entry.path().is_file() {
+            return Ok(None);
+        }
+        files.push(name);
+    }
+    files.sort_unstable();
+    let mut buffer = vec![0; 4 << 20];
+    let mut digest = Sha256::new();
+    for name in files {
+        let path = dir.join(&name);
+        let mut file = std::fs::File::open(&path).with_context(|| format!("opening model file {name}"))?;
+        let before = file.metadata()?;
+        let mut hash = Sha256::new();
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+        }
+        let after = path.metadata()?;
+        ensure!(
+            before.len() == after.len() && before.modified()? == after.modified()?,
+            "model changed while checking calibration"
+        );
+        digest.update(format!("{name}\t{}\t{:x}\n", before.len(), hash.finalize()));
+    }
+    Ok(Some(format!("{:x}", digest.finalize())[..16].to_owned()))
+}
+
+/// Published calibration defaults for two-way checkpoints. Runtime precision is selected by the backend.
+pub(crate) struct TwoWayProfile<'a> {
+    model: &'a str,
+    engine: &'static str,
+    gauge: Option<Value>,
+}
+
+impl<'a> TwoWayProfile<'a> {
+    pub(crate) fn load(dir: &Path, model: &'a str, cfg: &Value) -> Result<Self> {
+        // Cortex Edge and Compact both carry U1 metadata. Only Edge defaults to the FP8 file.
+        let path = dir.join("u1a16_gauge_meta.json");
+        let gauge = path.try_exists()?.then(|| read_json(&path)).transpose()?;
+        let engine = if cfg["model_type"] == "llama" {
+            "llamagraph"
+        } else if gauge.as_ref().is_some_and(|g| g["physical_compact"] != true) {
+            "fp8"
+        } else {
+            "bf16"
+        };
+        Ok(Self { model, engine, gauge })
+    }
+
+    /// The VarLoop options recorded by the released Edge and Compact checkpoints.
+    fn varloop_options(&self) -> Value {
+        let Some(gauge) = &self.gauge else {
+            return Value::Null;
+        };
+        let workset = gauge["workset"] == true;
+        let mut options = serde_json::json!({
+            "workset": workset,
+            "postcoda_clean_cd": gauge["postcoda_clean_cd"].as_f64().unwrap_or(0.0),
+            "p1_conf_guard": gauge["p1_conf_guard"].as_f64().unwrap_or(0.0),
+            "u1_a16_layers": gauge["spec"],
+            "u1_a16_embed": gauge["u1_embed"] == true,
+            "fp8_experts": gauge["fp8_experts"] == true,
+            "fast_kernels": gauge["fast_kernels"] == true,
+            "skip_pad": false,
+        });
+        if workset {
+            options["workset_v2"] = true.into();
+            options["workset_suffix"] = 192.into();
+            options["workset_topk"] = 128.into();
+            options["workset_coda"] = false.into();
+        }
+        options
+    }
+
+    /// A copied calibration can have the right file name but belong to another checkpoint or operating point.
+    /// Keep warnings suitable for public metadata (no fitted paths or user-provided identifiers).
+    fn mismatch(
+        &self,
+        data: &Value,
+        dir: &Path,
+        strict: bool,
+        bindings: [Option<&Value>; 2],
+    ) -> Result<Option<String>> {
+        if data.as_object().is_none_or(serde_json::Map::is_empty) {
+            return Ok(None);
+        }
+        let fitted = &data["fitted_on"];
+        if let Some(recorded) = data.get("engine").and_then(Value::as_str) {
+            let family = match recorded {
+                "eager" | "fast" | "fast-nocompile" => "bf16",
+                other => other,
+            };
+            if !matches!(family, "" | "unknown") && family != self.engine {
+                return Ok(Some("calibration was fitted on another engine or precision".into()));
+            }
+        }
+        // The released Edge temperatures are fitted on FP8 projections. Dense
+        // projections and dequantized U1 weights do not reproduce its thresholds.
+        if self.engine == "fp8" {
+            return Ok(Some("Edge calibration assumes FP8 arithmetic".into()));
+        }
+        if bindings.iter().any(Option::is_some) {
+            let content = model_content_id(dir)?;
+            if content.is_none() || bindings.into_iter().flatten().any(|id| id.as_str() != content.as_deref()) {
+                return Ok(Some("checkpoint content differs from calibration".into()));
+            }
+        } else {
+            let checkpoint = ServedIdentity { model: self.model, revision: None };
+            if calibration_identity_mismatch(fitted["model"].as_str(), None, checkpoint).is_some() {
+                return Ok(Some("calibration was fitted on another model".into()));
+            }
+            if ["thresholds", "task_thresholds", "multi"]
+                .iter()
+                .any(|key| data[*key].as_object().is_some_and(|m| !m.is_empty()))
+            {
+                return Ok(Some("calibration has no verified checkpoint content binding".into()));
+            }
+        }
+        let varloop = dir.join("varloop.json");
+        if !varloop.try_exists()? {
+            return Ok((!fitted["varloop_passes"].is_null()).then(|| "calibration requires a VarLoop model".into()));
+        }
+        if !["varloop_passes", "varloop_exit_tau", "varloop_contrast_omega", "varloop_options"]
+            .iter()
+            .any(|k| fitted.get(k).is_some())
+        {
+            return Ok(strict.then(|| "calibration records no VarLoop operating point".into()));
+        }
+        let config = read_json(&varloop)?;
+        let omega = &fitted["varloop_contrast_omega"];
+        let mismatch = fitted["varloop_passes"].as_u64() != config["default_passes"].as_u64()
+            || fitted["varloop_exit_tau"].as_f64() != config["default_exit_tau"].as_f64()
+            || !(omega.is_null() || omega.as_f64() == Some(0.0))
+            || fitted.get("varloop_options").is_some_and(|opts| *opts != self.varloop_options());
+        Ok(mismatch.then(|| "calibration was fitted at another VarLoop operating point".into()))
+    }
+}
+
+pub(crate) fn load(
+    dir: &Path,
+    options: ModelLoadOptions<'_>,
+    layout: PromptLayout,
+    orders: OptionOrders,
+    profile: Option<&TwoWayProfile<'_>>,
+) -> Result<(Value, CalibrationProvenance, Option<String>)> {
+    let explicit = matches!(options.calibration, CalibrationSource::File(_));
+    let off = matches!(options.calibration, CalibrationSource::Off);
+    let (mut path, graph_fallback) = match options.calibration {
+        CalibrationSource::File(path) => (path.to_path_buf(), false),
+        CalibrationSource::Automatic => automatic_file(dir, layout, profile.map(|p| p.engine))?,
+        CalibrationSource::Off => (PathBuf::new(), false),
     };
-    let (mut data, mut hash) = if !off && (explicit || path.exists()) {
+    let (mut data, mut hash) = if !off && (explicit || path.try_exists()?) {
         let (data, hash) = read(&path)?;
         (data, Some(hash))
     } else {
         (serde_json::json!({}), None)
     };
-    // Layout is checked before orders: a mismatch must not be rescued by an orders variant.
-    let mut unvalidated = layout_mismatch(&data, &path, layout)?;
+    // An automatic fallback outside the LlamaGraph family only supplies temperatures, even if the file
+    // predates the engine tag. An order-specific variant cannot rescue an engine or layout mismatch.
+    let mut unvalidated = if graph_fallback && data.as_object().is_some_and(|obj| !obj.is_empty()) {
+        Some("calibration was fitted on another engine".into())
+    } else {
+        layout_mismatch(&data, &path, layout)?
+    };
     if unvalidated.is_none() {
         if !explicit && !off && fitted_orders(&data)?.is_some_and(|o| o != orders) {
-            // Automatic names are CALIBRATION[.<layout>].json; the variant is CALIBRATION[.<layout>].o<orders>.json.
+            // Keep the selected engine and layout when looking up the order-specific file.
             let alt = path.with_extension(format!("o{orders}.json"));
-            if alt.exists() {
+            if alt.try_exists()? {
                 let (value, digest) = read(&alt)?;
                 // Validate the replacement too, so an incorrectly packaged orders file cannot certify another layout.
                 unvalidated = layout_mismatch(&value, &alt, layout)?;
@@ -167,17 +350,34 @@ pub(crate) fn load(
                 .map(|fitted| format!("calibration was fitted on {fitted} option order(s), served with {orders}"));
         }
     }
+    let fitted = &data["fitted_on"];
+    // This runtime serves the base weights without an adapter, even when their content matches.
+    let adapter = &fitted["adapter"];
+    let requires_adapter = !adapter.is_null() && adapter != "";
+    if requires_adapter && unvalidated.is_none() {
+        unvalidated = Some("calibration was fitted with an adapter, none is active".into());
+    }
+    let mut content_verified = false;
+    if let Some(profile) = profile.filter(|_| unvalidated.is_none()) {
+        let bindings = ["model_content", "model_weights"].map(|k| fitted.get(k).filter(|v| !v.is_null()));
+        unvalidated = profile.mismatch(&data, dir, options.strict_calibration, bindings)?;
+        content_verified = unvalidated.is_none() && bindings.iter().any(Option::is_some);
+    }
+    if let Some(why) = unvalidated.as_ref().filter(|_| profile.is_some() || requires_adapter) {
+        ensure!(!options.strict_calibration, "{}: {why} (--strict-calibration)", path.display());
+    }
     let mut provenance = CalibrationProvenance {
         path: (!off).then_some(path),
         content_sha256: hash,
         explicit,
         off,
-        strict,
+        strict: options.strict_calibration,
         identity_warning: None,
-        fitted_model: data.pointer("/fitted_on/model").and_then(Value::as_str).map(str::to_owned),
-        fitted_revision: data.pointer("/fitted_on/revision").and_then(Value::as_str).map(str::to_owned),
+        fitted_model: fitted["model"].as_str().map(str::to_owned),
+        fitted_revision: fitted["revision"].as_str().map(str::to_owned),
+        content_verified,
     };
-    if let Some(identity) = identity {
+    if let Some(identity) = options.served_identity {
         provenance.identity_warning = provenance.check_identity(identity)?;
     }
     Ok((data, provenance, unvalidated))

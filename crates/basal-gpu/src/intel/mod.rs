@@ -408,7 +408,7 @@ impl IntelBackend {
         ensure!(self.state_cache_bytes == 0, "Intel state cache is not implemented; use --state-cache-mb 0");
         let ranges = tree_ranges(p, c)?;
         ensure!(!read.is_empty() && read.iter().all(|&t| t < p.ids.len()), "invalid Intel readout positions");
-        let past = (!capture)
+        let past = (!capture && !p.two_way)
             .then(|| {
                 self.prefixes
                     .iter()
@@ -865,6 +865,21 @@ fn tree_ranges(p: &Packed, c: &LlamaConfig) -> Result<Vec<u32>> {
         p.ids.iter().all(|&i| (i as usize) < c.vocab) && p.pos.iter().all(|&i| (i as usize) < c.max_positions),
         "token/position exceeds model limits"
     );
+    if p.two_way {
+        ensure!(
+            p.last == [n - 1]
+                && p.state_len == 0
+                && p.prefix_len == n
+                && p.parent == [-1]
+                && p.pos.iter().copied().eq(0..n as u32),
+            "two-way attention requires an isolated, complete prompt"
+        );
+        let mut ranges = vec![0u32; n * 17];
+        for row in ranges.chunks_exact_mut(17) {
+            row[..3].copy_from_slice(&[1, 0, n as u32]);
+        }
+        return Ok(ranges);
+    }
     ensure!(!p.parent.is_empty() && p.parent.len() <= n + 1, "invalid Intel tree nodes");
     for (i, &parent) in p.parent.iter().enumerate() {
         ensure!(parent >= -1 && parent < (i as i32), "invalid Intel tree parent");

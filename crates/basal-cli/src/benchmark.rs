@@ -304,6 +304,91 @@ fn model_files(model: &ModelArgs, g: &GpuArgs, report: &mut Value) -> Result<(Pa
     Ok((dir, checkpoint_bytes, manifest))
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WeightBytes {
+    pub(crate) gpu: u64,
+    pub(crate) host: u64,
+}
+
+impl WeightBytes {
+    pub(crate) fn gpu_only(gpu: u64) -> Self {
+        Self { gpu, host: 0 }
+    }
+}
+
+/// Persistent decoder matrices only. Edge's dense originals and temporary GPU
+/// copies of offloaded matrices are not part of this lower bound.
+pub(crate) fn gemma_decoder_bytes(
+    dir: &Path,
+    cfg: &basal_core::architecture::GemmaConfig,
+    host_layers: usize,
+    precision: basal_gpu::Precision,
+) -> Result<WeightBytes> {
+    #[derive(Default, serde::Deserialize)]
+    struct Gauge {
+        u1_layers: Vec<usize>,
+        #[serde(default)]
+        u1_embed: bool,
+    }
+
+    ensure!(host_layers <= cfg.layers.len(), "gemma_host_layers exceeds the layer count");
+    // Both Edge and Compact name the packed projections by layer. The tied embedding
+    // is always materialized densely, even when Compact stores it in U1 on disk.
+    let path = dir.join("u1a16_gauge_meta.json");
+    let gauge = if cfg.text_only && path.try_exists()? {
+        let file = std::fs::File::open(path)?;
+        ensure!(file.metadata()?.len() <= 1 << 20, "U1 gauge metadata exceeds 1 MiB");
+        serde_json::from_reader(std::io::BufReader::new(file)).context("U1 gauge metadata")?
+    } else {
+        Gauge::default()
+    };
+
+    // GemmaConfig::validate bounds dimensions (including all 128 layers) well within u64.
+    let h = cfg.hidden as u64;
+    let ple = cfg.per_layer_input as u64 * cfg.layers.len() as u64;
+    // Only materialized U1 weights use compute precision. Ordinary dense weights
+    // are stored in 16 bits even when the decoder computes in FP32.
+    let dense_bytes = |u1: bool| if u1 && precision == basal_gpu::Precision::F32 { 4u64 } else { 2 };
+    let embedding = h * cfg.vocab as u64 * dense_bytes(gauge.u1_embed);
+    // The global PLE projection plus two per layer stay on device. Any offload moves the full PLE table.
+    let mut bytes = WeightBytes::gpu_only(embedding + 2 * h * ple * 3);
+    let table = 2 * ple * cfg.per_layer_vocab as u64;
+    if host_layers == 0 {
+        bytes.gpu += table;
+    } else {
+        bytes.host += table;
+    }
+    for (i, layer) in cfg.layers.iter().enumerate() {
+        let mut heads = 2 * layer.heads as u64; // Q and O
+        if !layer.shared_kv {
+            heads += layer.kv_heads as u64 * if layer.key_equals_value { 1 } else { 2 };
+        }
+        // Host layers keep either the ordinary MLP or the routed experts in RAM.
+        // On MoE layers the shared MLP and router always stay on the GPU.
+        let packed = gauge.u1_layers.contains(&i);
+        let mut projections = h * heads * layer.head_dim as u64;
+        let mlp = 3 * h * layer.intermediate as u64;
+        if i < host_layers && cfg.moe.is_none() {
+            bytes.host += mlp * dense_bytes(packed);
+        } else {
+            projections += mlp;
+        }
+        // 32 weights per U1 group on CUDA: 16 bytes of codes and one FP16 scale.
+        bytes.gpu += if packed { projections / 32 * 18 } else { projections * 2 };
+        if let Some(moe) = &cfg.moe {
+            let router = 2 * h * moe.experts as u64;
+            let experts = router * 3 * moe.intermediate as u64;
+            bytes.gpu += router;
+            if i < host_layers {
+                bytes.host += experts;
+            } else {
+                bytes.gpu += experts;
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 fn execute(
     model: &ModelArgs,
     g: &GpuArgs,
@@ -350,14 +435,14 @@ fn execute(
     let gpu = basal_gpu::gpu_memory(devices[0])?;
     report["device"] = json!(gpu);
     let mut guard = Guard::new(host.clone(), &gpu, options);
-    let first = guard.check(&host, &gpu, 0);
+    let first = guard.check(&host, &gpu, WeightBytes::default());
     report["resources"] = guard.report();
     // the other stages' devices (a layer split)
     let mut others = Vec::new();
     for &d in &devices[1..] {
         let gpu = basal_gpu::gpu_memory(d)?;
         let mut guard = Guard::new(host.clone(), &gpu, options);
-        let checked = guard.check(&host, &gpu, 0).with_context(|| format!("device {d}"));
+        let checked = guard.check(&host, &gpu, WeightBytes::default()).with_context(|| format!("device {d}"));
         others.push((d, gpu, guard, checked));
     }
     if let Some(split) = &g.layer_split {
@@ -388,29 +473,43 @@ fn execute(
     }
     // quantization exists for Llama only: an Omni (Gemma) model is refused before the preflight
     crate::config::check_architecture(&manifest, quantization, g.layer_split.is_some())?;
-    // none: the checkpoint size, as before; q8_0 / q4_k: the same with the projections at the format's block size;
+    let precision = crate::config::model_precision(&g.dtype, &manifest, devices[0])?;
     // Intel (always none): the resident weight buffers from the validated checkpoint header
     #[cfg(all(feature = "intel", not(feature = "cuda"), not(target_os = "macos")))]
-    let (weight_bytes, method) = (GpuBackend::estimated_weight_bytes(&dir, &manifest.config)?,
+    let (mut weights, method) = (WeightBytes::gpu_only(GpuBackend::estimated_weight_bytes(&dir, &manifest.config)?),
         "Intel: resident FP16 weight buffers estimated from the validated checkpoint header (embedding and lm_head rows are read on demand and excluded), not a measurement");
     #[cfg(not(all(feature = "intel", not(feature = "cuda"), not(target_os = "macos"))))]
-    let (weight_bytes, method) = (match &manifest.config {
-            basal_core::architecture::Architecture::Llama(c) => basal_gpu::estimated_weight_bytes(c, checkpoint_bytes, quantization)?,
-            // dense weights only (checked above)
-            basal_core::architecture::Architecture::Gemma4(_) | basal_core::architecture::Architecture::Qwen35(_) => checkpoint_bytes,
-        },
-        "estimate from format arithmetic (checkpoint size; q8_0 / q4_k: projection matrices at Q8_0 / Q4_K block size with padding), not a measurement");
+    let (mut weights, method) = match &manifest.config {
+        basal_core::architecture::Architecture::Gemma4(cfg)
+            if cfg!(feature = "cuda") && manifest.two_way.is_some() && g.layer_split.is_none() => {
+            let host_layers = g.model_options.gemma_host_layers.unwrap_or(0);
+            report["model"]["gemma_host_layers"] = json!(host_layers);
+            let bytes = gemma_decoder_bytes(&dir, cfg, host_layers, precision)?;
+            (bytes, "Lower bounds for CUDA and host decoder matrices. U1 projections use 4.5 bits on CUDA and decode densely on the host. \
+                Excludes media, VarLoop, norms and temporary buffers.")
+        }
+        basal_core::architecture::Architecture::Llama(c) => (
+            WeightBytes::gpu_only(basal_gpu::estimated_weight_bytes(c, checkpoint_bytes, quantization)?),
+            "estimate from format arithmetic (checkpoint size; q8_0 / q4_k: projection matrices at Q8_0 / Q4_K block size with padding), not a measurement",
+        ),
+        basal_core::architecture::Architecture::Gemma4(_) | basal_core::architecture::Architecture::Qwen35(_) => {
+            (WeightBytes::gpu_only(checkpoint_bytes), "checkpoint size estimate")
+        }
+    };
     // The supported pair has identical tensor shapes, file sizes and load precision, with independent weights.
-    let weight_bytes = weight_bytes
+    weights.gpu = weights
+        .gpu
         .checked_mul(resident_models)
         .and_then(|n| n.checked_add(report["model"]["exit_head_resident_bytes"].as_u64().unwrap_or(0)))
         .context("resident model/head weight estimate overflow")?;
+    weights.host = weights.host.checked_mul(resident_models).context("host weight estimate overflow")?;
     report["model"]["estimated_weight_bytes"] =
-        json!({"bytes": weight_bytes, "quantization": quantization.as_str(), "method": method});
-    report["model"]["estimated_resident_weight_bytes"] = json!(weight_bytes);
+        json!({"bytes": weights.gpu, "quantization": quantization.as_str(), "method": method});
+    report["model"]["estimated_resident_weight_bytes"] = json!(weights.gpu);
+    report["model"]["estimated_host_weight_bytes"] = json!(weights.host);
     match &g.layer_split {
         None => {
-            let preflight = guard.check(&host_memory()?, &basal_gpu::gpu_memory(g.device())?, weight_bytes);
+            let preflight = guard.check(&host_memory()?, &basal_gpu::gpu_memory(g.device())?, weights);
             report["resources"] = guard.report();
             preflight?;
         }
@@ -446,7 +545,7 @@ fn execute(
                 let bytes = bytes.checked_mul(resident_models).context("dual-model stage estimate overflow")?;
                 let stage_guard = if i == 0 { &mut guard } else { &mut others[i - 1].2 };
                 let checked = stage_guard
-                    .check(&host_memory()?, &basal_gpu::gpu_memory(stage.device)?, bytes)
+                    .check(&host_memory()?, &basal_gpu::gpu_memory(stage.device)?, WeightBytes::gpu_only(bytes))
                     .with_context(|| format!("stage {i} on device {}", stage.device));
                 let entry = &mut report["layer_split"]["devices"][i];
                 entry["estimated_weight_bytes"] = json!({"bytes": bytes, "layers": stage.layers,
@@ -464,12 +563,10 @@ fn execute(
     // it on its first device and checks it on every device before loading.
     let mut config = crate::config::model_ref(&model.model)?;
     report["model"]["resolved_revision"] = json!(config.revision);
-    config.dtype = g.dtype.clone();
     if let Some(table) = &g.gemm_table {
         config.gemm_table = table.to_string_lossy().into_owned();
     }
     let mut gpu_settings = g.clone();
-    let precision = crate::config::model_precision(&config.dtype, &manifest, devices[0])?;
     let resolved = crate::gemm_artifact::resolve(
         &crate::gemm_artifact::TableRequest::parse(&config.gemm_table)?,
         &manifest,
@@ -520,7 +617,7 @@ fn execute(
         Some(name) => name.to_string_lossy().into_owned(),
         None => format!("sha256:{}", t.digest()),
     });
-    report["settings"] = json!({"dtype": g.dtype, "inference_mode": g.inference_mode, "quantization": quantization.as_str(), "kernels": g.kernels, "readout": g.readout, "prefix_cache": !g.no_prefix_cache,
+    report["settings"] = json!({"dtype": g.dtype, "inference_mode": g.inference_mode, "quantization": quantization.as_str(), "kernels": g.kernels, "readout": g.readout, "prefix_cache": g.prefix_cache_enabled(&engine),
         "state_cache_mb": g.state_cache_mb, "gemm_table": gemm_table, "tree_max_tokens": g.tree_max_tokens,
         "max_batch_tokens": options.max_batch_tokens, "max_inflight": options.max_inflight,
         "max_large_inflight": options.max_large_inflight, "schedule": format!("{:?}", options.schedule),
@@ -541,13 +638,15 @@ fn execute(
     let host = host_memory()?;
     let gpu = engine.backend.memory()?;
     report["memory_after_load"] = json!({"host": host, "gpu": gpu});
-    let loaded = guard.check(&host, &gpu, 0);
+    let loaded = guard.check(&host, &gpu, WeightBytes::default());
     report["resources"] = guard.report();
     loaded?;
     let mut monitored = vec![(devices[0], guard, engine.backend.memory_probe())];
     for ((d, _, mut other, _), (pd, probe)) in others.into_iter().zip(probes.into_iter().skip(1)) {
         anyhow::ensure!(d == pd, "memory probe of device {pd}, expected {d}");
-        let loaded = other.check(&host_memory()?, &probe.snapshot()?, 0).with_context(|| format!("device {d}"));
+        let loaded = other
+            .check(&host_memory()?, &probe.snapshot()?, WeightBytes::default())
+            .with_context(|| format!("device {d}"));
         report["layer_split"]["devices"][monitored.len()]["resources"] = other.report();
         loaded?;
         monitored.push((d, other, probe));

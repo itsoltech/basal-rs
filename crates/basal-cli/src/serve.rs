@@ -5,10 +5,10 @@
 //! One thread owns the GPU engine; HTTP handlers (tokio) send jobs to it over a channel. The scheduler plans arriving
 //! requests (validation errors are answered at once), orders the waiting ones (`--schedule`: highest response ratio
 //! next by default, or arrival order) and admits the first one and every other waiting request that fits
-//! `max_batch_tokens` packed tokens. Idle requests start immediately; after a concurrent validated Omni Max batch a bounded
-//! 10 ms collection window coalesces returning clients. They run
-//! together with `Engine::run_plans`: the questions of all admitted requests share the forwards of each round (the
-//! budget counts a state shared by several requests once). A request larger than the budget runs alone; requests
+//! `max_batch_tokens` packed tokens. Idle requests start immediately. Selected Omni profiles briefly collect
+//! returning clients after concurrent batches. `Engine::run_plans` executes the admitted requests together in
+//! each round. The budget counts shared prefixes once on causal models and full prompt lengths on two-way models.
+//! A request larger than the budget runs alone. Requests
 //! whose client disconnected while waiting are dropped. More than `max_inflight` waiting or running requests are
 //! refused with 529 and `Retry-After: 1` (the TypeSafe API's status when it is overloaded).
 //!
@@ -368,10 +368,6 @@ impl McpDispatch {
     }
 }
 
-fn plan_prompts(p: &RequestPlan) -> Vec<&[u32]> {
-    p.prepared.iter().flat_map(|q| q.prompts()).collect()
-}
-
 /// Order in which waiting requests are admitted to a batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -438,9 +434,8 @@ impl Lane {
         let mut size = TrieSize::default();
         let mut rest = Vec::with_capacity(self.waiting.len());
         for mut w in self.waiting.drain(..) {
-            let prompts = plan_prompts(&w.plan);
-            if batch.is_empty() || size.tokens + size.growth(&prompts) <= self.max_batch_tokens {
-                size.insert(&prompts);
+            if batch.is_empty() || size.tokens + size.plan_growth(&w.plan) <= self.max_batch_tokens {
+                size.insert_plan(&w.plan);
                 // Both lanes leave queued only on admission, after planning and any long-lane handoff.
                 drop(w.job.queued.take());
                 batch.push((w.job, w.plan));
@@ -570,9 +565,8 @@ fn scheduler<B: Backend>(
             }
             match planned {
                 Ok(plan) => {
-                    let mut size = TrieSize::default();
-                    size.insert(&plan_prompts(&plan));
-                    let w = Waiting { job, plan, tokens: size.tokens.max(1) };
+                    let tokens = TrieSize::default().plan_growth(&plan).max(1);
+                    let w = Waiting { job, plan, tokens };
                     match &long {
                         Some((tx, limit)) if w.tokens > *limit => {
                             if let Err(e) = tx.send(w) {
@@ -1230,6 +1224,9 @@ fn metadata_for_model<B: Backend>(engine: &Engine<B>) -> Value {
     });
     if manifest.layout != basal_core::prompt::PromptLayout::Canonical {
         metadata["layout"] = manifest.layout.as_str().into();
+    }
+    if let Some(limits) = manifest.two_way {
+        metadata["two_way"] = json!({"max_prompt": limits.max_prompt, "max_record": limits.max_record});
     }
     let thinking = engine.thinking_profile();
     if let Some(caps) = engine.backend.early_exit_caps() {

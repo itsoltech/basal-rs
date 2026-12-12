@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 
 use crate::decision::{self, answer, calibrate, canonical_average, softmax};
 use crate::execution::{BackgroundSupport, ExecutionError, StopToken, WorkClass};
-use crate::manifest::ModelManifest;
-use crate::pack::{chunks, pack, pack_tree, Packed, TrieSize};
+use crate::manifest::{ModelManifest, TwoWay};
+use crate::pack::{chunks, chunks_with_budget, pack_slices, two_way_rows, Packed, TrieSize};
 use crate::planner::{
     BackendCaps, HostStaging, PlanBudget, PlanCaps, PlanContext, PlanError, PlanOptions, PlanStage, PlannerLoadError,
     RequestPlanner, TOKENIZER_BYTES_PER_BYTE,
@@ -34,7 +34,7 @@ pub trait Backend {
     /// [`Backend::end_generation`]. Forks must start without a session. Default: recompute the full prefix.
     fn generation_logits(&mut self, prefix: &[u32], codes: &[u32]) -> Result<Vec<f32>> {
         ensure!(!prefix.is_empty() && !codes.is_empty(), "empty generation prefix/readout");
-        let row = crate::pack::pack(&[prefix.to_vec()]);
+        let row = pack_slices(&[prefix]);
         let codes = [codes.to_vec()];
         let mut out = self.letter_logits(&[&row], &[&codes])?;
         ensure!(out.len() == 1 && out[0].len() == 1, "generation readout shape mismatch");
@@ -254,6 +254,8 @@ pub struct OrderJob {
 pub struct Prepared {
     pub item: Item,
     pub orders: Vec<OrderJob>,
+    /// Per-question trie for reference exports. Two-way models execute isolated rows built from `orders`
+    /// once the complete request is known.
     pub packed: Packed,
     /// Tokens up to and including the state (only with `Engine::mark_state`).
     pub state_len: usize,
@@ -464,6 +466,9 @@ impl<B: Backend> Engine<B> {
     /// prompts that differ in the state (and question for noncanonical layouts). Rows reuse it only on an exact
     /// token match; varying both prevents the qfirst probe question from entering the static prefix.
     pub fn warm_static_prefixes(&mut self) -> Result<Vec<usize>> {
+        if self.manifest.two_way.is_some() {
+            return Ok(Vec::new());
+        }
         let mut lens = Vec::new();
         for lang in [crate::prompt::Lang::Pl, crate::prompt::Lang::En] {
             let a = self.tok.encode(&render_model_with_layout(
@@ -503,7 +508,7 @@ impl<B: Backend> Engine<B> {
             }
             return Ok(results);
         }
-        self.run_with_policy(prepared, batching, policy.as_deref())
+        self.run_with_policy(prepared, batching, policy.as_deref(), |i| i)
     }
 
     fn run_with_policy(
@@ -511,6 +516,7 @@ impl<B: Backend> Engine<B> {
         prepared: &[Prepared],
         batching: Batching,
         policy: Option<&str>,
+        request_of: impl Fn(usize) -> usize,
     ) -> Result<Vec<ItemResult>> {
         if let Some(policy) = policy {
             self.backend
@@ -520,6 +526,9 @@ impl<B: Backend> Engine<B> {
         }
         if let Some(policy) = policy.filter(|p| *p != "off") {
             return self.run_exit(prepared, policy);
+        }
+        if let Some(limits) = self.manifest.two_way {
+            return self.run_two_way(prepared, batching, request_of, limits);
         }
         // forwards -> rows -> (questions of the row, packed row)
         let calls: Vec<Vec<(Vec<usize>, Packed)>> = match batching {
@@ -595,7 +604,63 @@ impl<B: Backend> Engine<B> {
         Ok(out.into_iter().map(Option::unwrap).collect())
     }
 
+    /// Each request occupies a contiguous range in this round. Compute the record cap before sorting,
+    /// then send one row per order even for over-limit prompts and restore the original readout order.
+    fn run_two_way(
+        &mut self,
+        prepared: &[Prepared],
+        batching: Batching,
+        request_of: impl Fn(usize) -> usize,
+        limits: TwoWay,
+    ) -> Result<Vec<ItemResult>> {
+        let mut jobs = Vec::new();
+        let mut start = 0;
+        while start < prepared.len() {
+            let request = request_of(start);
+            let mut end = start + 1;
+            while end < prepared.len() && request_of(end) == request {
+                end += 1;
+            }
+            let group = &prepared[start..end];
+            ensure!(group.iter().all(|p| !p.orders.is_empty()), "empty decision orders");
+            let orders = group.iter().flat_map(|p| &p.orders);
+            let prompts: Vec<_> = orders.clone().map(|o| o.input_ids.as_slice()).collect();
+            jobs.extend(orders.zip(two_way_rows(&prompts, &limits)));
+            start = end;
+        }
+        let lens: Vec<_> = jobs.iter().map(|(order, _)| order.input_ids.len()).collect();
+        let calls = match batching {
+            Batching::Single => (0..jobs.len()).map(|i| vec![i]).collect(),
+            Batching::Budget => chunks(&lens),
+            Batching::Tree => chunks_with_budget(&lens, self.forward_max_tokens),
+        };
+        let mut logits = vec![None; jobs.len()];
+        for call in calls {
+            self.check_stop()?;
+            let rows =
+                call.iter().map(|&i| Packed::isolated(&jobs[i].0.input_ids, jobs[i].1)).collect::<Result<Vec<_>>>()?;
+            let refs: Vec<_> = rows.iter().collect();
+            let letters: Vec<_> = call.iter().map(|&i| std::slice::from_ref(&jobs[i].0.letter_ids)).collect();
+            let results = self.backend.letter_logits(&refs, &letters)?;
+            ensure!(results.len() == call.len(), "two-way row count mismatch");
+            for (i, row) in call.into_iter().zip(results) {
+                let [values]: [_; 1] = row.try_into().map_err(|_| anyhow::anyhow!("expected one readout per row"))?;
+                ensure!(values.len() == jobs[i].0.letter_ids.len(), "two-way code count mismatch");
+                logits[i] = Some(values);
+            }
+        }
+        let mut logits = logits.into_iter();
+        prepared
+            .iter()
+            .map(|p| {
+                let values = logits.by_ref().take(p.orders.len()).collect::<Option<_>>().context("missing readout")?;
+                Ok(self.finish(p, values))
+            })
+            .collect()
+    }
+
     fn run_exit(&mut self, prepared: &[Prepared], policy: &str) -> Result<Vec<ItemResult>> {
+        ensure!(self.manifest.two_way.is_none(), "trained early exits require a causal model");
         let units = crate::early_exit::units(prepared)?;
         let mut logits: Vec<Vec<Option<Vec<f32>>>> = prepared.iter().map(|p| vec![None; p.orders.len()]).collect();
         for chunk in crate::early_exit::chunks(&units) {
@@ -662,7 +727,7 @@ impl<B: Backend> Engine<B> {
     pub fn plan_options(&self) -> PlanOptions {
         PlanOptions {
             overflow: self.overflow,
-            mark_state: self.mark_state,
+            mark_state: self.mark_state && self.manifest.two_way.is_none(),
             large_choice: self.large_choice,
             large_choice_strategy: self.large_choice_strategy,
         }
@@ -859,6 +924,7 @@ impl<B: Backend> Engine<B> {
     /// Evidence spans of one question (upstream `Evidence.spans`): a separate canonical prompt forward in the
     /// original option order, including when decisions use another layout; empty when no token lies in the state.
     fn evidence_for(&mut self, item: &Item, limit: Option<usize>) -> Result<Value> {
+        ensure!(self.manifest.two_way.is_none(), "evidence requires a causal decision prompt");
         let Some(inp) =
             crate::evidence::input_format(&self.tok, &self.manifest.bos_token, item, self.manifest.prompt_format)?
         else {
@@ -883,7 +949,7 @@ impl<B: Backend> Engine<B> {
         let Some(media) = media else {
             // One request: an active backend default gates all its questions together, unlike `run`.
             let policy = self.backend.early_exit_caps().map(|c| c.default_policy().to_owned());
-            return self.run_with_policy(prepared, batching, policy.as_deref());
+            return self.run_with_policy(prepared, batching, policy.as_deref(), |_| 0);
         };
         self.backend.begin_media(media)?;
         let result = (|| {
@@ -905,6 +971,10 @@ impl<B: Backend> Engine<B> {
     /// (first round, then the final round of grouped large choices), as a server batches waiting requests.
     pub fn run_plans(&mut self, plans: &[&RequestPlan]) -> Result<Vec<PlanOutput>> {
         self.check_stop()?;
+        ensure!(
+            plans.iter().all(|plan| plan.isolated_prompts == self.manifest.two_way.is_some()),
+            "request plan and engine disagree on two-way reading"
+        );
         let mut outputs = self.run_decision_plans(plans)?;
         self.apply_thinking(plans, &mut outputs)?;
         if !plans.iter().any(|p| p.tasks.is_some()) {
@@ -1015,7 +1085,9 @@ impl<B: Backend> Engine<B> {
             all.extend(p.prepared.iter().cloned());
         }
         let policy = plans.first().and_then(|p| p.early_exit.as_deref());
-        let mut results = self.run_with_policy(&all, self.request_batching, policy)?;
+        // Empty plans can share an offset. Only the identity of the owning request matters for two-way reading.
+        let request_of = |i| offs.partition_point(|&off| off <= i);
+        let mut results = self.run_with_policy(&all, self.request_batching, policy, request_of)?;
         // A dependent prompt may overflow even after the planner's heuristic probe. Refuse its whole plan,
         // including sibling grouped questions and task continuations, while keeping other requests in the batch.
         let mut context_errors = vec![Vec::new(); plans.len()];
@@ -1050,8 +1122,8 @@ impl<B: Backend> Engine<B> {
                             context_errors[pi].push(error);
                             break;
                         }
-                        redo.packed = pack(&redo.orders.iter().map(|o| o.input_ids.clone()).collect::<Vec<_>>());
-                        if self.mark_state {
+                        redo.packed = pack_slices(&redo.prompts());
+                        if self.mark_state && self.manifest.two_way.is_none() {
                             redo.state_len = self.state_len(&redo)?;
                             redo.packed.state_len = redo.state_len.min(redo.packed.prefix_len);
                         }
@@ -1061,7 +1133,7 @@ impl<B: Backend> Engine<B> {
                 }
             }
             self.check_stop()?;
-            let rerun = self.run_with_policy(&reverse, self.request_batching, policy)?;
+            let rerun = self.run_with_policy(&reverse, self.request_batching, policy, |i| request_of(owners[i]))?;
             for ((i, p2), r2) in owners.into_iter().zip(&reverse).zip(rerun) {
                 second_tokens[i] = p2.orders[0].input_ids.len();
                 let mut both = all[i].clone();
@@ -1140,7 +1212,7 @@ impl<B: Backend> Engine<B> {
                 break;
             }
             self.check_stop()?;
-            let res = self.run_with_policy(&prep, self.request_batching, policy)?;
+            let res = self.run_with_policy(&prep, self.request_batching, policy, |i| large[owners[i].0].owner)?;
             for l in large.iter_mut() {
                 if l.finalists.is_none() && context_errors[l.owner].is_empty() {
                     l.last.clear();
@@ -1447,9 +1519,8 @@ impl<B: Backend> Engine<B> {
 /// its own row; [`TrieSize`] ignores the trie depth limit).
 fn tree_rows(prepared: &[Prepared], max_tokens: usize) -> Vec<(Vec<usize>, Packed)> {
     let row = |idx: &[usize]| -> Packed {
-        let toks: Vec<Vec<Vec<u32>>> =
-            idx.iter().map(|&i| prepared[i].orders.iter().map(|o| o.input_ids.clone()).collect()).collect();
-        let mut p = pack_tree(&toks);
+        let prompts: Vec<_> = idx.iter().flat_map(|&i| &prepared[i].orders).map(|o| o.input_ids.as_slice()).collect();
+        let mut p = pack_slices(&prompts);
         p.state_len = idx.iter().map(|&i| prepared[i].state_len).min().unwrap_or(0).min(p.prefix_len);
         p
     };
@@ -1501,8 +1572,14 @@ pub fn prepare_format_with_layout(
 
 /// Upper bound of a rendered prompt of `item` with `opts` (template text, the item's strings and media
 /// placeholders), doubled for string growth.
-fn render_bound(bos: &str, item: &Item, opts: &[&str], media: Option<&crate::media::ProcessedMedia>) -> u64 {
-    let text = item.state.len() + item.question.len() + opts.iter().map(|o| o.len() + 8).sum::<usize>();
+fn render_bound(
+    bos: &str,
+    state: &str,
+    question: &str,
+    opts: &[&str],
+    media: Option<&crate::media::ProcessedMedia>,
+) -> u64 {
+    let text = state.len() + question.len() + opts.iter().map(|o| o.len() + 8).sum::<usize>();
     let placeholders: usize = media.map_or(0, |m| {
         m.items
             .iter()
@@ -1538,18 +1615,28 @@ pub(crate) fn prepare_protocol(
     ensure!(media.is_none() || layout == PromptLayout::Canonical, "images and audio require the canonical layout");
     item.prompt_format = fmt;
     let k = item.options.len();
+    // At most one three-byte zero-width space per input byte (including overlapping matches), with
+    // room for string growth. Only user fields are escaped, never chat or media control tokens.
+    let _escaped = if let Some(b) = budget {
+        let text = item.state.len() + item.question.len() + item.options.iter().map(String::len).sum::<usize>();
+        Some(b.reserve(PlanStage::Tokens, (text as u64).saturating_mul(8).saturating_add(k as u64 * 64))?)
+    } else {
+        None
+    };
+    let state = tok.defang(&item.state);
+    let question = tok.defang(&item.question);
+    let options: Vec<_> = item.options.iter().map(|o| tok.defang(o)).collect();
     let mut orders = Vec::new();
     for perm in decision::orders(k) {
-        let opts: Vec<&str> = perm.iter().map(|&j| item.options[j].as_str()).collect();
+        let opts: Vec<&str> = perm.iter().map(|&j| options[j].as_ref()).collect();
         let mut rendered = match budget {
-            Some(b) => Some(b.reserve(PlanStage::Tokens, render_bound(bos, &item, &opts, media))?),
+            Some(b) => Some(b.reserve(PlanStage::Tokens, render_bound(bos, &state, &question, &opts, media))?),
             None => None,
         };
         let mut asset_order = None;
         let prompt = match media {
             Some(media) if media.asset_markers.is_some() => {
-                let raw =
-                    render_model_with_layout(chat, fmt, layout, bos, &item.state, &item.question, &opts, item.lang)?;
+                let raw = render_model_with_layout(chat, fmt, layout, bos, &state, &question, &opts, item.lang)?;
                 let (prompt, indices) = crate::systemone::substitute(
                     &raw,
                     media.asset_markers.as_deref().unwrap_or_default(),
@@ -1558,10 +1645,8 @@ pub(crate) fn prepare_protocol(
                 asset_order = Some(indices);
                 prompt
             }
-            Some(media) => {
-                crate::prompt::render_media(chat, fmt, bos, &item.state, &item.question, &opts, item.lang, media)?
-            }
-            None => render_model_with_layout(chat, fmt, layout, bos, &item.state, &item.question, &opts, item.lang)?,
+            Some(media) => crate::prompt::render_media(chat, fmt, bos, &state, &question, &opts, item.lang, media)?,
+            None => render_model_with_layout(chat, fmt, layout, bos, &state, &question, &opts, item.lang)?,
         };
         let (ids, transient) = match (budget, rendered.as_mut()) {
             (Some(b), Some(r)) => {
@@ -1578,6 +1663,7 @@ pub(crate) fn prepare_protocol(
             _ => (None, None),
         };
         let input_ids = tok.encode(&prompt)?;
+        ensure!(!input_ids.is_empty(), "empty decision prompt after tokenization");
         let Some(letter_ids) = tok.code_ids(fmt, &prompt, &input_ids, k)? else {
             bail!("option letters are not single tokens for this tokenizer ({k} options)");
         };
@@ -1601,7 +1687,7 @@ pub(crate) fn prepare_protocol(
         }
         None => None,
     };
-    let packed = pack(&orders.iter().map(|o| o.input_ids.clone()).collect::<Vec<_>>());
+    let packed = pack_slices(&orders.iter().map(|o| o.input_ids.as_slice()).collect::<Vec<_>>());
     if let Some(r) = packed_reservation {
         r.retain();
     }
@@ -1671,6 +1757,8 @@ pub enum QuestionPlan {
 
 #[derive(Clone, Debug)]
 pub struct RequestPlan {
+    /// A two-way model charges and executes each option order separately even when the record falls back.
+    pub(crate) isolated_prompts: bool,
     /// Effective trained-exit policy frozen at planning, None for a plain backend.
     pub early_exit: Option<String>,
     pub thinking: crate::thinking::ThinkRequest,

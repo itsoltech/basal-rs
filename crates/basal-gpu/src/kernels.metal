@@ -103,7 +103,7 @@ INSTANTIATE(bfloat, bf16)
 // Tree attention (f32, flash style) on simdgroup matrices, invariant to how questions are packed (the work units of
 // attn_tree_f32 in kernels.cu): a unit is one block (node) of a packed row. Its keys are, in this order, the
 // precomputed prefix (np keys, pk/pv = [NKV, np, HD]), the token ranges of its ancestor blocks from the root down and
-// its own range (last range, causal). Keys are tiled by their ordinal in that sequence and every query row is
+// its own range (last range). Keys are tiled by their ordinal in that sequence and every query row is
 // computed from its own Q row and these tiles only, so its result does not depend on what else shares the row or the
 // forward. qkv = the qkv_rope output over T tokens, out = [NH, T, HD]. Threadgroups: x = sum over units of
 // ceil(rep * q_len / (8 * nsg)), y = NKV; nsg <= ATT_SG simdgroups of 8 query rows (any nsg gives the same result).
@@ -121,7 +121,7 @@ INSTANTIATE(bfloat, bf16)
 #define ATT_NEG (-3.0e38f)
 
 struct TreeUnit {
-    uint np, q_off, q_len, tile0, nr, pad0, pad1, pad2;
+    uint np, q_off, q_len, tile0, nr, two_way, pad1, pad2;
     uint r_off[TREE_MAXR], r_len[TREE_MAXR];
 };
 
@@ -157,8 +157,11 @@ kernel void attn_tree_f32(device const float *qkv [[buffer(0)]], device const fl
     for (uint i = 0; i < U.nr; i++) lk += U.r_len[i];
     const uint base_own = lk - U.r_len[U.nr - 1];  // ordinal of the first key of the own block
     // keys after the last one visible to any row of this threadgroup contribute exactly 0 and are not visited
-    uint vis_end = 0;
-    for (uint r = r0; r < min(r0 + bq, rows); r++) vis_end = max(vis_end, base_own + r % U.q_len + 1);
+    uint vis_end = lk;
+    if (!U.two_way) {
+        vis_end = 0;
+        for (uint r = r0; r < min(r0 + bq, rows); r++) vis_end = max(vis_end, base_own + r % U.q_len + 1);
+    }
     device const float *q = qkv, *k = qkv + (ulong)NH * T * ATT_HD, *v = k + (ulong)NKV * T * ATT_HD;
     simdgroup_float8x8 qf[ATT_HD / 8];
     for (uint h = 0; h < 2; h++) {
@@ -181,7 +184,7 @@ kernel void attn_tree_f32(device const float *qkv [[buffer(0)]], device const fl
     const uint fm = (lane / 16) * 4 + (lane / 2) % 4, fn = (lane / 8 % 2) * 4 + (lane % 2) * 2;
     const uint r = r0 + sg * 8 + fm;
     const bool ok = r < rows;
-    const uint lim = ok ? base_own + r % U.q_len : 0;  // last visible key ordinal of the row
+    const uint lim = ok ? (U.two_way ? lk - 1 : base_own + r % U.q_len) : 0;  // last visible key ordinal of the row
     float m = ATT_NEG, l = 0.f;
     for (uint j0 = 0; j0 < vis_end; j0 += ATT_BK) {
         for (uint i = tid; i < ATT_BK * ATT_HD / 4; i += nthr) {

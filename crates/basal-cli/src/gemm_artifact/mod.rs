@@ -20,7 +20,7 @@
 //!   version (`<gemm_cache>/bindings/`), else, for a v1 compatibility profile only, the table of an earlier cache
 //!   `<gemm_cache>/<model>-<dtype>.json` (imported into the store with its algorithms, the source left as it is),
 //!   else the first valid bundled table the model profile pins, else Llama searches a table (stored and bound),
-//!   Gemma uses fixed per-prompt GEMMs. Tables made or imported here are `adaptive/local` (`bundled` when the digest
+//!   Gemma uses the profile’s GEMM fallback. Tables made or imported here are `adaptive/local` (`bundled` when the digest
 //!   is a table of this build).
 //! - `pinned` (reproducible): only a bundled table pinned by the model profile; none is an error.
 //! - `sha256:<hex>` (reproducible): exactly that artifact, bundled or in the store; absent is an error.
@@ -408,7 +408,7 @@ fn pinned_problem(v: &Value, dtype: &str, shapes: &[(usize, usize)]) -> Option<S
 }
 
 /// Why a backend requiring invariant GEMMs would refuse table `v` in a `dtype` forward: a batch-invariant table
-/// with at least one entry, all of `dtype`. Shapes it does not cover keep the fixed per-prompt GEMMs.
+/// with at least one entry, all of `dtype`. Uncovered shapes use the resolved GEMM fallback.
 fn invariant_problem(v: &Value, dtype: &str) -> Option<String> {
     let entries = v["entries"].as_array().map_or(&[][..], Vec::as_slice);
     if v["invariant"].as_bool() != Some(true) {
@@ -597,7 +597,7 @@ pub fn resolve(
         basal_core::architecture::Architecture::Gemma4(_) | basal_core::architecture::Architecture::Qwen35(_)
     ) {
         crate::note!(
-            "{name}: using fixed per-prompt GEMMs; an invariant table for this GPU can be generated with gemm-search"
+            "{name}: using the profile’s GEMM fallback; an invariant table for this GPU can be generated with gemm-search"
         );
         return Ok(ResolvedGemm { table: None, tables_apply: true, reproducibility });
     }

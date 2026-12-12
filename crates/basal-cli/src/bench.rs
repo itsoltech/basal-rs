@@ -24,6 +24,24 @@ fn single_order(mut p: Prepared) -> Prepared {
     p
 }
 
+/// Two-way checkpoints always run each order separately, including causal fallback.
+pub(crate) fn forward_tokens<B: Backend>(engine: &Engine<B>, p: &Prepared) -> usize {
+    if engine.manifest.two_way.is_some() {
+        p.orders.iter().map(|order| order.input_ids.len()).sum()
+    } else {
+        p.packed.ids.len()
+    }
+}
+
+pub(crate) fn tree_tokens<B: Backend>(engine: &Engine<B>, prepared: &[Prepared]) -> usize {
+    if engine.manifest.two_way.is_some() {
+        return prepared.iter().map(|p| forward_tokens(engine, p)).sum();
+    }
+    let toks: Vec<Vec<Vec<u32>>> =
+        prepared.iter().map(|p| p.orders.iter().map(|o| o.input_ids.clone()).collect()).collect();
+    basal_core::pack::pack_tree(&toks).ids.len()
+}
+
 pub fn bench<B: Backend>(engine: &mut Engine<B>, reference: &Path, lat_n: usize, batch: Batching) -> Result<Value> {
     let recs = read_jsonl(&reference.join("bench.jsonl"))?;
     let items: Vec<Item> = recs.iter().map(bench_item).collect::<Result<_>>()?;
@@ -66,9 +84,10 @@ pub fn bench<B: Backend>(engine: &mut Engine<B>, reference: &Path, lat_n: usize,
         two.push((t_end - t).as_secs_f64() * 1e3);
         prep_ms.push((t_mid - t).as_secs_f64() * 1e3);
         fwd_ms.push((t_end - t_mid).as_secs_f64() * 1e3);
-        tokens.push(p.packed.ids.len() as f64);
+        let packed_tokens = forward_tokens(engine, &p);
+        tokens.push(packed_tokens as f64);
         if idx >= 5 {
-            per_item.push(json!({"index": idx, "packed_tokens": p.packed.ids.len(), "lat1_ms": one[idx],
+            per_item.push(json!({"index": idx, "packed_tokens": packed_tokens, "lat1_ms": one[idx],
                                  "lat2_ms": two[idx], "lat2_prepare_ms": prep_ms[idx], "lat2_forward_ms": fwd_ms[idx]}));
         }
     }
@@ -119,12 +138,8 @@ pub fn bench_requests<B: Backend>(engine: &mut Engine<B>, requests: &Path, reps:
     for r in read_jsonl(requests)? {
         let body = &r["request"];
         let prepared = engine.prepare_request(body).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let separate: usize = prepared.iter().map(|p| p.packed.ids.len()).sum();
-        let tree: usize = {
-            let toks: Vec<Vec<Vec<u32>>> =
-                prepared.iter().map(|p| p.orders.iter().map(|o| o.input_ids.clone()).collect()).collect();
-            basal_core::pack::pack_tree(&toks).ids.len()
-        };
+        let separate: usize = prepared.iter().map(|p| forward_tokens(engine, p)).sum();
+        let tree = tree_tokens(engine, &prepared);
         let resp = engine.decide(body).map_err(|e| anyhow::anyhow!("{e}"))?; // warm-up
         let mut lat = Vec::with_capacity(reps);
         for _ in 0..reps {

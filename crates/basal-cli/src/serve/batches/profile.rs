@@ -22,7 +22,7 @@ use super::store::{Fingerprint, PlannerVersion, WorkerTarget};
 
 /// Contract version of offline planning: bump it whenever prompts, planning or result serialization change, so
 /// queued batches are never executed by a different planner.
-pub(crate) const PLANNER_VERSION: &str = "basal-planner.5";
+pub(crate) const PLANNER_VERSION: &str = "basal-planner.6";
 
 /// Files of a model directory that change its results (in this order); missing optional files are recorded as
 /// absent. Safetensors shards come from `model.safetensors.index.json` when present.
@@ -215,8 +215,9 @@ impl ModelProfile {
             Some(table) => field(table),
             None => field(b"no-gemm-table"),
         }
-        let mut files: Vec<String> = MODEL_FILES.iter().map(|f| (*f).to_string()).collect();
-        files.extend(self.calibration_files().map_err(|e| read("CALIBRATION*.json", e))?);
+        let mut files: Vec<String> =
+            MODEL_FILES.iter().chain(crate::config::CORTEX_FILES).map(|f| (*f).to_string()).collect();
+        files.extend(self.sidecar_files().map_err(|e| read("model sidecars", e))?);
         files.extend(self.shards().map_err(|e| read("model.safetensors.index.json", e))?);
         for name in files {
             let path = self.dir.join(&name);
@@ -236,12 +237,15 @@ impl ModelProfile {
         ProfileError::Invalid { model: self.name.clone(), reason: reason.into() }
     }
 
-    /// `CALIBRATION.json` and its per-order variants, sorted.
-    fn calibration_files(&self) -> std::io::Result<Vec<String>> {
+    /// Calibration variants and U1 A16 Edge caches in deterministic order.
+    fn sidecar_files(&self) -> std::io::Result<Vec<String>> {
         let mut names = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let name = entry?.file_name();
-            if let Some(name) = name.to_str().filter(|n| n.starts_with("CALIBRATION") && n.ends_with(".json")) {
+            if let Some(name) = name.to_str().filter(|n| {
+                (n.starts_with("CALIBRATION") && n.ends_with(".json"))
+                    || (n.starts_with("u1_a16_cache_") && n.ends_with(".safetensors"))
+            }) {
                 names.push(name.to_string());
             }
         }

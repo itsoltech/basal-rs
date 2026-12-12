@@ -1,7 +1,7 @@
 enable f16;
 struct Params { shape: vec4<u32>, extra: vec4<u32> }
 @group(0) @binding(0) var<storage, read> qkv: array<f32>;
-// Per query: count, then up to eight (start,end) ancestor ranges, ending at this query.
+// Per query: count, then up to eight (start,end) visible ranges. Two-way queries read the whole prompt.
 @group(0) @binding(1) var<storage, read> ranges: array<u32>;
 @group(0) @binding(2) var<storage, read> prefix: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f16>;

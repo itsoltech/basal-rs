@@ -13,6 +13,7 @@ use basal_core::engine::Prepared;
 use basal_core::{Backend, DecideError, Engine};
 use serde_json::{json, Value};
 
+use crate::export::{masks, order_json, pack_json};
 use crate::reference::{bench_item, f64s, read_jsonl, str_of};
 use crate::stats::{quality, summary, tv};
 
@@ -32,6 +33,10 @@ pub fn known_deviation(case: &str, item: &str) -> Option<&'static str> {
     }
 }
 
+fn orders(item: &Value) -> &[Value] {
+    item["orders"].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
 #[derive(Default)]
 struct TokenCheck {
     orders: usize,
@@ -44,16 +49,19 @@ impl TokenCheck {
         json!({"orders_compared": self.orders, "mismatches": self.mismatches, "known_deviations": self.deviations})
     }
 
-    /// Records with `orders[{perm, prompt, input_ids, letter_ids}]` and `pack{prefix_len, packed_len}`.
+    /// Compare order inputs, optional two-way masks and packing metadata.
     fn compare(&mut self, tag: &str, a: &Value, b: &Value, deviation: Option<&str>) -> bool {
         let mut diffs = Vec::new();
-        let (ao, bo) =
-            (a["orders"].as_array().cloned().unwrap_or_default(), b["orders"].as_array().cloned().unwrap_or_default());
+        let (ao, bo) = (orders(a), orders(b));
         if ao.len() != bo.len() {
             diffs.push(format!("orders {} vs {}", ao.len(), bo.len()));
         }
-        for (k, (x, y)) in ao.iter().zip(&bo).enumerate() {
+        for (k, (x, y)) in ao.iter().zip(bo).enumerate() {
             self.orders += 1;
+            // Older reference exports have no mask metadata.
+            if x.get("two_way").is_some() && (!x["two_way"].is_boolean() || x["two_way"] != y["two_way"]) {
+                diffs.push(format!("order {k}: two_way"));
+            }
             for field in ["prompt", "input_ids", "letter_ids", "perm"] {
                 if x[field] != y[field] {
                     diffs.push(format!("order {k}: {field}"));
@@ -78,12 +86,9 @@ impl TokenCheck {
     }
 }
 
-fn prepared_json(p: &Prepared) -> Value {
-    json!({
-        "name": p.item.name,
-        "orders": p.orders.iter().map(|o| json!({"perm": o.perm, "prompt": o.prompt, "input_ids": o.input_ids, "letter_ids": o.letter_ids})).collect::<Vec<_>>(),
-        "pack": {"prefix_len": p.packed.prefix_len, "packed_len": p.packed.ids.len(), "readout_cols": p.packed.last},
-    })
+fn prepared_json(p: &Prepared, masks: &mut impl Iterator<Item = bool>) -> Value {
+    let orders: Vec<_> = p.orders.iter().map(|o| order_json(o, None, masks.next())).collect();
+    json!({"name": p.item.name, "orders": orders, "pack": pack_json(p)})
 }
 
 fn error_of(case: &Value) -> Option<Value> {
@@ -103,7 +108,8 @@ pub fn check_prompts<B: Backend>(engine: &Engine<B>, reference: &Path) -> Result
     let mut tc = TokenCheck::default();
     for rec in read_jsonl(&reference.join("bench.jsonl"))? {
         let p = engine.prepare(bench_item(&rec)?)?;
-        tc.compare(&format!("bench/{}", rec["index"]), &rec, &prepared_json(&p), None);
+        let mut flags = masks(std::slice::from_ref(&p), engine.manifest.two_way);
+        tc.compare(&format!("bench/{}", rec["index"]), &rec, &prepared_json(&p, &mut flags), None);
     }
     let mut cases = Vec::new();
     for case in read_jsonl(&reference.join("systemone.jsonl"))? {
@@ -117,12 +123,15 @@ pub fn check_prompts<B: Backend>(engine: &Engine<B>, reference: &Path) -> Result
             };
         let ours_error = match prepared {
             Ok(prep) => {
+                let mut flags = masks(&prep, engine.manifest.two_way);
                 for p in &prep {
+                    // Consume every order, even if a question is absent from the reference.
+                    let item = prepared_json(p, &mut flags);
                     let same = match item_named(&case, &p.item.name) {
                         Some(r) => tc.compare(
                             &format!("systemone/{id}/{}", p.item.name),
                             r,
-                            &prepared_json(p),
+                            &item,
                             known_deviation(id, &p.item.name),
                         ),
                         None => false,
@@ -156,7 +165,7 @@ struct Numeric {
 impl Numeric {
     fn add(&mut self, tag: &str, a: &Value, b: &Value) {
         self.items += 1;
-        for (x, y) in a["orders"].as_array().into_iter().flatten().zip(b["orders"].as_array().into_iter().flatten()) {
+        for (x, y) in orders(a).iter().zip(orders(b)) {
             self.logit.extend(f64s(&x["letter_logits"]).iter().zip(f64s(&y["letter_logits"])).map(|(p, q)| q - p));
             self.order_prob.extend(f64s(&x["probs"]).iter().zip(f64s(&y["probs"])).map(|(p, q)| q - p));
         }

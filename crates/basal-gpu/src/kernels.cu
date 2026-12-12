@@ -101,13 +101,11 @@ qwen35_recurrent_wide_f32(const float *qkv, const float *gates,
   qwen35_recurrent<2>(qkv, gates, initial, out, tokens, heads);
 }
 
-// Reorder independent attention matrices and expand GQA heads. FP16 -> FP32
-// is exact; this replaces gather, permutation, copies and casts, not
-// arithmetic.
-extern "C" __global__ void
-gemma_attention_pack_f32(const __half *x, float *out, unsigned tokens,
-                         unsigned source_heads, unsigned heads, unsigned dim,
-                         unsigned total, unsigned transpose) {
+// Reorder independent attention matrices, expand GQA heads and widen FP16 or BF16 to FP32.
+template <typename T>
+__device__ void gemma_attention_pack(const T *x, float *out, unsigned tokens,
+                                     unsigned source_heads, unsigned heads, unsigned dim,
+                                     unsigned total, unsigned transpose) {
   const unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
   if (id >= total)
     return;
@@ -118,7 +116,21 @@ gemma_attention_pack_f32(const __half *x, float *out, unsigned tokens,
   const unsigned source_head = head / (heads / source_heads);
   const unsigned source =
       ((batch * tokens + token) * source_heads + source_head) * dim + feature;
-  out[id] = __half2float(x[source]);
+  out[id] = to_f(x[source]);
+}
+
+extern "C" __global__ void
+gemma_attention_pack_f32(const __half *x, float *out, unsigned tokens,
+                         unsigned source_heads, unsigned heads, unsigned dim,
+                         unsigned total, unsigned transpose) {
+  gemma_attention_pack(x, out, tokens, source_heads, heads, dim, total, transpose);
+}
+
+extern "C" __global__ void
+gemma_attention_pack_bf16_f32(const __nv_bfloat16 *x, float *out, unsigned tokens,
+                              unsigned source_heads, unsigned heads, unsigned dim,
+                              unsigned total, unsigned transpose) {
+  gemma_attention_pack(x, out, tokens, source_heads, heads, dim, total, transpose);
 }
 
 // Qwen zero-centered RMSNorm. Match Candle's fast_sum halving tree and separate FP32 rounding points.
@@ -315,6 +327,27 @@ extern "C" __global__ void gemma_scale_f16(const __half *x, const __half *scale,
     if (id < total) out[id] = from_f<__half>(__fmul_rn(to_f(x[id]), to_f(scale[0])));
 }
 
+// Candle's BF16 rotate-half uses two separately rounded BF16 products before the BF16 add.
+extern "C" __global__ void gemma_rope_bf16(const __nv_bfloat16 *x, const __nv_bfloat16 *cos,
+                                           const __nv_bfloat16 *sin, __nv_bfloat16 *out,
+                                           unsigned tokens, unsigned heads, unsigned dim, unsigned total) {
+    const unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= total) return;
+    const unsigned feature = id % dim;
+    const unsigned half = dim / 2;
+    const unsigned paired = id - feature + (feature < half ? feature + half : feature - half);
+    const unsigned angle = ((id / dim / heads) % tokens) * dim + feature;
+    const __nv_bfloat16 rotated = feature < half ? -x[paired] : x[paired];
+    const __nv_bfloat16 a = __hmul_rn(x[id], cos[angle]);
+    const __nv_bfloat16 b = __hmul_rn(rotated, sin[angle]);
+    out[id] = __hadd_rn(a, b);
+}
+
+extern "C" __global__ void gemma_scale_bf16(const __nv_bfloat16 *x, const __nv_bfloat16 *scale,
+                                            __nv_bfloat16 *out, unsigned total) {
+    const unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id < total) out[id] = x[id] * scale[0];
+}
 
 // Candle 0.11.0 gelu_fwd (Apache-2.0): the same half intermediates and tanh conversion.
 // The product with up is rounded only after the GELU result has been rounded to half.
@@ -329,6 +362,30 @@ extern "C" __global__ void gemma_gelu_mul_f16(const __half *gate, const __half *
     const __half t = __float2half(tanhf(__half2float(argument)));
     const __half gelu = static_cast<__half>(0.5) * x * (static_cast<__half>(1.0) + t);
     out[id] = gelu * up[id];
+}
+
+// Cortex and Omni 2 use Candle 0.11.0 gelu_fwd<float> (Apache-2.0).
+// Allow the same FP32 contraction in alpha, then round GELU before the product.
+template <typename T>
+__device__ void gemma_gelu_mul_f32(const T *gate, const T *up, T *out, unsigned total) {
+    const unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= total) return;
+    const float x = to_f(gate[id]);
+    const float square = x * x;
+    const float cube = square * x;
+    const float alpha = x + 0.044715f * cube;
+    const float t = tanhf(0.7978845608028654f * alpha);
+    const T gelu = T(0.5f * x * (1.0f + t));
+    out[id] = gelu * up[id];
+}
+
+extern "C" __global__ void gemma_gelu_mul_bf16(const __nv_bfloat16 *gate, const __nv_bfloat16 *up,
+                                               __nv_bfloat16 *out, unsigned total) {
+    gemma_gelu_mul_f32(gate, up, out, total);
+}
+
+extern "C" __global__ void gemma_gelu_mul_f32_f16(const __half *gate, const __half *up, __half *out, unsigned total) {
+    gemma_gelu_mul_f32(gate, up, out, total);
 }
 
 // out[m, i] = T(silu(T(g + bg))) * T(u + bu), with gu = [M, 2I] = [gate | up] (fused projection without bias)
@@ -617,7 +674,7 @@ INSTANTIATE_READOUT(__nv_bfloat16, bf16)
 
 // Tree attention (f32, flash style), invariant to how questions are packed: the work unit is one block (node) of a
 // packed row. Its keys are, in this order, the precomputed prefix (np keys, pk/pv = [NKV, np, HD]), the token ranges
-// of its ancestor blocks from the root down and its own range (last range, causal). Keys are tiled by their ordinal
+// of its ancestor blocks from the root down and its own range (last range). Keys are tiled by their ordinal
 // in that sequence, so a query's sums do not depend on what else shares the row or the forward: the same question
 // asked alone, in a tree with other questions or with a cached state gives bitwise the same result. qkv / out as in
 // attn_ragged_f32. Grid: x = sum over units of ceil(rep * q_len / ATT_BM), y = NKV.
@@ -628,13 +685,19 @@ INSTANTIATE_READOUT(__nv_bfloat16, bf16)
 // the tensor-core kernel
 struct TreeUnit {
     unsigned long long pk, pv, pkh, pvh;
-    unsigned np, q_off, q_len, tile0, nr, pad;
+    unsigned np, q_off, q_len, tile0, nr, two_way;
     unsigned r_off[TREE_MAXR], r_len[TREE_MAXR];
 };
 struct TreeTable {
     TreeUnit u[TREE_MAXU];
     unsigned n, pad;
 };
+
+// Inclusive key ordinal within this unit, shared by the attention mask and tile pruning.
+// A two-way unit is one whole prompt. Causal units read ancestors and their own block up to the query.
+__device__ __forceinline__ unsigned tree_last_key(const TreeUnit &u, unsigned lk, unsigned row) {
+    return u.two_way ? lk - 1 : lk - u.r_len[u.nr - 1] + row % u.q_len;
+}
 
 // unit of a thread block: the last unit whose first tile is <= x (binary search over tile0)
 __device__ __forceinline__ unsigned tree_unit_of(const TreeTable &tab, unsigned x) {
@@ -658,7 +721,6 @@ extern "C" __global__ void __launch_bounds__(ATT_THREADS)
     const unsigned rows = rep * U.q_len, r0 = (blockIdx.x - U.tile0) * ATT_BM;
     unsigned lk = U.np;
     for (unsigned i = 0; i < U.nr; i++) lk += U.r_len[i];
-    const unsigned base_own = lk - U.r_len[U.nr - 1];  // ordinal of the first key of the own block
     const float *q = qkv, *k = qkv + (size_t)NH * T * ATT_HD, *v = k + (size_t)NKV * T * ATT_HD;
     const float *pk = (const float *)U.pk, *pv = (const float *)U.pv;
     for (unsigned i = tid; i < ATT_BM * ATT_HD / 4; i += ATT_THREADS) {
@@ -672,8 +734,7 @@ extern "C" __global__ void __launch_bounds__(ATT_THREADS)
     const unsigned rg = tid / 16, cg = tid % 16, ra = 2 * rg;
     const unsigned rA = r0 + ra, rB = rA + 1;
     const bool ok[2] = {rA < rows, rB < rows};
-    // last visible key ordinal of each of the thread's rows (causal within the own block)
-    const unsigned lim[2] = {ok[0] ? base_own + rA % U.q_len : 0, ok[1] ? base_own + rB % U.q_len : 0};
+    const unsigned lim[2] = {ok[0] ? tree_last_key(U, lk, rA) : 0, ok[1] ? tree_last_key(U, lk, rB) : 0};
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f}, acc[2][8];
 #pragma unroll
     for (int c = 0; c < 8; c++) acc[0][c] = acc[1][c] = 0.f;
@@ -869,7 +930,6 @@ __device__ __forceinline__ void attn_tree_tc_body(const float *qkv, const __half
     const unsigned rows = rep * U.q_len, r0 = (blockIdx.x - U.tile0) * BM;
     unsigned lk = U.np;
     for (unsigned i = 0; i < U.nr; i++) lk += U.r_len[i];
-    const unsigned base_own = lk - U.r_len[U.nr - 1];
     const size_t nkv_all = (size_t)NKV * T * ATT_HD, nkv_past = (size_t)NKV * U.np * ATT_HD;
     const __half *pkh = (const __half *)U.pkh, *pvh = (const __half *)U.pvh;
     const float *q = qkv;
@@ -898,7 +958,7 @@ __device__ __forceinline__ void attn_tree_tc_body(const float *qkv, const __half
     for (int a = 0; a < 2; a++) {
         unsigned r = r0 + rr2[a];
         ok[a] = r < rows;
-        lim[a] = ok[a] ? base_own + r % U.q_len : 0;
+        lim[a] = ok[a] ? tree_last_key(U, lk, r) : 0;
     }
     float o[ATT_HD / 8][4];
 #pragma unroll
@@ -1158,7 +1218,6 @@ __device__ __forceinline__ void attn_tree_wg_body(const float *qkv, const __half
     const unsigned rows = rep * U.q_len, r0 = (blockIdx.x - U.tile0) * BM;
     unsigned lk = U.np;
     for (unsigned i = 0; i < U.nr; i++) lk += U.r_len[i];
-    const unsigned base_own = lk - U.r_len[U.nr - 1];
     const size_t nkv_all = (size_t)NKV * T * ATT_HD, nkv_past = (size_t)NKV * U.np * ATT_HD;
     const __half *pkh = (const __half *)U.pkh, *pvh = (const __half *)U.pvh;
     const float *q = qkv;
@@ -1177,7 +1236,7 @@ __device__ __forceinline__ void attn_tree_wg_body(const float *qkv, const __half
     for (int a = 0; a < 2; a++) {
         unsigned r = r0 + rr2[a];
         ok[a] = r < rows;
-        lim[a] = ok[a] ? base_own + r % U.q_len : 0;
+        lim[a] = ok[a] ? tree_last_key(U, lk, r) : 0;
     }
     float o[ATT_HD / 8][4];
 #pragma unroll
@@ -1472,7 +1531,6 @@ __device__ __forceinline__ void attn_tree_tc_pipe_body(const float *qkv, const _
     const unsigned rows = rep * U.q_len, r0 = (blockIdx.x - U.tile0) * TC_BM;
     unsigned lk = U.np;
     for (unsigned i = 0; i < U.nr; i++) lk += U.r_len[i];
-    const unsigned base_own = lk - U.r_len[U.nr - 1];
     const size_t nkv_all = (size_t)NKV * T * ATT_HD, nkv_past = (size_t)NKV * U.np * ATT_HD;
     const __half *pkh = (const __half *)U.pkh, *pvh = (const __half *)U.pvh;
     const float *q = qkv;
@@ -1501,7 +1559,7 @@ __device__ __forceinline__ void attn_tree_tc_pipe_body(const float *qkv, const _
     for (int a = 0; a < 2; a++) {
         unsigned r = r0 + rr2[a];
         ok[a] = r < rows;
-        lim[a] = ok[a] ? base_own + r % U.q_len : 0;
+        lim[a] = ok[a] ? tree_last_key(U, lk, r) : 0;
     }
     float o[ATT_HD / 8][4];
 #pragma unroll
@@ -1512,7 +1570,7 @@ __device__ __forceinline__ void attn_tree_tc_pipe_body(const float *qkv, const _
     // tiles to visit: those with a key visible to some row of the block (as the early exit of attn_tree_tc)
     unsigned maxlim = 0;
     for (unsigned rr = 0; rr < TC_BM; rr++)
-        if (r0 + rr < rows) maxlim = max(maxlim, base_own + (r0 + rr) % U.q_len);
+        if (r0 + rr < rows) maxlim = max(maxlim, tree_last_key(U, lk, r0 + rr));
     const unsigned ntiles = maxlim / TC_BN + 1;
     // address of the chunk c8 of key j (and the offset of its lo plane); false past the last key
     auto key_src = [&](unsigned j, unsigned c8, const __half *&ks, const __half *&vs, size_t &plane) {
@@ -2051,4 +2109,46 @@ extern "C" __global__ void qkv_rope_tb_bf16(const __nv_bfloat16 *qkv, const __nv
             hi[nk + hd2] = __float2half_rn(y2 - __half2float(h2));
         }
     }
+}
+
+// Four signed bytes per word, packed from the same Had.16.3 matrix as the host decoder.
+struct U1Signs {
+    int column[4][16];
+};
+
+template <typename T>
+__device__ __forceinline__ void gemma_u1(const unsigned *codes, const __half *scales, T *out,
+                                         unsigned pairs, const U1Signs &signs) {
+    const unsigned pair = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pair >= pairs) return;
+    const unsigned group = pair / 16, col = pair % 16;
+    // Subtracting 8 from each nibble contributes -128 to column zero.
+    // Every other column has eight +1 and eight -1 coefficients.
+    int lo = col == 0 ? -128 : 0, hi = lo;
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned q = codes[4 * group + i];
+        const int sign = signs.column[i][col];
+        lo = __dp4a(int(q & 0x0f0f0f0f), sign, lo);
+        hi = __dp4a(int((q >> 4) & 0x0f0f0f0f), sign, hi);
+    }
+    // As in the host decoder, scale the exact integer sums in FP32 and round once.
+    const float scale = to_f(scales[group]) * 0.25f;
+    out[group * 32 + col]      = from_f<T>(float(lo) * scale);
+    out[group * 32 + col + 16] = from_f<T>(float(hi) * scale);
+}
+
+extern "C" __global__ void gemma_u1_bf16(const unsigned *codes, const __half *scales, __nv_bfloat16 *out,
+                                         unsigned pairs, const __grid_constant__ U1Signs signs) {
+    gemma_u1(codes, scales, out, pairs, signs);
+}
+
+extern "C" __global__ void gemma_u1_f16(const unsigned *codes, const __half *scales, __half *out,
+                                        unsigned pairs, const __grid_constant__ U1Signs signs) {
+    gemma_u1(codes, scales, out, pairs, signs);
+}
+
+extern "C" __global__ void gemma_u1_f32(const unsigned *codes, const __half *scales, float *out,
+                                       unsigned pairs, const __grid_constant__ U1Signs signs) {
+    gemma_u1(codes, scales, out, pairs, signs);
 }

@@ -372,6 +372,8 @@ pub enum DispatchRule {
     /// readout, else refused); `auto` QK1 when that is available, `BASAL_ATT` is not set and the GPU of every stage
     /// is one of `balanced_auto_gpus`, otherwise the device default of [`DeviceDefaultRule::V1`] per stage.
     LlamaV1 { balanced_auto_gpus: &'static [&'static str] },
+    /// Omni 2 and Cortex. Adaptive CUDA FP16/BF16 may batch whole prompts and use fused pointwise operations.
+    GemmaTwoWayV1,
     /// Gemma (Omni) v1. `auto`: f16 when the GPU of the first stage is one of `f16_decoder_auto_gpus`, else bf16.
     /// `balanced` is refused. Per stage, with that stage's GPU: `auto` uses FP16 attention products on a CUDA f16
     /// forward on `f16_attention_auto_gpus` and the fused FP16 operations on an f16 forward with f32 readout on
@@ -388,6 +390,7 @@ impl DispatchRule {
         match self {
             Self::LlamaV1 { .. } => "llama-dispatch.1",
             Self::GemmaV1 { .. } => "gemma-dispatch.1",
+            Self::GemmaTwoWayV1 => "gemma-two-way.1",
             Self::Qwen35V1 => "qwen35-dispatch.1",
             Self::Qwen35V2 => "qwen35-dispatch.2",
             Self::Qwen35V3 => "qwen35-dispatch.3",
@@ -416,6 +419,14 @@ impl DispatchRule {
                 }
             }
             Self::LlamaV1 { .. } => Precision::F16,
+            // Omni Nano showed smaller probability errors in FP16 than BF16 on CUDA.
+            Self::GemmaTwoWayV1
+                if BackendKind::gemma() == BackendKind::Cuda
+                    && matches!(arch, Architecture::Gemma4(cfg) if !cfg.text_only && cfg.hidden == 1536) =>
+            {
+                Precision::F16
+            }
+            Self::GemmaTwoWayV1 => Precision::Bf16,
             Self::GemmaV1 { f16_decoder_auto_gpus, .. } => {
                 if first_gpu().is_some_and(|name| f16_decoder_auto_gpus.contains(&name.as_str())) {
                     Precision::F16
@@ -429,7 +440,8 @@ impl DispatchRule {
     fn check_family(&self, arch: &Architecture) -> Result<(), PlanError> {
         match (self, arch) {
             (Self::Qwen35V1 | Self::Qwen35V2 | Self::Qwen35V3 | Self::Qwen35V4, Architecture::Qwen35(_)) => Ok(()),
-            (Self::LlamaV1 { .. }, Architecture::Llama(_)) | (Self::GemmaV1 { .. }, Architecture::Gemma4(_)) => Ok(()),
+            (Self::LlamaV1 { .. }, Architecture::Llama(_))
+            | (Self::GemmaV1 { .. } | Self::GemmaTwoWayV1, Architecture::Gemma4(_)) => Ok(()),
             _ => Err(PlanError::Family(self.id())),
         }
     }
@@ -477,6 +489,29 @@ impl DispatchRule {
                 let device_default = DeviceDefaultRule::V1;
                 let default_kernels = device_default.kernels_of(gpus);
                 Ok(ExecutionPolicy::Llama { backend, attention, device_default, default_kernels })
+            }
+            Self::GemmaTwoWayV1 => {
+                if o.mode == InferenceMode::Balanced {
+                    return Err(PlanError::Inference(InferenceConfigError::UnsupportedBalanced));
+                }
+                // A padded two-way batch carries a device-local mask. Only
+                // activations cross stage boundaries in a split.
+                let ops = if BackendKind::gemma() == BackendKind::Cuda
+                    && gpus.stages() == 1
+                    && o.kernels == Kernels::Fused
+                    && o.mode == InferenceMode::Auto
+                    && o.reproducibility != Reproducibility::Pinned
+                {
+                    match o.precision {
+                        Precision::F16 => GemmaOps::FusedF16,
+                        Precision::Bf16 => GemmaOps::FusedBf16,
+                        Precision::F32 => GemmaOps::Reference,
+                    }
+                } else {
+                    GemmaOps::Reference
+                };
+                let stage = GemmaStagePolicy { attention_products: AttentionProducts::F32, ops };
+                Ok(ExecutionPolicy::Gemma { stages: vec![stage; gpus.stages()] })
             }
             Self::GemmaV1 { f16_attention_auto_gpus, fused_ops_auto_gpus, .. } => {
                 if o.mode == InferenceMode::Balanced {
@@ -556,6 +591,8 @@ pub enum GemmaOps {
     Reference,
     /// Direct RMSNorm, fused RoPE, GELU·up and layer scale in FP16 and batched attention matrices (CUDA f16).
     FusedF16,
+    /// Fused BF16 pointwise operations and short two-way text batches on CUDA.
+    FusedBf16,
 }
 
 /// The policy of one Gemma stage, decided with that stage's GPU.
@@ -594,7 +631,7 @@ impl ExecutionPolicy {
             }),
             Self::Gemma { stages } => json!({"family": "gemma", "stages": stages.iter().map(|s| json!({
                 "attention_products": match s.attention_products { AttentionProducts::F32 => "f32", AttentionProducts::F16 => "f16" },
-                "ops": match s.ops { GemmaOps::Reference => "reference", GemmaOps::FusedF16 => "fused_f16" },
+                "ops": match s.ops { GemmaOps::Reference => "reference", GemmaOps::FusedF16 => "fused_f16", GemmaOps::FusedBf16 => "fused_bf16" },
             })).collect::<Vec<_>>()}),
         }
     }
@@ -680,6 +717,8 @@ pub enum GemmFallback {
     RuntimeTiming,
     /// Gemma: one fixed GEMM per prompt (independent of the batch).
     FixedPerPrompt,
+    /// One cuBLAS matmul for all tokens of a short two-way text batch.
+    Batched,
     /// A reproducible Llama plan: a GEMM without a pinned algorithm is an error, never timed or searched.
     Refused,
     /// No cuBLASLt tables apply: an f32 forward (reference matmul), Metal (MLX GEMM) or Intel (WGSL GEMM).
@@ -835,10 +874,19 @@ impl ResolvedExecutionPlan {
             return Err(PlanError::Option("Qwen3.5 dispatch and kernel set versions must match".into()));
         }
         let pinned = options.reproducibility == Reproducibility::Pinned;
+        let gpus = InstanceGpus::query(devices)?;
+        let policy = rule.policy(&options, &gpus)?;
         let fallback = match arch {
             _ if !tables_apply => GemmFallback::NotApplicable,
             Architecture::Llama(_) if pinned => GemmFallback::Refused,
             Architecture::Llama(_) => GemmFallback::RuntimeTiming,
+            Architecture::Gemma4(cfg)
+                if matches!(rule, DispatchRule::GemmaTwoWayV1)
+                    && !cfg.text_only
+                    && matches!(&policy, ExecutionPolicy::Gemma { stages } if stages.iter().all(|s| s.ops != GemmaOps::Reference)) =>
+            {
+                GemmFallback::Batched
+            }
             Architecture::Gemma4(_) => GemmFallback::FixedPerPrompt,
             Architecture::Qwen35(_) => GemmFallback::FixedPerPrompt,
         };
@@ -851,8 +899,6 @@ impl ResolvedExecutionPlan {
                 None => return Err(PlanError::Unpinned("no pinned GEMM table for this GPU and model".into())),
             }
         }
-        let gpus = InstanceGpus::query(devices)?;
-        let policy = rule.policy(&options, &gpus)?;
         Ok(Self {
             profile: profile.to_string(),
             kernel_set,
@@ -926,7 +972,7 @@ impl ResolvedExecutionPlan {
             "policy": self.policy.identity(),
             "gemm": {
                 "table": self.gemm.table.as_ref().map(|t| json!({"sha256": t.digest, "provenance": t.provenance.as_str()})),
-                "fallback": match self.gemm.fallback { GemmFallback::RuntimeTiming => "runtime_timing", GemmFallback::FixedPerPrompt => "fixed_per_prompt", GemmFallback::Refused => "refused", GemmFallback::NotApplicable => "not_applicable" },
+                "fallback": match self.gemm.fallback { GemmFallback::RuntimeTiming => "runtime_timing", GemmFallback::FixedPerPrompt => "fixed_per_prompt", GemmFallback::Batched => "batched", GemmFallback::Refused => "refused", GemmFallback::NotApplicable => "not_applicable" },
             },
             "overrides": self.overrides.identity(),
         })

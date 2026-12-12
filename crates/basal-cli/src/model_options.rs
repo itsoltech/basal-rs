@@ -15,6 +15,11 @@ use serde_json::{json, Value};
 
 #[derive(Args, Clone, Default, Deserialize)]
 pub(crate) struct ModelOptions {
+    /// Two-way Gemma on one CUDA GPU: keep the first N layers' MLP or expert weights and
+    /// the per-layer token embedding (if present) in host RAM. Transfers on each forward.
+    #[arg(long)]
+    #[serde(default)]
+    pub gemma_host_layers: Option<usize>,
     /// Opt in to trained exits: off (head-capable full depth) or a policy from thresholds.json
     #[arg(long)]
     #[serde(default)]
@@ -78,8 +83,25 @@ pub(crate) struct ModelOptions {
 }
 
 impl ModelOptions {
+    pub(crate) fn check_host_layers(
+        &self,
+        config: &basal_core::architecture::Architecture,
+        two_way: bool,
+    ) -> Result<()> {
+        if let Some(layers) = self.gemma_host_layers.filter(|&n| n > 0) {
+            ensure!(
+                matches!(config, basal_core::architecture::Architecture::Gemma4(_))
+                    && two_way
+                    && layers <= config.num_layers(),
+                "gemma_host_layers needs a two-way Gemma checkpoint and cannot exceed its layer count"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_set(&self) -> bool {
-        self.early_exit.is_some()
+        self.gemma_host_layers.is_some()
+            || self.early_exit.is_some()
             || self.exit_heads.is_some()
             || self.think.is_some()
             || self.think_numerics.is_some()
@@ -97,6 +119,9 @@ impl ModelOptions {
     }
     /// Explicit shared CLI values override per-model YAML; one calibration source replaces the other.
     pub(crate) fn apply_cli(&mut self, cli: &Self) {
+        if cli.gemma_host_layers.is_some() {
+            self.gemma_host_layers = cli.gemma_host_layers;
+        }
         if cli.early_exit.is_some() {
             self.early_exit.clone_from(&cli.early_exit);
         }
@@ -413,6 +438,7 @@ impl ModelOptions {
             },
         )
         .context("loading model prompt and calibration settings")?;
+        self.check_host_layers(&manifest.config, manifest.two_way.is_some())?;
         // Local log: unlike the metadata, it may name the fitted and served identities.
         let provenance = &manifest.calibration_provenance;
         if let Some(warning) = &manifest.calibration_unvalidated {

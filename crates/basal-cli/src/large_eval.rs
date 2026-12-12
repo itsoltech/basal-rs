@@ -124,9 +124,7 @@ pub(crate) fn answer<B: Backend>(engine: &mut Engine<B>, item: Item, duty: f64) 
     let mut out = engine.run_plan(&plan)?;
     let p = out.finals.remove(0).1;
     let prompts = plan.prepared.iter().map(|p| p.orders.len()).sum::<usize>() + out.extra_prompts;
-    let toks: Vec<Vec<Vec<u32>>> =
-        plan.prepared.iter().map(|p| p.orders.iter().map(|o| o.input_ids.clone()).collect()).collect();
-    let tokens = basal_core::pack::pack_tree(&toks).ids.len();
+    let tokens = crate::bench::tree_tokens(engine, &plan.prepared);
     let ms = t.elapsed().as_secs_f64() * 1e3;
     if duty < 1.0 {
         std::thread::sleep(std::time::Duration::from_secs_f64(ms / 1e3 * (1.0 / duty.max(0.05) - 1.0)));

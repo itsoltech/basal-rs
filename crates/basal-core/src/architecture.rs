@@ -30,8 +30,18 @@ pub struct GemmaLayerConfig {
 }
 
 #[derive(Clone, Debug)]
+pub struct GemmaMoeConfig {
+    pub experts: usize,
+    pub top_k: usize,
+    pub intermediate: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct GemmaConfig {
     pub unified: bool,
+    /// CausalLM checkpoints expose the text decoder at the root and have no media towers.
+    pub text_only: bool,
+    pub moe: Option<GemmaMoeConfig>,
     pub hidden: usize,
     pub vocab: usize,
     pub max_positions: usize,
@@ -68,19 +78,20 @@ impl Architecture {
     pub fn parse(config: &Value) -> Result<Self> {
         ensure!(config.get("quantization_config").is_none_or(Value::is_null),
             "serialized checkpoint quantization (including ModelOpt FP8) is not supported; use the base BF16 checkpoint");
-        let unified = match config.get("model_type").and_then(Value::as_str) {
+        let (unified, text_only, expected) = match config.get("model_type").and_then(Value::as_str) {
             Some("llama") => return Ok(Self::Llama(parse_config(config)?)),
             Some("qwen3_5_text") => return Ok(Self::Qwen35(Qwen35Config::parse(config)?)),
-            Some("gemma4") => false,
-            Some("gemma4_unified") => true,
+            Some("gemma4") => (false, false, "Gemma4ForConditionalGeneration"),
+            Some("gemma4_unified") => (true, false, "Gemma4UnifiedForConditionalGeneration"),
+            Some("gemma4_text") => (false, true, "Gemma4ForCausalLM"),
+            Some("gemma4_unified_text") => (true, true, "Gemma4UnifiedForCausalLM"),
             _ => anyhow::bail!("config.json: unsupported architecture"),
         };
-        let expected = if unified { "Gemma4UnifiedForConditionalGeneration" } else { "Gemma4ForConditionalGeneration" };
         ensure!(
             config.get("architectures") == Some(&serde_json::json!([expected])),
             "config.json: unsupported Gemma architecture"
         );
-        let t = config.get("text_config").context("config.json: text_config")?;
+        let t = if text_only { config } else { config.get("text_config").context("config.json: text_config")? };
         ensure!(
             t.get("model_type").and_then(Value::as_str)
                 == Some(if unified { "gemma4_unified_text" } else { "gemma4_text" }),
@@ -95,7 +106,15 @@ impl Architecture {
             "Gemma requires GELU tanh"
         );
         ensure!(t.get("tie_word_embeddings").and_then(Value::as_bool) == Some(true), "Gemma requires tied embeddings");
-        ensure!(t.get("enable_moe_block").and_then(Value::as_bool) == Some(false), "Gemma MoE is not supported");
+        let moe = if t.get("enable_moe_block").and_then(Value::as_bool).context("config.json: enable_moe_block")? {
+            Some(GemmaMoeConfig {
+                experts: integer(t, "num_experts")?,
+                top_k: integer(t, "top_k_experts")?,
+                intermediate: integer(t, "moe_intermediate_size")?,
+            })
+        } else {
+            None
+        };
         ensure!(
             t.get("use_bidirectional_attention").is_none_or(|v| v.is_null() || v.as_str() == Some("vision")),
             "unsupported Gemma bidirectional attention"
@@ -195,6 +214,8 @@ impl Architecture {
         ensure!(!unified || per_layer_input == 0, "unified per-layer embeddings not supported");
         let cfg = GemmaConfig {
             unified,
+            text_only,
+            moe,
             hidden: integer(t, "hidden_size")?,
             vocab: integer(t, "vocab_size")?,
             max_positions: integer(t, "max_position_embeddings")?,
@@ -206,8 +227,9 @@ impl Architecture {
             layers,
             vision: config.get("vision_config").filter(|v| !v.is_null()).cloned(),
             audio: config.get("audio_config").filter(|v| !v.is_null()).cloned(),
-            image_token: token(config, "image_token_id")?,
-            audio_token: token(config, "audio_token_id")?,
+            // Text-only checkpoints have no media tokens. Keep these outside the vocabulary.
+            image_token: if text_only { u32::MAX } else { token(config, "image_token_id")? },
+            audio_token: if text_only { u32::MAX } else { token(config, "audio_token_id")? },
             pad_token: token(t, "pad_token_id")?,
         };
         cfg.validate()?;
@@ -255,13 +277,30 @@ impl GemmaConfig {
                 && self.softcap > 0.0,
             "invalid Gemma normalization, context or softcap"
         );
-        ensure!(
-            self.image_token != self.audio_token
-                && self.image_token < self.vocab as u32
-                && self.audio_token < self.vocab as u32
-                && self.pad_token < self.vocab as u32,
-            "invalid Gemma special tokens"
-        );
+        ensure!(self.pad_token < self.vocab as u32, "invalid Gemma padding token");
+        if self.text_only {
+            ensure!(
+                self.vision.is_none() && self.audio.is_none() && self.per_layer_input == 0,
+                "unsupported text-only Gemma towers or per-layer embeddings"
+            );
+        } else {
+            ensure!(
+                self.image_token != self.audio_token
+                    && self.image_token < self.vocab as u32
+                    && self.audio_token < self.vocab as u32,
+                "invalid Gemma media tokens"
+            );
+        }
+        if let Some(moe) = &self.moe {
+            ensure!(
+                self.text_only
+                    && !self.unified
+                    && (1..=256).contains(&moe.experts)
+                    && (1..=moe.experts).contains(&moe.top_k)
+                    && (1..=32768).contains(&moe.intermediate),
+                "unsupported Gemma routed experts"
+            );
+        }
         ensure!(
             self.per_layer_input <= 4096
                 && (!self.unified || self.per_layer_input == 0)

@@ -21,7 +21,7 @@ use serde_json::Value;
 use crate::engine::{prepare_protocol, Prepared, QuestionPlan, RequestPlan};
 use crate::execution::{Interrupted, StopToken};
 use crate::manifest::ModelManifest;
-use crate::pack::{pack, TrieSize};
+use crate::pack::{pack_slices, TrieSize};
 use crate::prompt::{render_model_with_layout, ChatStyle, OptionOrders, PromptFormat, PromptLayout};
 use crate::request::{check_capability_with_limit, DecideError, Item};
 use crate::tokenize::BasalTokenizer;
@@ -503,6 +503,7 @@ impl<'a> PlanContext<'a> {
         orders: usize,
         media: Option<&crate::media::ProcessedMedia>,
     ) -> anyhow::Result<Prepared> {
+        anyhow::ensure!(orders > 0, "a decision needs at least one option order");
         let budget = self.bounded();
         let mut p = prepare_protocol(
             self.tok,
@@ -520,12 +521,12 @@ impl<'a> PlanContext<'a> {
                 Some(b) => Some(b.reserve(PlanStage::Packed, packed_bound(&p.orders))?),
                 None => None,
             };
-            p.packed = pack(&p.orders.iter().map(|o| o.input_ids.clone()).collect::<Vec<_>>());
+            p.packed = pack_slices(&p.prompts());
             if let Some(r) = packed_reservation {
                 r.retain();
             }
         }
-        if self.options.mark_state {
+        if self.options.mark_state && self.manifest.two_way.is_none() {
             p.state_len = self.state_len(&p)?;
             p.packed.state_len = p.state_len.min(p.packed.prefix_len);
         }
@@ -540,7 +541,7 @@ impl<'a> PlanContext<'a> {
         // Prefix-cache probes also render/tokenize after a cut. Count both live token lists and tokenizer scratch
         // before creating the probe strings, just as for the full prompt.
         let _probe = match self.bounded() {
-            Some(b) if self.truncates() => {
+            Some(b) => {
                 let bytes = p.orders.iter().map(|o| o.prompt.len() as u64).max().unwrap_or(0);
                 Some(b.reserve(
                     PlanStage::Tokens,
@@ -550,6 +551,7 @@ impl<'a> PlanContext<'a> {
             _ => None,
         };
         let it = &p.item;
+        let state = self.tok.defang(&it.state);
         if self.manifest.prompt_format == PromptFormat::Two {
             if it.state.is_empty() {
                 return Ok(0);
@@ -558,7 +560,7 @@ impl<'a> PlanContext<'a> {
                 crate::prompt::Lang::Pl => "Stan:\n",
                 crate::prompt::Lang::En => "State:\n",
             };
-            let needle = format!("{label}{}", it.state);
+            let needle = format!("{label}{state}");
             let prompt = &p.orders[0].prompt;
             let start = prompt.find(&needle).ok_or_else(|| anyhow::anyhow!("state not found in rendered prompt"))?;
             let prefix = self.tok.encode(&prompt[..start + needle.len()])?;
@@ -571,7 +573,7 @@ impl<'a> PlanContext<'a> {
                 self.manifest.prompt_format,
                 self.manifest.layout,
                 &self.manifest.bos_token,
-                &it.state,
+                &state,
                 q,
                 &["x", "y"],
                 it.lang,
@@ -779,7 +781,13 @@ impl<'a> PlanContext<'a> {
             let mut errs = Vec::new();
             for it in ev {
                 let loc = vec!["body".into(), "questions".into(), it.name.clone().into(), "evidence".into()];
-                if !self.caps.has_evidence() {
+                if self.manifest.two_way.is_some() {
+                    errs.push(crate::request::FieldError::new(
+                        loc,
+                        "evidence is available only for a causal decision prompt",
+                        "unsupported_feature",
+                    ));
+                } else if !self.caps.has_evidence() {
                     errs.push(crate::request::FieldError::new(
                         loc,
                         "evidence is not available for this model (no evidence_head.pt)",
@@ -929,12 +937,12 @@ impl<'a> PlanContext<'a> {
                     item_bytes(item)
                         .saturating_mul(2)
                         .saturating_add(item.options.len() as u64 * 32)
-                        .saturating_add(scratch.saturating_mul(TOKENIZER_BYTES_PER_BYTE + 8)),
+                        .saturating_add(scratch.saturating_mul(4 * (TOKENIZER_BYTES_PER_BYTE + 8))),
                 )?;
                 let mut lengths = Vec::with_capacity(item.options.len());
                 for (i, option) in item.options.iter().enumerate() {
                     self.check_stop()?;
-                    lengths.push((i, self.tok.encode(option)?.len()));
+                    lengths.push((i, self.tok.encode(&self.tok.defang(option))?.len()));
                 }
                 lengths.sort_unstable_by_key(|&(i, n)| (std::cmp::Reverse(n), i));
                 lengths.truncate(crate::prompt::MAX_OPTIONS);
@@ -1093,6 +1101,7 @@ impl<'a> PlanContext<'a> {
         media: Option<Arc<crate::media::ProcessedMedia>>,
     ) -> Result<RequestPlan, PlanError> {
         let mut plan = RequestPlan {
+            isolated_prompts: self.manifest.two_way.is_some(),
             early_exit: self.caps.early_exit().map(|c| c.default_policy().to_owned()),
             thinking: crate::thinking::ThinkRequest::default(),
             thinking_caps: None,
@@ -1551,6 +1560,8 @@ pub struct EvidenceShape {
 ///   [`crate::pack::TOKEN_BUDGET`] (or one longer question); `Single` runs one question per forward. A forward
 ///   never holds more than all questions of the micro-batch. `forward_readouts` and `forward_letters` bound the
 ///   readouts and distinct letter ids of one forward.
+/// - Two-way models always use separate rows, bounded by the prompt length and forward budget,
+///   even for causal fallbacks. There is no shared tree.
 /// - Single prompts (Gemma runs every option-order prompt by itself or in buckets of short prompts):
 ///   `longest_prompt` bounds any executed prompt.
 /// - Adaptive option orders: the reversed prompts measured by the context check.
@@ -1580,8 +1591,9 @@ impl DeviceWorkShape {
             return Err(UnmodelledShape("trained exit units/grid and FP32 adapters have no device work bound".into()));
         }
         let as_u64 = |n: usize| n as u64;
+        let isolated = !plans.is_empty() && plans.iter().all(|plan| plan.isolated_prompts);
         let mut total = 0u64;
-        let mut largest_question = 0u64;
+        let mut largest_row = 0u64;
         let mut readouts = 0u64;
         let mut letters = 0u64;
         let mut longest_prompt = 0u64;
@@ -1598,7 +1610,6 @@ impl DeviceWorkShape {
             for p in &plan.prepared {
                 let question: u64 = p.orders.iter().map(|o| as_u64(o.input_ids.len())).sum();
                 total = total.saturating_add(question);
-                largest_question = largest_question.max(question);
                 readouts = readouts.saturating_add(as_u64(p.orders.len()));
                 letters = letters.saturating_add(p.orders.iter().map(|o| as_u64(o.letter_ids.len())).sum());
                 for o in &p.orders {
@@ -1606,6 +1617,7 @@ impl DeviceWorkShape {
                     plan_longest = plan_longest.max(as_u64(o.input_ids.len()));
                     short_prompts |= o.input_ids.len() <= 512;
                 }
+                largest_row = largest_row.max(if isolated { plan_longest } else { question });
                 if p.item.evidence {
                     if !limits.evidence_matches_prompt {
                         return Err(UnmodelledShape(
@@ -1632,7 +1644,8 @@ impl DeviceWorkShape {
                 rev.prompts = rev.prompts.saturating_add(r.prompts);
                 prompt_letters = prompt_letters.max(as_u64(limits.max_options));
                 plan_longest = plan_longest.max(as_u64(r.longest));
-                short_prompts |= r.prompts > 0 && r.longest <= 512;
+                // A long reversed prompt does not rule out a short sibling in the same round.
+                short_prompts |= r.prompts > 1 || (r.prompts == 1 && r.longest <= 512);
             }
             if let Some(m) = plan.media.as_deref() {
                 let items = m
@@ -1659,6 +1672,7 @@ impl DeviceWorkShape {
         }
         let rule = |total: u64, largest: u64| -> u64 {
             let cap = match limits.batching {
+                crate::Batching::Tree if isolated => as_u64(limits.forward_max_tokens).max(largest),
                 crate::Batching::Tree => {
                     as_u64(limits.forward_max_tokens).max(as_u64(limits.tree_max_tokens)).max(largest)
                 }
@@ -1667,19 +1681,13 @@ impl DeviceWorkShape {
             };
             total.min(cap)
         };
-        let mut forward_tokens = rule(total, largest_question).max(rule(as_u64(rev.total), as_u64(rev.longest)));
+        let mut forward_tokens = rule(total, largest_row).max(rule(as_u64(rev.total), as_u64(rev.longest)));
         let mut forward_readouts = readouts.max(as_u64(rev.prompts)).min(forward_tokens.max(1));
         let mut forward_letters = letters.saturating_add(as_u64(rev.prompts * limits.max_options));
         if later_rounds {
             let positions = as_u64(limits.max_positions);
-            let question = positions.saturating_mul(2);
-            let worst = match limits.batching {
-                crate::Batching::Tree => {
-                    as_u64(limits.forward_max_tokens).max(as_u64(limits.tree_max_tokens)).max(question)
-                }
-                crate::Batching::Budget => as_u64(crate::pack::TOKEN_BUDGET).max(question),
-                crate::Batching::Single => question,
-            };
+            let row = if isolated { positions } else { positions.saturating_mul(2) };
+            let worst = rule(u64::MAX, row);
             forward_tokens = forward_tokens.max(worst);
             forward_readouts = forward_readouts.max(forward_tokens);
             forward_letters = forward_letters.max(forward_readouts.saturating_mul(as_u64(limits.max_options)));
@@ -1689,10 +1697,18 @@ impl DeviceWorkShape {
             for m in &mut media {
                 m.longest_prompt = m.longest_prompt.max(positions);
             }
-            if plans.iter().any(|p| p.tasks.is_some()) {
+            if !isolated && plans.iter().any(|p| p.tasks.is_some()) {
                 // a continuation may ask for evidence of a prompt up to the position limit
                 evidence = Some(EvidenceShape { tokens: positions, readouts: positions });
             }
+        }
+        if isolated {
+            let rows = match limits.batching {
+                crate::Batching::Single => 1,
+                _ => as_u64(crate::pack::BATCHES[crate::pack::BATCHES.len() - 1]),
+            };
+            forward_readouts = forward_readouts.min(rows);
+            forward_letters = forward_letters.min(forward_readouts.saturating_mul(prompt_letters));
         }
         for caps in plans.iter().filter_map(|p| crate::thinking::active_caps(p)) {
             // One capped-prefix forward at a time, plus p1. P2 is re-encoded and guarded by this same cap.
@@ -1787,7 +1803,7 @@ pub struct PlanCost {
     /// Additional conservative full-prefix token work: up to token_cap generation forwards + P2 per eligible
     /// Direct question.
     pub thinking_tokens: u64,
-    /// Packed tokens of the plan's prompts in one shared-prefix row (the server's admission size).
+    /// Admission size, with one full row per option order on two-way models.
     pub packed_tokens: usize,
     /// Sum of the prompt tokens of every option order (`usage.input_tokens` of the first round).
     pub prompt_tokens: usize,
@@ -1804,20 +1820,43 @@ pub struct PlanCost {
     pub multi_round: bool,
 }
 
+impl RequestPlan {
+    fn prompts(&self) -> impl Iterator<Item = &[u32]> {
+        self.prepared.iter().flat_map(|p| &p.orders).map(|o| o.input_ids.as_slice())
+    }
+}
+
+impl TrieSize {
+    /// First-round token work added by this plan, accounting for the model's prefix-sharing policy.
+    pub fn plan_growth(&self, plan: &RequestPlan) -> usize {
+        if plan.isolated_prompts {
+            plan.prompts().map(<[u32]>::len).sum()
+        } else {
+            self.growth(&plan.prompts().collect::<Vec<_>>())
+        }
+    }
+
+    /// Charge every isolated prompt in full and never add its tokens to the shared trie.
+    pub fn insert_plan(&mut self, plan: &RequestPlan) {
+        if plan.isolated_prompts {
+            self.tokens += self.plan_growth(plan);
+        } else {
+            self.insert(&plan.prompts().collect::<Vec<_>>());
+        }
+    }
+}
+
 pub fn plan_cost(plan: &RequestPlan) -> PlanCost {
-    let mut size = TrieSize::default();
-    size.insert(
-        &plan.prepared.iter().flat_map(|p| p.orders.iter().map(|o| o.input_ids.as_slice())).collect::<Vec<_>>(),
-    );
     let orders = plan.prepared.iter().flat_map(|p| &p.orders);
+    let prompt_tokens = orders.clone().map(|o| o.input_ids.len()).sum();
     PlanCost {
         thinking_tokens: crate::thinking::active_caps(plan).map_or(0, |c| {
             (crate::thinking::eligible_direct(plan).count() as u64)
                 .saturating_mul(c.settings.tokens as u64 + 1)
                 .saturating_mul(c.settings.max_len as u64)
         }),
-        packed_tokens: size.tokens,
-        prompt_tokens: orders.clone().map(|o| o.input_ids.len()).sum(),
+        packed_tokens: if plan.isolated_prompts { prompt_tokens } else { TrieSize::default().plan_growth(plan) },
+        prompt_tokens,
         longest_prompt: orders.clone().map(|o| o.input_ids.len()).max().unwrap_or(0),
         readouts: orders.clone().count(),
         letters: orders.map(|o| o.letter_ids.len()).sum(),
@@ -1839,7 +1878,7 @@ pub fn plan_cost(plan: &RequestPlan) -> PlanCost {
 
 /// Host bytes the execution of `plan` may add on top of [`retained_bound`], or `None` when the backend reports no
 /// host staging bound (background then stays disabled for it). Covers the clones `Engine::run_decision_plans` and
-/// `Engine::run` make of prepared questions and packed rows (tree rows clone them again), letter id lists, logits
+/// `Engine::run` make of prepared questions and packed rows, letter id lists, logits
 /// and item results, the adaptive reversed order, later grouped rounds, `plan_response`, the continuation body and
 /// plan of native tasks (from `input_bytes` and `result_bound`) and the backend's host staging.
 pub fn exec_bound(
@@ -1858,8 +1897,8 @@ pub fn exec_bound(
     };
     let cost = plan_cost(plan);
     let prepared: u64 = plan.prepared.iter().map(prepared_bytes).sum();
-    // run_decision_plans clones every prepared question; Tree batching clones them again for tree rows and packs
-    // rows of at most all tokens; adaptive orders re-prepare at most every question once more.
+    // Keep the conservative allowance for preparation, tree packing and adaptive re-preparation,
+    // even though tree packing now borrows the input ids.
     let clones = prepared.saturating_mul(3);
     let rows = (cost.prompt_tokens as u64).saturating_mul(16).saturating_mul(2);
     let letters = (cost.letters as u64).saturating_mul(4 + 4 + 8 * 3);

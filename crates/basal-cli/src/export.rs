@@ -9,27 +9,46 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use basal_core::decision::argmax;
-use basal_core::engine::{ItemResult, Prepared};
+use basal_core::engine::{ItemResult, OrderJob, Prepared};
 use basal_core::{Backend, Batching, DecideError, Engine};
 use serde_json::{json, Value};
 
 use crate::reference::{bench_item, read_jsonl, str_of};
 
-fn orders_json(p: &Prepared, r: &ItemResult) -> Value {
-    let orders: Vec<Value> = p
-        .orders
+// Include the mask selected for each order. Bench items are separate requests,
+// while all System One questions in a round share a single record limit.
+pub(crate) fn masks(items: &[Prepared], limits: Option<basal_core::manifest::TwoWay>) -> impl Iterator<Item = bool> {
+    limits
+        .map(|limits| {
+            let prompts: Vec<_> = items.iter().flat_map(|p| p.orders.iter().map(|o| o.input_ids.as_slice())).collect();
+            basal_core::pack::two_way_rows(&prompts, &limits)
+        })
+        .into_iter()
+        .flatten()
+}
+
+pub(crate) fn order_json(o: &OrderJob, result: Option<(&[f32], &[f64])>, two_way: Option<bool>) -> Value {
+    let mut order = json!({"perm": o.perm, "prompt": o.prompt, "input_ids": o.input_ids, "letter_ids": o.letter_ids});
+    if let Some((logits, probs)) = result {
+        order["letter_logits"] = json!(logits);
+        order["probs"] = json!(probs);
+    }
+    if let Some(flag) = two_way {
+        order["two_way"] = json!(flag);
+    }
+    order
+}
+
+fn orders_json(p: &Prepared, r: &ItemResult, masks: &mut impl Iterator<Item = bool>) -> Value {
+    p.orders
         .iter()
         .zip(&r.letter_logits)
         .zip(&r.probs)
-        .map(|((o, lg), pr)| {
-            json!({"perm": o.perm, "prompt": o.prompt, "input_ids": o.input_ids, "letter_ids": o.letter_ids,
-                   "letter_logits": lg, "probs": pr})
-        })
-        .collect();
-    json!(orders)
+        .map(|((o, lg), pr)| order_json(o, Some((lg, pr)), masks.next()))
+        .collect()
 }
 
-fn pack_json(p: &Prepared) -> Value {
+pub(crate) fn pack_json(p: &Prepared) -> Value {
     json!({"prefix_len": p.packed.prefix_len, "packed_len": p.packed.ids.len(), "readout_cols": p.packed.last})
 }
 
@@ -52,7 +71,7 @@ pub fn export<B: Backend>(
         let line = json!({
             "index": rec["index"], "source": rec["source"], "line": rec["line"], "id": rec["id"], "type": rec["type"],
             "state": rec["state"], "question": rec["question"], "options": rec["options"], "gold": rec["gold"],
-            "lang": p.item.lang.to_string(), "orders": orders_json(p, &r), "pack": pack_json(p),
+            "lang": p.item.lang.to_string(), "orders": orders_json(p, &r, &mut masks(std::slice::from_ref(p), engine.manifest.two_way)), "pack": pack_json(p),
             "p_avg": r.p_avg, "argmax_avg": argmax(&r.p_avg), "temperature": r.temperature,
             "p_cal": r.p_cal, "argmax_cal": argmax(&r.p_cal),
         });
@@ -74,17 +93,18 @@ pub fn export<B: Backend>(
         match prepared {
             Ok((prep, media)) => {
                 let res = engine.run_prepared(&prep, media.as_deref(), Batching::Single)?;
+                let mut flags = masks(&prep, engine.manifest.two_way);
                 let items: Vec<Value> = prep
                     .iter()
                     .zip(&res)
                     .map(|(p, r)| {
                         json!({"name": p.item.name, "type": p.item.kind, "keys": p.item.keys, "options": p.item.options,
                                "lang": p.item.lang.to_string(), "state_text": p.item.state,
-                               "question_text": p.item.question, "orders": orders_json(p, r), "pack": pack_json(p),
+                               "question_text": p.item.question, "orders": orders_json(p, r, &mut flags), "pack": pack_json(p),
                                "p_avg": r.p_avg, "temperature": r.temperature, "p_cal": r.p_cal})
                     })
                     .collect();
-                line["items"] = json!(items);
+                line["items"] = Value::Array(items);
                 // The served answer: questions of the request in one shared-prefix row (Engine::request_batching).
                 // Its distributions are compared with the per-question forwards above.
                 let answer = match engine.decide_as(&case["request"], dialect) {

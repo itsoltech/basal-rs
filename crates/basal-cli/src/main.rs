@@ -204,6 +204,10 @@ struct GpuArgs {
 }
 
 impl GpuArgs {
+    fn prefix_cache_enabled(&self, engine: &Engine<GpuBackend>) -> bool {
+        !self.no_prefix_cache && engine.manifest.two_way.is_none() && engine.backend.supports_prefix_cache()
+    }
+
     /// The GPU ordinal (`--device`, default 0).
     fn device(&self) -> usize {
         self.device.unwrap_or(0)
@@ -778,6 +782,10 @@ fn planned_engine_from_manifest(
 ) -> Result<PlannedEngine> {
     check_thinking_gpu_options(g)?;
     let dir = manifest.dir.as_path();
+    anyhow::ensure!(
+        manifest.two_way.is_none() || g.state_cache_mb == 0,
+        "two-way attention cannot reuse state KV, use --state-cache-mb 0"
+    );
     let inference_mode = parse_inference_mode(&g.inference_mode)?;
     #[cfg(all(feature = "intel", not(feature = "cuda"), not(target_os = "macos")))]
     anyhow::ensure!(g.state_cache_mb == 0, "Intel state cache is not implemented; use --state-cache-mb 0");
@@ -842,9 +850,11 @@ fn planned_engine_from_manifest(
     )
     .with_context(|| format!("model {} (profile {})", manifest.name, profile.id))?;
     crate::note!("{}: execution plan {}", manifest.name, plan_summary(&plan));
-    let placement = match &g.layer_split {
-        None => basal_gpu::PlannedPlacement::Single(g.device()),
-        Some(split) => basal_gpu::PlannedPlacement::Split(split),
+    let placement = match (&g.layer_split, g.model_options.gemma_host_layers.unwrap_or(0)) {
+        (None, 0) => basal_gpu::PlannedPlacement::Single(g.device()),
+        (None, layers) => basal_gpu::PlannedPlacement::GemmaHost { device: g.device(), layers },
+        (Some(split), 0) => basal_gpu::PlannedPlacement::Split(split),
+        (Some(_), _) => anyhow::bail!("gemma_host_layers is incompatible with layer_split"),
     };
     let thinking = thinking
         .map(|mut t| {
@@ -950,7 +960,7 @@ fn planned_engine_from_manifest(
     engine.set_context_overflow(g.model_options.overflow()?);
     engine.mark_state = g.state_cache_mb > 0;
     engine.tree_max_tokens = g.tree_max_tokens;
-    if !g.no_prefix_cache && engine.backend.supports_prefix_cache() {
+    if g.prefix_cache_enabled(&engine) {
         let lens = engine.warm_static_prefixes()?;
         crate::note!("template prefixes precomputed ({lens:?} tokens)");
     }
@@ -1080,7 +1090,10 @@ fn run() -> Result<()> {
         Cmd::Export { m, g, inputs, out, batching, upstream } => {
             let mut engine = gpu_engine(&m, &g)?;
             let load_s = engine.backend.load_s();
-            let mut run = json!({"dtype": g.dtype, "inference_mode": g.inference_mode, "quantization": g.quantization(&m.model)?.as_str(), "readout": g.readout, "kernels": g.kernels, "prefix_cache": !g.no_prefix_cache, "load_s": load_s});
+            let mut run = json!({"dtype": g.dtype, "inference_mode": g.inference_mode, "quantization": g.quantization(&m.model)?.as_str(), "readout": g.readout, "kernels": g.kernels, "prefix_cache": g.prefix_cache_enabled(&engine), "load_s": load_s});
+            if let Some(n) = g.model_options.gemma_host_layers {
+                run["gemma_host_layers"] = json!(n);
+            }
             // only with a split: its stages as given (one GPU keeps the run object unchanged)
             if let Some(split) = &g.layer_split {
                 run["layer_split"] = serde_json::to_value(split.stages())?;
@@ -1143,7 +1156,8 @@ fn run() -> Result<()> {
             let per_layer: Vec<f32> =
                 (0..nl).map(|l| rmax.iter().skip(l).step_by(nl).copied().fold(0.0f32, f32::max)).collect();
             let sum: f64 = prof.values().sum::<f64>() / n as f64;
-            let tokens: f64 = prep[1..].iter().map(|p| p.packed.ids.len() as f64).sum::<f64>() / n as f64;
+            let tokens: f64 =
+                prep[1..].iter().map(|p| bench::forward_tokens(&engine, p) as f64).sum::<f64>() / n as f64;
             let mut out = json!({"items": n, "mean_packed_tokens_with_template": tokens, "ms_per_item_profiled": total, "sections_ms_per_item": prof.iter().map(|(k, v)| (k.to_string(), json!(v / n as f64))).collect::<serde_json::Map<_, _>>(), "sections_sum_ms": sum, "residual_abs_max_per_layer": per_layer, "residual_abs_max": per_layer.iter().copied().fold(0.0f32, f32::max)});
             // quantized weights: the dequantizations are a part of the projection sections, so not added to
             // sections_sum_ms (q8_0 keeps its keys)
@@ -1459,6 +1473,12 @@ fn run() -> Result<()> {
                 c.models.iter().zip(tables).zip(manifests).zip(thinking).zip(placements).zip(batch_qualifications)
             {
                 let instances = placement.instances();
+                // Replicas must agree even when they receive different neighbours in a batch.
+                // Auto on two-way Omni can vary the GEMM and softmax reduction length.
+                let isolate = instances.len() > 1
+                    && mc.inference_mode == "auto"
+                    && manifest.two_way.is_some()
+                    && matches!(&manifest.config, basal_core::architecture::Architecture::Gemma4(cfg) if !cfg.text_only);
                 let mut replicas = Vec::with_capacity(instances.len());
                 for devices in instances {
                     let mg = GpuArgs {
@@ -1466,7 +1486,7 @@ fn run() -> Result<()> {
                         media: mc.media || g.media,
                         orders: mc.orders.clone(),
                         dtype: mc.dtype.clone(),
-                        inference_mode: mc.inference_mode.clone(),
+                        inference_mode: if isolate { "accurate".into() } else { mc.inference_mode.clone() },
                         readout: g.readout.clone(),
                         kernels: g.kernels.clone(),
                         quantization: Some(mc.quantization.clone()),

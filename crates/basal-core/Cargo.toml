@@ -19,6 +19,7 @@ serde_json.workspace = true
 indexmap.workspace = true
 regex.workspace = true
 tokenizers.workspace = true
+unicode-normalization = "0.1"
 base64 = "0.22"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "pnm", "tga"] }
 symphonia = { version = "=0.6.1", default-features = false, features = ["wav", "pcm", "flac", "ogg", "vorbis", "mp3"] }

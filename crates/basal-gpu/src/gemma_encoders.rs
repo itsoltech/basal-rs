@@ -157,7 +157,7 @@ impl Vision {
         let v = cfg.vision.as_ref().context("vision config missing")?;
         // Both published tower architectures use full axial RoPE and ordinary multi-head attention.
         // Validate the supported layouts before allocating any encoder weights.
-        let mini = cfg.hidden == 2560
+        let mini = matches!(cfg.hidden, 1536 | 2560)
             && v["hidden_size"] == 768
             && v["num_hidden_layers"] == 16
             && v["num_attention_heads"] == 12
@@ -401,7 +401,7 @@ pub(crate) struct Audio {
 }
 
 impl Audio {
-    fn load(load: &Load<'_>) -> Result<Self> {
+    fn load(load: &Load<'_>, hidden: usize) -> Result<Self> {
         let mut layers = Vec::with_capacity(12);
         for i in 0..12 {
             let p = format!("model.audio_tower.layers.{i}");
@@ -435,7 +435,7 @@ impl Audio {
             layers,
             output: load("model.audio_tower.output_proj.weight", &[1536, 1024])?,
             output_bias: load("model.audio_tower.output_proj.bias", &[1536])?,
-            projection: load("model.embed_audio.embedding_projection.weight", &[2560, 1536])?,
+            projection: load("model.embed_audio.embedding_projection.weight", &[hidden, 1536])?,
         })
     }
     fn forward(&self, audio: &AudioInput, dt: DType, dev: &Device, checkpoint: &mut Checkpoint<'_>) -> Result<Tensor> {
@@ -567,7 +567,7 @@ impl Encoders {
         } else {
             let audio = if let Some(audio) = &cfg.audio {
                 ensure!(
-                    cfg.hidden == 2560
+                    matches!(cfg.hidden, 1536 | 2560)
                         && audio["hidden_size"] == 1024
                         && audio["num_hidden_layers"] == 12
                         && audio["num_attention_heads"] == 8
@@ -579,7 +579,7 @@ impl Encoders {
                         && audio["use_clipped_linears"] == true,
                     "unsupported audio tower architecture"
                 );
-                Some(Audio::load(load)?)
+                Some(Audio::load(load, cfg.hidden)?)
             } else {
                 None
             };
