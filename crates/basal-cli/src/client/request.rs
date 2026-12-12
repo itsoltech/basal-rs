@@ -1,11 +1,13 @@
 //! Construct requests without introducing a second question or calibration contract.
 
 use anyhow::{bail, ensure, Context, Result};
+use basal_core::request::Dialect;
 use serde_json::{json, Map, Value};
 
 use super::{ClientArgs, Failure};
 
 pub(super) struct Requests {
+    pub(super) dialect: Dialect,
     template: Option<Value>,
     model: Option<String>,
     state_pointer: Option<String>,
@@ -62,13 +64,14 @@ impl Requests {
         } else {
             None
         };
-        let requests = Self { template, model, state_pointer: args.state_pointer.clone(), value: args.value };
+        let dialect = if args.upstream { Dialect::Upstream } else { Dialect::TypeSafe };
+        let requests = Self { dialect, template, model, state_pointer: args.state_pointer.clone(), value: args.value };
         if let Some(template) = &requests.template {
             ensure!(template.is_object(), "template must be a request object containing questions");
             let mut probe = template.clone();
             probe["state"] = json!("");
             probe["model"] = json!("client-validation");
-            Self::validate(&probe).map_err(|e| anyhow::anyhow!(e.message)).context("invalid questions in template")?;
+            requests.validate(&probe).map_err(|e| anyhow::anyhow!(e.message)).context("invalid request template")?;
             if args.value {
                 ensure!(
                     probe["questions"].as_object().is_some_and(|q| q.len() == 1),
@@ -117,20 +120,49 @@ impl Requests {
             object.insert("model".into(), json!(model_name(model)));
         } else if let Some(model) = object.get("model").and_then(Value::as_str) {
             object.insert("model".into(), json!(model_name(model)));
+        } else if self.dialect == Dialect::Upstream && object.contains_key("model") {
+            return Err(Failure::message("input", "model must be a string"));
         }
         Ok(body)
     }
 
-    pub fn validate(body: &Value) -> Result<(), Failure> {
+    pub fn validate(&self, body: &Value) -> Result<(), Failure> {
+        if self.dialect == Dialect::Upstream {
+            if body.get("trace").is_some_and(|v| !v.is_boolean()) {
+                return Err(Failure::message("request", "trace must be true or false"));
+            }
+            let per_question = match body.get("errors") {
+                None => false,
+                Some(mode) if mode == "request" => false,
+                Some(mode) if mode == "per_question" => true,
+                _ => return Err(Failure::message("request", r#"errors must be "request" or "per_question""#)),
+            };
+            // The ordinary parser rejects rank and fails the whole request on bad questions. In these modes the
+            // engine/server owns question validation, including mixed requests and error isolation.
+            if per_question || basal_core::ranking::contains_rank(body) {
+                if body.get("state").is_none() {
+                    return Err(Failure::message("request", "missing field 'state'"));
+                }
+                if body["questions"].as_object().is_none_or(Map::is_empty) {
+                    return Err(Failure::message("request", "questions must be a non-empty object"));
+                }
+                if !body["lang"].is_null() && !matches!(body["lang"].as_str(), Some("pl" | "en")) {
+                    return Err(Failure::message("request", "lang must be pl or en"));
+                }
+                if body.get("facts").is_some() {
+                    return Err(Failure::message(
+                        "request",
+                        "facts was removed in basal 3.0.5; include derived values in state",
+                    ));
+                }
+                return Ok(());
+            }
+        }
         // Validate the current contract's superset here. The selected model/server validates its trained
         // format's limits; a client cannot infer that format from arbitrary local or remote model names.
-        basal_core::request::parse_request_for_format(
-            body,
-            basal_core::request::Dialect::TypeSafe,
-            basal_core::prompt::PromptFormat::Two,
-        )
-        .map(|_| ())
-        .map_err(Failure::decision)
+        basal_core::request::parse_request_for_format(body, self.dialect, basal_core::prompt::PromptFormat::Two)
+            .map(|_| ())
+            .map_err(|e| Failure::decision(e, self.dialect))
     }
 
     pub fn validate_pointer(pointer: &str) -> Result<()> {

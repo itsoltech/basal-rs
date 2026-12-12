@@ -1,4 +1,4 @@
-//! `basal client`: pipe-friendly System One requests over HTTP or a single local model session.
+//! `basal client`: System One or native Basal requests over HTTP or a single local model session.
 
 mod http;
 mod input;
@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
+use basal_core::request::Dialect;
 use basal_core::DecideError;
 use clap::{ArgGroup, Args, ValueEnum};
 use serde::Serialize;
@@ -47,6 +48,9 @@ impl InputFormat {
 pub(super) struct ClientArgs {
     #[command(flatten)]
     model_options: crate::model_options::ModelOptions,
+    /// Use native Basal 3.0.5 (/v1/basal over HTTP) instead of TypeSafe System One
+    #[arg(long)]
+    upstream: bool,
     /// Question about stdin; noul by default, or choice/score/multi with options below
     #[arg(long)]
     ask: Option<String>,
@@ -77,7 +81,8 @@ pub(super) struct ClientArgs {
     /// Select the state inside each JSON input, e.g. /text; output retains the entire input
     #[arg(long)]
     state_pointer: Option<String>,
-    /// Print one value: choice/action/tool as text, noul/score as number, sets as arrays (deferred tool: null)
+    /// Print one value: choice/action/tool/rank top as text, noul/score as number, sets as arrays
+    /// (skipped question or deferred tool: null)
     #[arg(long, conflicts_with = "keep_going")]
     value: bool,
     /// Continue after failed stream records; emit error records and exit 1 after EOF
@@ -142,13 +147,17 @@ impl Failure {
         Self { kind, message: message.into(), status: None, detail: None }
     }
 
-    fn decision(error: DecideError) -> Self {
+    fn decision(error: DecideError, dialect: Dialect) -> Self {
         let kind = match &error {
             DecideError::Validation(_) | DecideError::Usage(_) => "request",
             DecideError::Unsupported(_) => "unsupported",
             DecideError::Internal(_) => "internal",
         };
-        Self { kind, message: error.to_string(), status: None, detail: Some(error.to_json()) }
+        let detail = match dialect {
+            Dialect::TypeSafe => error.to_json(),
+            Dialect::Upstream => error.to_upstream_json(),
+        };
+        Self { kind, message: error.to_string(), status: None, detail: Some(detail) }
     }
 }
 
@@ -233,12 +242,18 @@ impl Output {
 
 /// Borrows the answer field from the response; a multi `selected` array is serialized in place, not copied.
 fn answer_value(response: &Value) -> Result<&Value, Failure> {
-    let answers = response
+    let (name, answer) = response
         .get("answers")
         .and_then(Value::as_object)
         .filter(|answers| answers.len() == 1)
+        .and_then(|answers| answers.iter().next())
         .ok_or_else(|| Failure::message("output", "--value requires exactly one answer"))?;
-    let answer = answers.values().next().ok_or_else(|| Failure::message("output", "missing answer"))?;
+    if answer.is_null() {
+        return Ok(answer);
+    }
+    if let Some(message) = answer.get("error").and_then(Value::as_str) {
+        return Err(Failure::message("request", format!("question {name:?}: {message:?}")));
+    }
     let field = match answer.get("type").and_then(Value::as_str) {
         Some("noul") => "noul",
         Some("choice") => "choice",
@@ -391,7 +406,7 @@ async fn run_remote(
                             // Without an envelope the input is consumed by the request instead of being copied.
                             let (input, body) = requests.build(value, echo);
                             let result = match body {
-                                Ok(body) => remote.infer(body).await,
+                                Ok(body) => remote.infer(&requests, body).await,
                                 Err(error) => Err(error),
                             };
                             Record { index: record_index, input, result }
@@ -417,7 +432,8 @@ fn run_local(
     mut input: Input,
     mut output: Output,
 ) -> Result<u8> {
-    let mut engine = None;
+    let mut session = None;
+    let dialect = requests.dialect;
     let mut failed = false;
     let mut index = 0u64;
     while let Some(record) = runtime.block_on(input.next())? {
@@ -427,7 +443,9 @@ fn run_local(
                 // Only the envelope keeps the input; otherwise its state moves into the request before model load.
                 let (original, body) = requests.build(value, output.stream);
                 let result = body.and_then(|mut body| {
-                    if engine.is_none() {
+                    let (source, engine) = if let Some(loaded) = session.as_mut() {
+                        loaded
+                    } else {
                         let name = requests
                             .configured_model()
                             .or_else(|| body.get("model").and_then(Value::as_str))
@@ -437,18 +455,22 @@ fn run_local(
                         if body.get("model").is_none() {
                             body["model"] = json!(request::model_name(&name));
                         }
-                        Requests::validate(&body)?;
+                        requests.validate(&body)?;
                         let loaded =
                             load_local(args, &name).map_err(|e| Failure::message("local", format!("{e:#}")))?;
                         body["model"] = json!(loaded.manifest.name);
-                        engine = Some(loaded);
-                    }
-                    let engine = engine.as_mut().ok_or_else(|| Failure::message("local", "model was not loaded"))?;
+                        session.insert((name, loaded))
+                    };
                     if body.get("model").is_none() || requests.configured_model().is_some() {
                         body["model"] = json!(engine.manifest.name);
+                    } else if dialect == Dialect::Upstream && body["model"] != engine.manifest.name {
+                        // The native engine ignores model. Accept the original path/revision, but no model switch.
+                        if body["model"].as_str() != Some(source.as_str()) {
+                            return Err(Failure::message("request", "cannot change the model in a local stream"));
+                        }
+                        body["model"] = json!(engine.manifest.name);
                     }
-                    // `decide` starts with the same `parse_request` validation and error; do not parse twice.
-                    engine.decide(&body).map_err(Failure::decision)
+                    engine.decide_as(&body, dialect).map_err(|e| Failure::decision(e, dialect))
                 });
                 (original, result)
             }

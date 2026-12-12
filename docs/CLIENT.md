@@ -1,6 +1,6 @@
 # Klient do skryptów i przetwarzania danych
 
-`basal client` zamienia dane ze stdin lub pliku na decyzje System One. Domyślnie wysyła requesty HTTP do
+`basal client` zamienia dane ze stdin lub pliku na decyzje modelu. Domyślnie wysyła requesty HTTP do
 `http://127.0.0.1:8000`. Z `--local` ładuje model raz, przetwarza dane do EOF i kończy proces, bez uruchamiania serwera.
 
 Wymaga binarki zawierającej polecenie `client` (`basal client --help`). Przykłady zakładają uruchomienie z katalogu
@@ -9,10 +9,35 @@ Przykłady z `jq` wymagają jego instalacji. Modele i semantyka decyzji: [SYSTEM
 
 ## Wybór interfejsu
 
-Klient HTTP wysyła JSON na `/v1/systemone` i oczekuje domyślnego dialektu
-TypeSafe. Również `--request` oznacza pełne żądanie System One. Do natywnych
-decyzji 3.0.5 użyj [SDK](SDK.md#api-305) albo `POST /v1/basal`. Tryb
-`--systemone-dialect upstream` zmienia kontrakt serwera na `/v1/systemone`.
+Domyślnie klient używa TypeSafe System One. Flaga `--upstream` wybiera
+[natywne API Basal 3.0.5](SYSTEM_ONE.md#v1basal) dla `--ask`, `--template`
+i `--request`. Działa również z `--local`. Klient HTTP zawsze wysyła JSON
+na ścieżkę wybraną flagą, niezależnie od ustawienia `--systemone-dialect` serwera.
+
+| Polecenie | HTTP | Bez pola `model`, flagi `--model` i zmiennej `BASAL_MODEL` |
+|---|---|---|
+| `basal client` | `POST /v1/systemone` | Wymaga jednego modelu na liście `GET /v1/models`. |
+| `basal client --upstream` | `POST /v1/basal` | Serwer wybiera swój model domyślny bez dodatkowego zapytania. |
+
+To samo żądanie rankingu artykułów możesz wykonać przez HTTP lub lokalnie.
+W obu przypadkach `--value` wypisuje klucz najlepszego kandydata z pola `top`.
+
+```bash
+cat > ranking.json <<'JSON'
+{
+  "state": "Jak odesłać uszkodzony produkt?",
+  "questions": {
+    "artykul": {
+      "type": "rank",
+      "instructions": "Czy {candidate} odpowiada na pytanie?",
+      "candidates": {"zwrot": "Procedura zwrotu towaru", "status": "Śledzenie przesyłki"}
+    }
+  }
+}
+JSON
+basal client --upstream --request ranking.json --value
+basal client --upstream --local --model 3.0-mini --request ranking.json --value
+```
 
 Możliwości domyślnego modelu odczytasz przez `GET /v1/capabilities`.
 Parametr `?model=` przyjmuje dokładną nazwę z `/v1/models`. Poniższe polecenie
@@ -22,13 +47,18 @@ zakłada lokalny serwer bez uwierzytelniania.
 curl -fsS http://127.0.0.1:8000/v1/capabilities | jq '{model, question_types, options, request, limits}'
 ```
 
-W natywnym API `rank` porządkuje kandydatów, `ask_if` warunkuje odpowiedź,
-a `depends_on` deklaruje zależności. Przy `errors: "per_question"` sprawdź
-`usage.errors` również po HTTP 200. `usage.skipped` wskazuje odpowiedzi
-`null`. Do diagnostyki służy `trace: true`. [Opis odpowiedzi i wysyłania
-mediów multipart](SYSTEM_ONE.md#v1basal) obejmuje także `coverage`,
-`max_error`, `decision_rule` i `review`. Starsze integracje wymagają
-[migracji](TASKS.md).
+W żądaniu lub szablonie z `--upstream` można włączyć `trace: true` i ustawić
+`errors: "per_question"`. Błąd pojedynczego pytania trafia wtedy do
+`answers` jako obiekt z polami `error` i `code`. Całe żądanie może się udać
+(HTTP 200, w strumieniu `ok: true`, kod wyjścia 0). Sprawdź `usage.errors`
+i `usage.skipped`, czyli nazwy pytań błędnych i pominiętych przez `ask_if`.
+
+Przy `--value` pominięta odpowiedź daje `null`, a błąd pytania kończy pracę
+kodem 1 z komunikatem na stderr i bez wartości dla tego rekordu.
+Jeśli skrypt ma uwzględniać `abstain`, `review`, `answer_set` lub wynik
+`decision_rule`, odczytaj pełną odpowiedź bez `--value`.
+[Opis API](SYSTEM_ONE.md#v1basal) zawiera też przykłady warunków i reguł.
+Starsze integracje wymagają [migracji](TASKS.md).
 
 ## 1. Jedno pytanie bez pliku JSON
 
@@ -187,7 +217,7 @@ cat zgloszenie.txt | basal client --ask 'Zaznacz wszystkie tematy zgłoszenia.' 
 ```
 
 `--choice`, `--level` i `--label` są wzajemnie wykluczające. `act` oraz większe reguły zapisuj w szablonie.
-[all-types.json](../examples/client/all-types.json) zawiera kompletny przykład wszystkich pięciu typów.
+[all-types.json](../examples/client/all-types.json) łączy pięć typów pytań.
 
 ```bash
 cat zgloszenie.txt | basal client --template examples/client/all-types.json |
@@ -202,8 +232,9 @@ Wynik `.answers.refund_action.action` to `approve`, `reject` lub `human`; klient
 `max_error` wymaga odpowiednich progów w kalibracji modelu; nie jest uniwersalną gwarancją trafności.
 `multi` i `act` są rozszerzeniami basal-1.5, nie standardowymi typami API TypeSafe.
 
-Pytania w szablonie są niezależne i oceniają ten sam stan. Jedno pytanie nie korzysta automatycznie z odpowiedzi
-na inne; taki następny etap budujesz kolejnym pipe i requestem.
+Pytania w szablonie oceniają ten sam stan. Z `--upstream` możesz uzależnić odpowiedź od wyniku innego pytania
+przez `ask_if` i zadeklarować zależności przez `depends_on`. Aby wstawić wynik do treści nowego pytania,
+zbuduj kolejne żądanie.
 
 ## 6. Pełne requesty i lokalny model
 
@@ -216,8 +247,10 @@ cat requests.jsonl | basal client --request - --input jsonl --jobs 8
 
 `--request` domyślnie czyta `json`, dopuszcza też `jsonl`. Nie łącz go z `--ask`, `--template` ani `--state-pointer`.
 
-Lokalny model ładuje się przy pierwszym poprawnym rekordzie i zostaje w pamięci do EOF. Domyślnie wybierany jest
-ten sam model co przy `basal serve` (`basal-2.0-4.5B`), chyba że podano `--model`, `BASAL_MODEL` lub model w request/szablonie.
+Lokalny model ładuje się przy pierwszym rekordzie, który przejdzie wstępną walidację, i zostaje w pamięci do EOF.
+Przy `--upstream` z `rank` lub `errors: "per_question"` klient sprawdza wspólne pola żądania, a pytania ocenia silnik.
+Domyślnie wybierany jest ten sam model co przy `basal serve` (`basal-2.0-4.5B`), chyba że podano `--model`,
+`BASAL_MODEL` lub model w żądaniu bądź szablonie.
 Pierwszy start może pobrać wagi i przygotować tabelę GEMM. Dla wielu rekordów ładowanie następuje tylko raz.
 Błąd ładowania modelu zatrzymuje cały lokalny proces także z `--keep-going`, zamiast ponawiać ładowanie dla każdego rekordu.
 
@@ -246,8 +279,8 @@ export BASAL_MODEL='basal-1.5-mini'
 
 `--url` ma pierwszeństwo nad `BASAL_URL`. `--model` ma pierwszeństwo nad `BASAL_MODEL`, następnie nad modelem
 w request/szablonie. Skróty znanych modeli są normalizowane (`mini` → `basal-1.5-mini`). Gdy modelu nie podano,
-HTTP pobiera `/v1/models` i wybiera model tylko wtedy, gdy lista zawiera dokładnie jeden; przy wielu modelach
-trzeba wskazać go jawnie. Brak połączenia nie uruchamia lokalnego modelu. Klient respektuje `HTTP_PROXY`,
+klient HTTP stosuje zasady z [tabeli wyboru interfejsu](#wybór-interfejsu).
+Brak połączenia nie uruchamia lokalnego modelu. Klient respektuje `HTTP_PROXY`,
 `HTTPS_PROXY`, `ALL_PROXY` i `NO_PROXY`, także dla adresu lokalnego. Przy ustawionym proxy dodaj serwer lokalny
 do `NO_PROXY` (np. `127.0.0.1,localhost`), aby requesty nie przechodziły przez proxy.
 
@@ -279,11 +312,13 @@ zgodności lokalnie/HTTP ani wydajności. E2E i inferencja wymagają osobnej, up
 
 ## Nowe modele i media
 
-Aliasami format 2 są `2.0-mini`, `2.0-4.5B`, `2.0-max`, `omni-mini`, `omni-max`.
+Przykładowe aliasy modeli to `2.0-mini`, `2.0-4.5B`, `3.0-mini`, `3.0-max`, `omni-mini` i `omni-max`.
 Lokalny klient domyślnie wybiera `basal-2.0-4.5B`. Stare aliasy wskazują modele basal-1.5.
-Lokalny klient przyjmuje
-`--orders 1|2|auto|2leN` i `--media` na omni CUDA. `--dtype auto` wybiera
-FP16 dla Llamy, BF16 dla Gemmy. Dla dużych pełnych żądań z mediami zwiększ
+Lokalny klient przyjmuje `--orders 1|2|auto|2leN` i `--media` na omni CUDA.
+`--dtype auto` dobiera precyzję do modelu i sprzętu.
+Z `--upstream` przekaż media w polu `media` w JSON z danymi base64.
+Pliki multipart można wysłać bezpośrednio przez [HTTP](SYSTEM_ONE.md#natywne-media-multipart).
+Dla dużych pełnych żądań z mediami zwiększ
 `--max-input-bytes`, np. do 67108864 (limit klienta: 64 MiB na rekord).
 Większy rekord wymaga bezpośredniego żądania HTTP w limicie serwera opisanym w
 [media](OMNI.md). [Kontrakt v2](UPSTREAM_2.0.md).

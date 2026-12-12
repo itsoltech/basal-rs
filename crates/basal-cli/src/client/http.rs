@@ -3,11 +3,12 @@
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
+use basal_core::request::Dialect;
 use reqwest::{header, Method, Url};
 use serde_json::{json, Value};
 use tokio::sync::OnceCell;
 
-use super::{ClientArgs, Failure};
+use super::{ClientArgs, Failure, Requests};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -58,20 +59,26 @@ impl Remote {
         Ok(Self { client, base, retries: args.retries, model: OnceCell::new() })
     }
 
-    pub async fn infer(&self, mut body: Value) -> Result<Value, Failure> {
-        if body.get("model").is_none() {
+    pub async fn infer(&self, requests: &Requests, mut body: Value) -> Result<Value, Failure> {
+        // A missing model on /v1/basal selects the server's default, including on multi-model servers.
+        let discover = requests.dialect == Dialect::TypeSafe && body.get("model").is_none();
+        if discover {
             // Reject malformed records before making a discovery request.
             body["model"] = json!("client-discovery");
-            super::request::Requests::validate(&body)?;
+        }
+        requests.validate(&body)?;
+        if discover {
             let name = self.model.get_or_try_init(|| self.discover_model()).await?;
             body["model"] = json!(name);
-        } else {
-            super::request::Requests::validate(&body)?;
         }
         // Only the encoded bytes wait for the server's answer; the request tree is released before sending.
         let encoded = serde_json::to_vec(&body).map_err(|e| Failure::message("input", e.to_string()))?;
         drop(body);
-        let response = self.request(Method::POST, "v1/systemone", Some(encoded)).await?;
+        let path = match requests.dialect {
+            Dialect::TypeSafe => "v1/systemone",
+            Dialect::Upstream => "v1/basal",
+        };
+        let response = self.request(Method::POST, path, Some(encoded)).await?;
         if !response.get("answers").is_some_and(Value::is_object) {
             return Err(Failure::message("protocol", "server response has no answers object"));
         }
