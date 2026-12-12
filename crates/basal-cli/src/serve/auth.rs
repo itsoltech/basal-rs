@@ -131,7 +131,12 @@ fn need(path: &str, protect_metrics: bool, ui: bool) -> Need {
         "/metrics" if !protect_metrics => Need::Nothing,
         "/metrics" => Need::Scope(ApiScopes::METRICS),
         "/mcp" => Need::Scope(ApiScopes::MCP),
-        "/v1/basal" | "/v1/systemone" | "/v1/decisions" | "/v1/models" => Need::Scope(ApiScopes::INFERENCE),
+        "/v1/basal"
+        | "/v1/systemone"
+        | "/v1/decisions"
+        | "/v1/chat/completions"
+        | "/v1/capabilities"
+        | "/v1/models" => Need::Scope(ApiScopes::INFERENCE),
         _ if under("/v1/files") || under("/v1/batches") => Need::Scope(ApiScopes::BATCHES),
         // Logout also clears the cookie of an expired session; it checks the UI header itself.
         "/ui/api/config" | "/ui/api/login" | "/ui/api/logout" if ui => Need::Nothing,

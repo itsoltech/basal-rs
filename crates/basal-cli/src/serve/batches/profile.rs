@@ -89,6 +89,7 @@ impl ModelProfile {
         let mut numeric = serde_json::json!({
             "model": name,
             "version": engine.manifest.version,
+            "decision_rules":engine.manifest.decision_rules(),
             "backend": describe,
             "request_batching": format!("{:?}", engine.request_batching),
             "tree_max_tokens": engine.tree_max_tokens,

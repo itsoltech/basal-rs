@@ -57,12 +57,17 @@ use basal_core::{Backend, DecideError, DeviceHealth, Engine};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
+pub(crate) mod api;
 pub(crate) mod auth;
 pub(crate) mod batches;
+mod chat;
 mod decisions;
 mod http;
 mod metrics;
+mod native;
 mod openai;
+mod ranking;
+mod response_cache;
 mod stats;
 mod systemone;
 mod telemetry;
@@ -83,6 +88,7 @@ pub enum SystemOneDialect {
 }
 
 pub struct ServeOptions {
+    pub(crate) api: api::Features,
     pub mcp: crate::mcp::Switch,
     pub systemone_dialect: SystemOneDialect,
     pub log_decisions: Option<std::path::PathBuf>,
@@ -325,6 +331,12 @@ fn least_loaded(replicas: &[ReplicaRoute], start: usize) -> Option<&ReplicaRoute
 }
 
 struct App {
+    chat: Option<chat::Chat>,
+    response_cache: Option<response_cache::ResponseCache>,
+    capabilities: HashMap<String, Value>,
+    rank_models: HashMap<String, basal_core::ranking::Settings>,
+    rank_permits: Arc<Semaphore>,
+    rank_max_candidates: usize,
     systemone_dialect: SystemOneDialect,
     decisions: Option<decisions::DecisionLog>,
     metrics: Option<Metrics>,
@@ -350,6 +362,11 @@ pub(crate) struct McpDispatch {
 }
 
 impl McpDispatch {
+    pub(crate) fn model_names(&self) -> Vec<String> {
+        let mut names = self.app.names.clone();
+        names.sort();
+        names
+    }
     pub(crate) async fn decide(
         &self,
         body: Value,
@@ -656,22 +673,14 @@ async fn basal(
     State(app): State<Arc<App>>,
     label: Option<Extension<RequestModel>>,
     large: Option<Extension<LargeBodyPermit>>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let arrived = Instant::now();
     let large = large.map(|Extension(permit)| permit);
-    match decode_body(body, Dialect::Upstream, large.clone()).await {
-        Ok(Ok(v)) if v.is_object() => {
-            decide(app, v, Dialect::Upstream, arrived, label.map(|Extension(l)| l), large).await
-        }
-        Ok(Ok(_)) => {
-            error_response(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": "request body must be a JSON object"}))
-        }
-        Ok(Err(e)) => error_response(StatusCode::UNPROCESSABLE_ENTITY, e),
-        Err(e) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({"error":format!("JSON decode worker failed: {e}")}),
-        ),
+    match native::decode(body, headers, large.clone()).await {
+        Ok(v) => decide(app, v, Dialect::Upstream, arrived, label.map(|Extension(l)| l), large).await,
+        Err(response) => response,
     }
 }
 
@@ -940,35 +949,51 @@ async fn dispatch(
     let admitted = app.metrics.as_ref().map(|metrics| metrics.admitted(model));
     // Look the route up while `model` still borrows the body, which request hashing may take below.
     let route = &app.routes[model];
+    let ranked = if dialect == Dialect::Upstream && basal_core::ranking::contains_rank(&body) {
+        Some(app.rank_models[model].clone())
+    } else {
+        None
+    };
     let queued = slot.queue();
     // Hash only when enabled, on the original incoming body. Moving admission permits through the blocking
     // worker keeps cancelled hashing jobs bounded and retains their large-body allocation until it is released.
-    let (body, request_sha256, job_permit, large) = if app.decisions.is_some() {
-        match decisions::DecisionLog::hash_request(body, job_permit, large).await {
+    let (body, request_sha256, job_permit, large) = if let Some(log) = &app.decisions {
+        match log.hash_request(body, job_permit, large).await {
             Ok(hashed) => (hashed.body, Some(hashed.hash), hashed.job, hashed.large),
             Err(error) => return Err(DispatchError::Api(DecideError::Internal(error))),
         }
     } else {
         (body, None, job_permit, large)
     };
-    let sent = route.send(Job {
-        body,
-        dialect,
-        arrived,
-        reply: tx,
-        load: None,
-        online_demand: None,
-        queued: Some(queued),
-        _media_permit: media_permit,
-        _large_body_permit: large,
-        _job_permit: job_permit,
-    });
-    let reply = if sent { rx.await.ok() } else { None };
-    let Some((result, timing)) = reply else {
-        return Err(DispatchError::Stopped);
+    let is_rank = ranked.is_some();
+    let (result, timing) = if let Some(settings) = ranked {
+        drop(queued);
+        (ranking::execute(&app, route, body, settings, large, job_permit, request_sha256.as_ref()).await?, None)
+    } else {
+        let sent = route.send(Job {
+            body,
+            dialect,
+            arrived,
+            reply: tx,
+            load: None,
+            online_demand: None,
+            queued: Some(queued),
+            _media_permit: media_permit,
+            _large_body_permit: large,
+            _job_permit: job_permit,
+        });
+        let reply = if sent { rx.await.ok() } else { None };
+        let Some((result, timing)) = reply else {
+            return Err(DispatchError::Stopped);
+        };
+        (result, timing)
     };
-    // One final dispatch point for both online dialects, after auto orders and native task continuations.
+    // Rank records its individual readings under the original sampling decision.
     let result = match (result, &app.decisions, request_sha256) {
+        (Ok(mut response), _, Some(review)) if is_rank => {
+            review.mark(&mut response);
+            Ok(response)
+        }
         (Ok(response), Some(log), Some(hash)) => log.record(hash, response).await.map_err(DecideError::Internal),
         (result, _, _) => result,
     };
@@ -1047,13 +1072,21 @@ async fn models_list(State(app): State<Arc<App>>) -> Json<Value> {
     for model in &mut models {
         model["release_date"] = app.release_date.clone().into();
     }
-    Json(json!({ "models": models }))
+    let mut out = json!({});
+    out["models"] = Value::Array(models);
+    if let Some(chat) = app.chat.as_ref().and_then(chat::Chat::status) {
+        out["chat"] = chat;
+    }
+    if let Some(cache) = &app.response_cache {
+        out["response_cache"] = cache.metadata();
+    }
+    Json(out)
 }
 
 /// Admit large or chunked inference bodies before reading/allocating them.
 async fn large_body_admission(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
     let mcp = request.uri().path() == "/mcp";
-    let openai = request.uri().path() == "/v1/decisions";
+    let openai = matches!(request.uri().path(), "/v1/decisions" | "/v1/chat/completions");
     let typesafe =
         request.uri().path() == "/v1/systemone" && matches!(app.systemone_dialect, SystemOneDialect::TypeSafe);
     if typesafe || mcp || openai {
@@ -1164,6 +1197,9 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     };
     let mut body = json!({"status": "ok", "models": app.names, "default_model": app.default_model,
                           "running": running, "queued": queued});
+    if let Some(chat) = app.chat.as_ref().and_then(chat::Chat::status) {
+        body["chat"] = chat;
+    }
     let status = if !lost.is_empty() {
         body["status"] = json!("device_lost");
         body["lost_models"] = json!(lost);
@@ -1335,7 +1371,25 @@ fn serve_inner<B: Backend + Send + 'static>(
     let names: Vec<String> = layout.iter().map(|(n, _)| n.clone()).collect();
     let supports_media = models.iter().any(|m| m.replicas.iter().any(|r| !r.engine.backend.media_kinds().is_empty()));
     // replicas load the same model with the same options: the first one describes it
-    let model_metadata: Vec<Value> = models.iter().map(|m| metadata_for_model(&m.replicas[0].engine)).collect();
+    let rank_models = models
+        .iter()
+        .map(|m| {
+            let e = &m.replicas[0].engine;
+            (e.manifest.name.clone(), e.rank_settings())
+        })
+        .collect();
+    let model_metadata =
+        models.iter().map(|m| api::entry(&m.replicas[0].engine, m.long_tokens)).collect::<Result<Vec<_>>>()?;
+    let capabilities = models
+        .iter()
+        .zip(&model_metadata)
+        .map(|(model, entry)| {
+            let engine = &model.replicas[0].engine;
+            (engine.manifest.name.clone(), api::capabilities_for(engine, entry, &opts, supports_media))
+        })
+        .collect();
+    let signatures =
+        names.iter().cloned().zip(model_metadata.iter().map(basal_core::rules::inference_signature)).collect();
     for (i, n) in names.iter().enumerate() {
         anyhow::ensure!(!names[..i].contains(n), "model {n} configured twice");
     }
@@ -1381,7 +1435,13 @@ fn serve_inner<B: Backend + Send + 'static>(
     let batches_enabled = opts.batches.is_some();
     let (device_budget, online_reserves) = background_limits(&models, batches_enabled)?;
     // Synchronous startup, before any readiness message or HTTP runtime. Every subsequent exit joins it below.
-    let decisions = opts.log_decisions.as_deref().map(decisions::DecisionWriter::open).transpose()?;
+    let decisions = decisions::DecisionWriter::open(
+        opts.log_decisions.as_deref(),
+        opts.api.log_requests,
+        opts.api.review_sample,
+        opts.api.review_secret.as_deref(),
+        &signatures,
+    )?;
     let result = (|| -> Result<()> {
         let mut routes = HashMap::new();
         let mut batch_profiles = Vec::new();
@@ -1519,6 +1579,12 @@ fn serve_inner<B: Backend + Send + 'static>(
             routes,
             names,
             model_metadata,
+            rank_models,
+            rank_max_candidates: opts.api.rank_max_candidates,
+            capabilities,
+            chat: opts.api.chat.take(),
+            response_cache: opts.api.cache.take(),
+            rank_permits: Arc::new(Semaphore::new((opts.max_inflight / 2).clamp(1, 256))),
             large_bodies: Arc::new(Semaphore::new(opts.max_large_inflight)),
             jobs: Arc::new(Semaphore::new(opts.max_inflight)),
             media_requests: Arc::new(Semaphore::new(4)),
@@ -1537,25 +1603,42 @@ fn serve_inner<B: Backend + Send + 'static>(
                     .context("starting the UI stats thread")?,
             );
         }
-        let typesafe = post(systemone)
+        let cached = |route: axum::routing::MethodRouter<Arc<App>>| -> axum::routing::MethodRouter<Arc<App>> {
+            if app.response_cache.is_some() {
+                route.layer(axum::middleware::from_fn_with_state(app.clone(), response_cache::serve))
+            } else {
+                route
+            }
+        };
+        let typesafe = cached(post(systemone))
             .layer(axum::extract::DefaultBodyLimit::max(basal_core::systemone::MAX_BODY_BYTES))
             .layer(axum::middleware::from_fn_with_state(app.clone(), large_body_admission));
         let basal = if supports_media {
-            post(basal)
+            cached(post(basal))
                 .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024))
                 .layer(axum::middleware::from_fn_with_state(app.clone(), large_body_admission))
         } else {
-            post(basal)
+            cached(post(basal))
         };
         let systemone = match opts.systemone_dialect {
             SystemOneDialect::TypeSafe => typesafe,
             SystemOneDialect::Upstream => basal.clone(),
         };
-        let decisions = post(openai_decisions)
+        let decisions = cached(post(openai_decisions))
             .layer(axum::extract::DefaultBodyLimit::max(basal_core::systemone::MAX_BODY_BYTES))
             .layer(axum::middleware::from_fn_with_state(app.clone(), large_body_admission));
         let router =
             Router::new().route("/v1/systemone", systemone).route("/v1/basal", basal).route("/v1/decisions", decisions);
+        let router = if app.chat.is_some() {
+            router.route(
+                "/v1/chat/completions",
+                post(chat::completions)
+                    .layer(axum::extract::DefaultBodyLimit::max(basal_core::systemone::MAX_BODY_BYTES))
+                    .layer(axum::middleware::from_fn_with_state(app.clone(), large_body_admission)),
+            )
+        } else {
+            router
+        };
         // inside the Prometheus middleware (added below), so both see the same model label
         let router = match &stats {
             Some(stats) => router.route_layer(axum::middleware::from_fn_with_state(stats.clone(), stats::observe)),
@@ -1568,7 +1651,11 @@ fn serve_inner<B: Backend + Send + 'static>(
         } else {
             router
         };
-        let router = router.route("/v1/models", get(models_list)).route("/health", get(health)).with_state(app.clone());
+        let router = router
+            .route("/v1/capabilities", get(api::capabilities))
+            .route("/v1/models", get(models_list))
+            .route("/health", get(health))
+            .with_state(app.clone());
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         rt.block_on(async move {
             let (listener, stop) = match owned {
@@ -1589,6 +1676,7 @@ fn serve_inner<B: Backend + Send + 'static>(
                     bound_addr,
                     app.default_model.clone(),
                     stop.clone(),
+                    opts.api.navigation.take(),
                 );
                 router.merge(
                     Router::new()
@@ -1643,6 +1731,7 @@ fn serve_inner<B: Backend + Send + 'static>(
                 )),
                 _ => router,
             };
+            let router = router.layer(axum::middleware::from_fn(decisions::request_id));
             let router = if opts.access_log { router.layer(axum::middleware::from_fn(access_log)) } else { router };
             let executor = batch_service.as_ref().map(|service| {
                 batches::executor::Executor::start(service.clone(), background_lanes, device_budget, online_reserves)

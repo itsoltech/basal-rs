@@ -215,7 +215,15 @@ async fn body_key(mut hash: Sha256, raw: Bytes, multipart: Option<HeaderValue>) 
         let mut form = Multipart::from_request(request, &()).await.ok()?;
         hash.update(b"\0multipart/form-data\0");
         while let Some(field) = form.next_field().await.ok()? {
-            // Include the interpreted type so an invalid part cannot hit the cache of a valid one.
+            // A malformed part must go through the handler even if the remaining fields match.
+            let headers = field.headers();
+            let disposition =
+                headers.get(header::CONTENT_DISPOSITION)?.as_bytes().split(|&b| b == b';').next()?.trim_ascii();
+            if !disposition.eq_ignore_ascii_case(b"form-data")
+                || (headers.contains_key(header::CONTENT_TYPE) && field.content_type().is_none())
+            {
+                return None;
+            }
             for field in [field.name().unwrap_or_default(), field.content_type().unwrap_or_default()] {
                 hash.update(field.len().to_le_bytes());
                 hash.update(field);
@@ -232,7 +240,7 @@ async fn body_key(mut hash: Sha256, raw: Bytes, multipart: Option<HeaderValue>) 
 }
 
 async fn key(parts: &Parts, raw: &Bytes, app: &App) -> Option<Key> {
-    let hash = prefix(parts)?;
+    let mut hash = prefix(parts)?;
     let multipart = parts
         .headers
         .get(header::CONTENT_TYPE)
@@ -243,6 +251,12 @@ async fn key(parts: &Parts, raw: &Bytes, app: &App) -> Option<Key> {
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("multipart/form-data"))
         })
         .cloned();
+    if multipart.is_none() {
+        if let Some(value) = parts.headers.get(header::CONTENT_TYPE) {
+            hash.update(value.len().to_le_bytes());
+            hash.update(value);
+        }
+    }
     if raw.len() <= 128 * 1024 {
         return body_key(hash, raw.clone(), multipart).await;
     }

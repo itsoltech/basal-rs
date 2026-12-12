@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::App;
 
-pub(super) const ENDPOINTS: [&str; 3] = ["/v1/systemone", "/v1/basal", "/v1/decisions"];
+pub(super) const ENDPOINTS: [&str; 4] = ["/v1/systemone", "/v1/basal", "/v1/decisions", "/v1/chat/completions"];
 const SECONDS: &[f64] = &[
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0, 7.5, 10.0,
     15.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, 300.0, 600.0,
@@ -393,7 +393,12 @@ pub(super) async fn export(State(app): State<Arc<App>>) -> Response {
     }
     let encoder = TextEncoder::new();
     match encoder.encode_to_string(&metrics.registry.gather()) {
-        Ok(body) => ([(CONTENT_TYPE, encoder.format_type())], body).into_response(),
+        Ok(mut body) => {
+            if let Some(cache) = &app.response_cache {
+                cache.append_metrics(&mut body);
+            }
+            ([(CONTENT_TYPE, encoder.format_type())], body).into_response()
+        }
         Err(e) => {
             crate::warn!("encoding Prometheus metrics: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "metrics encoding failed").into_response()

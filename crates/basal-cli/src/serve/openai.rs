@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::systemone::valid_json_value;
 
-const MAX_QUESTIONS: usize = 400;
+pub(super) const MAX_QUESTIONS: usize = 400;
 const MAX_CHOICES: usize = 255;
 const MAX_LEVELS: usize = 10;
 const TOP_LEVEL: &[&str] =

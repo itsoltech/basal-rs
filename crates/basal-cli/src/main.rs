@@ -41,6 +41,7 @@ mod stats;
 mod term;
 mod uninstall;
 mod update;
+mod upstream;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -249,6 +250,8 @@ impl GpuArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(flatten)]
+    Upstream(upstream::Command),
     /// MCP stdio bridge to a running basal server; does not load models or start a server
     Mcp(mcp::Args),
     /// Manage durable batch storage without loading a model or a GPU.
@@ -272,6 +275,9 @@ enum Cmd {
     },
     /// Answer one System One request and print the response
     Decide {
+        /// Use the native 3.0.5 dialect of /v1/basal
+        #[arg(long)]
+        upstream: bool,
         #[command(flatten)]
         m: ModelArgs,
         #[command(flatten)]
@@ -283,7 +289,7 @@ enum Cmd {
         #[arg(long)]
         timing: bool,
     },
-    /// Print the prompts, token ids and packed rows of a request (no GPU)
+    /// Print prompts, token ids and packed rows (no GPU). For graph compilation use prepare-upstream
     Prepare {
         #[command(flatten)]
         m: ModelArgs,
@@ -515,6 +521,8 @@ enum Cmd {
     /// System One HTTP server: POST /v1/systemone, POST /v1/basal, GET /v1/models, GET /health. Models from --model,
     /// --config, basal-serve.yml in the working directory, else basal-2.0-4.5B from Hugging Face
     Serve {
+        #[command(flatten)]
+        api: Box<serve::api::Options>,
         /// Serve stateless streamable HTTP MCP at /mcp (default: off; YAML mcp)
         #[arg(long, value_enum)]
         mcp: Option<mcp::Switch>,
@@ -1011,6 +1019,7 @@ fn run() -> Result<()> {
     #[cfg(all(target_os = "linux", not(feature = "cuda")))]
     delegate_gpu_command(&cli.cmd);
     match cli.cmd {
+        Cmd::Upstream(command) => command.run()?,
         Cmd::Mcp(args) => mcp::run(args)?,
         Cmd::Batches(args) => batches::run(args)?,
         Cmd::Database(args) => database::cli::run(args)?,
@@ -1029,10 +1038,18 @@ fn run() -> Result<()> {
             }
         }
         Cmd::Benchmark { m, g, options } => benchmark::run(&m, &g, &options)?,
-        Cmd::Decide { m, g, request, timing } => {
+        Cmd::Decide { m, g, request, timing, upstream } => {
             let body = read_request(&request)?;
             let mut engine = gpu_engine(&m, &g)?;
-            match engine.decide_timed(&body) {
+            let result = if upstream {
+                let started = std::time::Instant::now();
+                engine
+                    .decide_as(&body, basal_core::request::Dialect::Upstream)
+                    .map(|value| (value, json!({"total_ms":started.elapsed().as_secs_f64()*1000.})))
+            } else {
+                engine.decide_timed(&body)
+            };
+            match result {
                 Ok((resp, t)) => {
                     println!("{}", serde_json::to_string_pretty(&resp)?);
                     if timing {
@@ -1041,7 +1058,10 @@ fn run() -> Result<()> {
                 }
                 Err(DecideError::Internal(e)) => return Err(e),
                 Err(e) => {
-                    println!("{}", serde_json::to_string_pretty(&e.to_json())?);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&if upstream { e.to_upstream_json() } else { e.to_json() })?
+                    );
                     std::process::exit(2);
                 }
             }
@@ -1224,6 +1244,7 @@ fn run() -> Result<()> {
             }
         }
         Cmd::Serve {
+            api,
             mcp,
             config,
             models,
@@ -1261,6 +1282,8 @@ fn run() -> Result<()> {
             if cli.log_decisions.is_some() {
                 c.log_decisions = cli.log_decisions;
             }
+            let mcp = mcp.unwrap_or(c.mcp);
+            let api = api.build(c.log_decisions.as_deref(), mcp, c.models.len())?;
             for model in &mut c.models {
                 model.model_options.apply_cli(&g.model_options);
                 model.model_options.validate()?;
@@ -1493,6 +1516,10 @@ fn run() -> Result<()> {
                     let scheduling = planned.scheduling();
                     let mut engine = planned.engine;
                     engine.forward_max_tokens = mc.max_batch_tokens;
+                    if let Some(path) = &api.decision_rules {
+                        let signature = serve::api::entry(&engine, mc.long_tokens)?;
+                        engine.manifest.load_decision_rules(path, &signature)?;
+                    }
                     if let Some(t) = &table.table {
                         config::check_gemm_coverage(&engine.manifest.name, &engine.backend.gemm_table_missing(), t)?;
                     }
@@ -1529,7 +1556,8 @@ fn run() -> Result<()> {
                 Vec::new()
             };
             let opts = serve::ServeOptions {
-                mcp: mcp.unwrap_or(c.mcp),
+                mcp,
+                api,
                 systemone_dialect: c.systemone_dialect,
                 log_decisions: c.log_decisions,
                 addr,
