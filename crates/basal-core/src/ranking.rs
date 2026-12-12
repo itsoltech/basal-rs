@@ -173,7 +173,7 @@ impl Settings {
         }
         let response =
             json!({"model":self.model,"usage":{"questions":0,"branches":0,"input_tokens":0,"output_tokens":0}});
-        Ok(Session {
+        let mut session = Session {
             state,
             state_bytes,
             fields,
@@ -191,7 +191,11 @@ impl Settings {
             cursor: 0,
             pending: 0,
             failed: false,
-        })
+        };
+        if !per_question || session.ranks.is_empty() {
+            session.resolve_ordinary()?;
+        }
+        Ok(session)
     }
 }
 
@@ -251,20 +255,19 @@ impl Session {
         self.work_with_admission(|_| Ok(())).map(|work| work.map(|(part, body, _)| (part, body)))
     }
 
-    fn ordinary(&mut self) -> Result<Option<Value>, DecideError> {
-        // A rank can fail in any screen or in its final choice. In per_question
-        // mode wait for all outcomes before submitting dependent questions.
-        if let Some(mut other) = self.other.take_if(|_| !self.per_question || self.ranks.is_empty()) {
-            let media = has_media(&other);
-            let qs = other["questions"].as_object_mut().ok_or_else(|| anyhow::anyhow!("missing ordinary questions"))?;
-            if !media {
-                crate::gates::resolve_ranks(qs, &mut self.errors);
-            }
-            if !qs.is_empty() {
-                return Ok(Some(other));
-            }
+    // Resolve as soon as the rank outcomes are known. If all ordinary questions failed,
+    // the dispatcher must finish without waiting for another submission slot.
+    fn resolve_ordinary(&mut self) -> Result<(), DecideError> {
+        let Some(other) = self.other.as_mut() else { return Ok(()) };
+        let media = has_media(other);
+        let qs = other["questions"].as_object_mut().ok_or_else(|| anyhow::anyhow!("missing ordinary questions"))?;
+        if !media {
+            crate::gates::resolve_ranks(qs, &mut self.errors);
         }
-        Ok(None)
+        if qs.is_empty() {
+            self.other = None;
+        }
+        Ok(())
     }
 
     /// Like [Self::work], with admission before constructing a screen or choice.
@@ -275,7 +278,7 @@ impl Session {
         admit: impl FnOnce(usize) -> Result<(), E>,
     ) -> Result<Option<(Part, Value, usize)>, E> {
         loop {
-            if let Some(other) = self.ordinary()? {
+            if let Some(other) = self.other.take_if(|_| !self.per_question || self.ranks.is_empty()) {
                 let bytes = prepared_input_bytes(&other)?;
                 admit(bytes)?;
                 self.pending = 1;
@@ -379,7 +382,7 @@ impl Session {
                 }
                 self.answers.insert(name.clone(), answer);
                 add_usage(&mut self.response["usage"], &self.rank_usage);
-                self.advance();
+                self.advance()?;
             }
             Ok(None) => {}
             Err(message) if self.per_question => self.fail(&message)?,
@@ -395,16 +398,20 @@ impl Session {
             self.failed = true;
         }
         if self.pending == 0 {
-            self.advance();
+            self.advance()?;
         }
         Ok(())
     }
 
-    fn advance(&mut self) {
+    fn advance(&mut self) -> Result<(), DecideError> {
         self.ranks.pop_front();
         self.rank_usage = Value::Null;
         self.cursor = 0;
         self.failed = false;
+        if self.ranks.is_empty() {
+            self.resolve_ordinary()?;
+        }
+        Ok(())
     }
 
     /// True once every subrequest has settled and no further submission is needed.
