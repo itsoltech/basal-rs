@@ -176,17 +176,16 @@ fn check_shape(q: &Value, questions: &Map<String, Value>) -> Result<(), String> 
     Ok(())
 }
 
-fn conditions(
-    name: &str,
-    q: &Value,
-    questions: &Map<String, Value>,
-    plain: &HashMap<&str, Source<'_>>,
-) -> Result<Vec<Condition>, String> {
+fn check_names(name: &str, q: &Value, questions: &Map<String, Value>) -> Result<(), String> {
     for x in dependencies(q).chain(ask_names(q)) {
         if x == name || !questions.contains_key(x) {
             return Err(format!("depends on unknown question {}", quote(x)));
         }
     }
+    Ok(())
+}
+
+fn conditions(q: &Value, plain: &HashMap<&str, Source<'_>>) -> Result<Vec<Condition>, String> {
     q["ask_if"]
         .as_object()
         .into_iter()
@@ -309,36 +308,26 @@ fn ordered(mut nodes: Vec<Node<'_>>, errors: &Map<String, Value>) -> Result<Gate
     Ok(gates)
 }
 
-fn validate<'a>(
-    questions: &'a Map<String, Value>,
+fn validate(
+    nodes: &mut [Node<'_>],
     errors: &mut Map<String, Value>,
     per_question: bool,
-    plain: Option<&HashMap<&str, Source<'_>>>,
-) -> Result<Vec<Node<'a>>, String> {
-    let mut nodes = graph(questions);
-    // A reference to an invalid question fails before validating the gate itself.
-    propagate(&nodes, errors);
-    for node in &mut nodes {
+    check: impl Fn(&mut Node<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    for node in nodes.iter_mut() {
         if errors.contains_key(node.name) {
             continue;
         }
-        let shape = check_shape(node.question, questions);
-        match shape.and_then(|()| match plain {
-            Some(plain) => conditions(node.name, node.question, questions, plain),
-            None => Ok(Vec::new()),
-        }) {
-            Ok(conditions) => node.conditions = conditions,
-            Err(reason) => {
-                let message = format!("question {}: {reason}", quote(node.name));
-                if !per_question {
-                    return Err(message);
-                }
-                errors.insert(node.name.to_owned(), question_error(message));
+        if let Err(reason) = check(node) {
+            let message = format!("question {}: {reason}", quote(node.name));
+            if !per_question {
+                return Err(message);
             }
+            errors.insert(node.name.to_owned(), question_error(message));
         }
     }
-    propagate(&nodes, errors);
-    Ok(nodes)
+    propagate(nodes, errors);
+    Ok(())
 }
 
 fn gated(questions: &Map<String, Value>) -> bool {
@@ -353,7 +342,11 @@ pub(crate) fn admit_ranks(
     per_question: bool,
 ) -> Result<(), String> {
     if gated(questions) {
-        let nodes = validate(questions, errors, per_question, None)?;
+        let mut nodes = graph(questions);
+        propagate(&nodes, errors);
+        // Rank admission checks all gate shapes first. Reject self-references before sorting the remaining graph.
+        validate(&mut nodes, errors, per_question, |n| check_shape(n.question, questions))?;
+        validate(&mut nodes, errors, per_question, |n| check_names(n.name, n.question, questions))?;
         ordered(nodes, errors)?;
     }
     Ok(())
@@ -399,6 +392,14 @@ pub(crate) fn build(
         .filter(|i| matches!(i.kind, QType::Choice | QType::Noul | QType::Score))
         .map(|item| (item.name.as_str(), Source { item, ids: OnceCell::new(), hint: OnceCell::new() }))
         .collect();
-    let nodes = validate(questions, errors, per_question, Some(&plain))?;
+    let mut nodes = graph(questions);
+    // A reference to an invalid question fails before validating the gate itself.
+    propagate(&nodes, errors);
+    validate(&mut nodes, errors, per_question, |n| {
+        check_shape(n.question, questions)?;
+        check_names(n.name, n.question, questions)?;
+        n.conditions = conditions(n.question, &plain)?;
+        Ok(())
+    })?;
     ordered(nodes, errors)
 }

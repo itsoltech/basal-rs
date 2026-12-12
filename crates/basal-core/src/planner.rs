@@ -3,11 +3,10 @@
 //!
 //! [`PlanContext`] borrows the model manifest and a tokenizer. The online [`Engine`](crate::Engine) builds one per
 //! call over its own tokenizer and backend capabilities with [`PlanBudget::unbounded`], which skips every bound
-//! computation, so online operation order, allocations and results stay as before the extraction. An offline
-//! [`RequestPlanner`] owns its tokenizer and a [`PlanCaps`] snapshot of the backend capabilities (no backend, no
-//! `Backend: Sync` requirement) and plans under a bounded [`PlanBudget`]: host memory is reserved before each
-//! allocation whose size is known from preflight, and a reservation that does not fit is a typed
-//! [`BudgetExceeded`] naming its [`PlanStage`].
+//! computation. An offline [`RequestPlanner`] owns its tokenizer and a [`PlanCaps`] snapshot of the backend
+//! capabilities (no backend, no `Backend: Sync` requirement) and plans under a bounded [`PlanBudget`].
+//! Host memory is reserved before each allocation whose size is known from preflight. A reservation that
+//! does not fit returns a typed [`BudgetExceeded`] naming its [`PlanStage`].
 //!
 //! The pure estimators [`result_bound`], [`retained_bound`] and [`exec_bound`] give the host memory a plan holds
 //! after planning, needs while it runs and the size of its native response. They are conservative estimates for
@@ -513,9 +512,8 @@ impl<'a> PlanContext<'a> {
     ) -> anyhow::Result<Prepared> {
         anyhow::ensure!(orders > 0, "a decision needs at least one option order");
         let budget = self.bounded();
-        // A reread re-renders only the orders actually executed. Keep the existing two-order
-        // preparation and its reservations for callers without reread.
-        let order_count = if self.options.reread.is_some() { orders } else { 2 };
+        // Keep Batch's two-order reservations. Online, Auto checks the reverse order separately in context_lengths.
+        let order_count = if budget.is_some() && self.options.reread.is_none() { 2 } else { orders };
         let mut p = prepare_protocol(
             self.tok,
             &self.manifest.bos_token,
@@ -527,16 +525,11 @@ impl<'a> PlanContext<'a> {
             media,
             budget,
         )?;
-        if orders < p.orders.len() {
+        if let Some(b) = budget.filter(|_| orders < p.orders.len()) {
             p.orders.truncate(orders);
-            let packed_reservation = match budget {
-                Some(b) => Some(b.reserve(PlanStage::Packed, packed_bound(&p.orders))?),
-                None => None,
-            };
+            let packed_reservation = b.reserve(PlanStage::Packed, packed_bound(&p.orders))?;
             p.packed = pack_slices(&p.prompts());
-            if let Some(r) = packed_reservation {
-                r.retain();
-            }
+            packed_reservation.retain();
         }
         if self.options.mark_state && self.manifest.two_way.is_none() {
             p.state_len = self.state_len(&p)?;
@@ -866,7 +859,7 @@ impl<'a> PlanContext<'a> {
         let mut plan = if media.is_some() {
             self.plan_items_with_media(req.items, media)?
         } else {
-            self.plan_with_overflow(req.items, None)?
+            self.plan_with_overflow(req.items, per_question)?
         };
         if let (Some(media), crate::architecture::Architecture::Gemma4(cfg)) = (&plan.media, &self.manifest.config) {
             let image_tokens: usize = media
@@ -1032,19 +1025,15 @@ impl<'a> PlanContext<'a> {
     }
 
     /// Replacing the state preserves the original language, questions and options.
-    fn plan_with_overflow(
-        &self,
-        items: Vec<Item>,
-        media: Option<Arc<crate::media::ProcessedMedia>>,
-    ) -> Result<RequestPlan, PlanError> {
+    fn plan_with_overflow(&self, items: Vec<Item>, per_question: bool) -> Result<RequestPlan, PlanError> {
         let before = self.budget.retained();
-        let mut plan = self.plan_items_with_media(items, media)?;
+        let mut plan = self.plan_items_with_media(items, None)?;
         let mut lengths = self.context_lengths(&plan)?;
         if lengths.errors.is_empty() {
             plan.auto_reverse = lengths.reverse;
             return Ok(plan);
         }
-        if !self.truncates() || plan.media.is_some() {
+        if !self.truncates() {
             return Err(DecideError::Unsupported(lengths.errors).into());
         }
         let original_state = &question_item(&plan.questions[0], &plan.prepared).state;
@@ -1107,14 +1096,7 @@ impl<'a> PlanContext<'a> {
             if tail > 0 {
                 cut.push_str(&self.tok.decode(&ids[ids.len() - tail..])?);
             }
-            if originals.iter().any(|it| it.evidence) {
-                return Err(DecideError::Unsupported(vec![crate::request::FieldError::new(
-                    vec!["body".into(), "evidence".into()],
-                    "evidence is not available for a state truncated to the context (shorten the state)",
-                    "unsupported_feature",
-                )])
-                .into());
-            }
+            check_truncated_evidence(&originals, per_question)?;
             self.check_stop()?;
             // Reserve before cloning (including the transient original state inside each clone).
             let copies = self.budget.reserve(
@@ -1155,7 +1137,7 @@ impl<'a> PlanContext<'a> {
             return Err(UnboundedFeature(crate::reread::UNBOUNDED.into()).into());
         }
         if self.truncates() {
-            self.plan_with_overflow(items, None)
+            self.plan_with_overflow(items, false)
         } else {
             // Preserve the low-level wrapper: refusal/context checks belong to plan_request, without adding
             // reversed-order tokenization to existing callers of plan_items.
@@ -1300,6 +1282,28 @@ struct ContextLengths {
     reverse: Option<ReverseTokens>,
     longest: usize,
     errors: Vec<crate::request::FieldError>,
+}
+
+/// Named errors let the planner retry the remaining questions against the original state.
+fn check_truncated_evidence(items: &[Item], per_question: bool) -> Result<(), DecideError> {
+    const MESSAGE: &str = "evidence is not available for a state truncated to the context (shorten the state)";
+    let mut errors = Vec::new();
+    for it in items.iter().filter(|it| it.evidence) {
+        if !per_question {
+            return Err(DecideError::Unsupported(vec![crate::request::FieldError::new(
+                vec!["body".into(), "evidence".into()],
+                MESSAGE,
+                "unsupported_feature",
+            )]));
+        }
+        let msg = format!("question {}: {MESSAGE}", crate::trace::quote(&it.name));
+        errors.push(crate::request::qerr(&it.name, &["evidence"], msg, "unsupported_feature"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(DecideError::Unsupported(errors))
+    }
 }
 
 pub(crate) fn context_error(name: &str, longest: usize, limit: usize, model: &str) -> crate::request::FieldError {
