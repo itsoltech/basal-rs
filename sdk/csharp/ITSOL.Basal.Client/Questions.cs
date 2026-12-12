@@ -381,12 +381,16 @@ public sealed class ToolQuestion : QuestionSpec<ToolResult>
     public override ToolResult Read(DecisionResponse response, string id)
     {
         var a = Find(response, id, "tool");
-        if (a.Call is null || (a.Multi ?? false) != (ToJson()["multi"]?.GetValue<bool>() ?? false)) throw new BasalException("Invalid tool mode or call flag");
+        const string invalidMode = "Invalid tool mode or call flag";
+        if (a.Call is not bool call) throw new BasalException(invalidMode);
+        var question = ToJson();
+        var multi = a.Multi ?? false;
+        if (multi != (question["multi"]?.GetValue<bool>() ?? false)) throw new BasalException(invalidMode);
         MultiResult? selection = null;
-        if (a.Multi == true)
+        if (multi)
         {
             if (a.Tools is null || a.Tools.Any(k => k is null || !a.Probabilities.ContainsKey(k))) throw new BasalException("Invalid selected tools");
-            Questions.ValidateSelection(a, ToJson()["objective"]?.GetValue<string>() ?? "threshold");
+            Questions.ValidateSelection(a, question["objective"]?.GetValue<string>() ?? "threshold");
             selection = new(a.Tools, a.Threshold, Number(a.SetConfidence), a.Probabilities) { Objective = a.Objective ?? "threshold", ExpectedScore = a.ExpectedScore, ConstraintsApplied = a.ConstraintsApplied };
         }
         else
@@ -395,11 +399,11 @@ public sealed class ToolQuestion : QuestionSpec<ToolResult>
             if (a.Tool is null ? a.Deferred != true : !a.Probabilities.ContainsKey(a.Tool)) throw new BasalException("Missing or unknown tool");
         }
         foreach (var r in a.Ranking ?? []) { if (r?.Tool is null || !a.Probabilities.ContainsKey(r.Tool) || !double.IsFinite(r.Probability) || r.Probability is < 0 or > 1) throw new BasalException("Invalid ranking"); }
-        return new(a.Call.Value, a.Probabilities)
+        return new(call, a.Probabilities)
         {
             Tool = a.Tool,
             Confidence = a.Confidence,
-            Multi = a.Multi ?? false,
+            Multi = multi,
             Tools = a.Tools ?? [],
             Ranking = a.Ranking ?? [],
             Selection = selection,

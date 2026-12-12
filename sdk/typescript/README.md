@@ -229,6 +229,9 @@ Requires server 0.1.13+; every caller shares its configured Batch/Files storage 
 `client.files` and `client.batches` follow the OpenAI resource names and workflow (upload, create, retrieve, download).
 That compatibility is in naming and workflow only: records are native Basal requests, not OpenAI chat payloads.
 
+For images and audio, use inline `body.media`. Both `batchInput` and `batches.create({requests})` reject
+`body.files` before serialization. Multipart uploads are available through `client.decide`.
+
 ```typescript
 import { BasalBatchSubmissionError, BasalClient, batchInput, buildRequest, choice, parseBatchResults } from "@itsoltech/basal-client";
 

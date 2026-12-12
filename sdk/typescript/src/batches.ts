@@ -70,8 +70,13 @@ export interface CreateBatchRequest {
   /** Lifetime of each result file, anchored at its creation. */
   output_expires_after?: ExpiresAfter | null;
 }
-/** One line of an input file; `body` is the native `/v1/basal` request (see `buildRequest`). */
-export interface BatchInputLine { custom_id: string; method?: "POST"; url?: "/v1/basal"; body: DecisionRequest }
+/** One native `/v1/basal` request (see `buildRequest`). Batch JSONL accepts inline `media` only. */
+export interface BatchInputLine {
+  custom_id: string;
+  method?: "POST";
+  url?: "/v1/basal";
+  body: DecisionRequest & { files?: never };
+}
 /** One line of a result file. `response.body` is the native answer: a `DecisionResponse` for status 200, otherwise
  * the native error body. `error` is set when the record has no response (e.g. `batch_expired`, `result_too_large`).
  */
@@ -277,14 +282,20 @@ function framedStream(
   });
 }
 
+function rejectBatchFiles(body: DecisionRequest, at: string): void {
+  if ("files" in body) throw new TypeError(`${at}.body.files is only supported online. Use inline media for batches.`);
+}
+
 /** JSONL input file of native records (`method` POST and `url` /v1/basal are filled in). Never sends anything. */
 export function batchInput(lines: Iterable<BatchInputLine>): Uint8Array {
   const out: string[] = [];
   for (const line of lines) {
-    if (!line || typeof line.custom_id !== "string" || !line.custom_id || !line.body || typeof line.body !== "object") {
+    const { custom_id: id, body } = line ?? {};
+    if (typeof id !== "string" || !id || !body || typeof body !== "object") {
       throw new TypeError("each batch line needs a custom_id and a native request body");
     }
-    out.push(JSON.stringify({ custom_id: line.custom_id, method: line.method ?? "POST", url: line.url ?? "/v1/basal", body: line.body }));
+    rejectBatchFiles(body, "line");
+    out.push(JSON.stringify({ custom_id: id, method: line.method ?? "POST", url: line.url ?? "/v1/basal", body }));
   }
   if (!out.length) throw new TypeError("a batch input needs at least one line");
   return encoder.encode(out.join("\n") + "\n");
@@ -337,6 +348,7 @@ export function serializeBatchRequests(requests: Iterable<BatchInputLine>): Blob
     if (line.method !== undefined && line.method !== "POST") throw new TypeError(`${at}.method must be POST`);
     if (line.url !== undefined && line.url !== "/v1/basal") throw new TypeError(`${at}.url must be /v1/basal`);
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new TypeError(`${at}.body must be a native request object`);
+    rejectBatchFiles(body, at);
     if ((body as unknown as Record<string, unknown>).stream === true) throw new TypeError(`${at}.body.stream must not be true`);
     let json: string;
     try { json = JSON.stringify({ custom_id: id, method: "POST", url: "/v1/basal", body }); }

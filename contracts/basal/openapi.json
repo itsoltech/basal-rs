@@ -177,7 +177,19 @@
               }
             }
           },
-          "422": {"$ref": "#/paths/~1v1~1basal/post/responses/422"}
+          "422": {
+            "description": "Unknown model.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {"error": {"type": "string"}},
+                  "required": ["error"],
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
         }
       }
     }
