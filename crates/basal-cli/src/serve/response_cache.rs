@@ -15,10 +15,11 @@ use axum::response::{IntoResponse, Response};
 use axum::RequestExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::{
-    batches::store::OwnerId, openai, ui::api::UiSession, App, LargeBodyPermit, RequestModel, SystemOneDecodePermit,
-    SystemOneDialect,
+    batches::store::OwnerId, openai, ui::api::UiSession, App, BodyLimits, Dialect, DispatchError, Inflight,
+    LargeBodyPermit, RequestModel, SystemOneDecodePermit, SystemOneDialect,
 };
 
 type Key = [u8; 32];
@@ -28,18 +29,33 @@ type Key = [u8; 32];
 const ENTRY_BYTES: usize = 256;
 
 tokio::task_local! {
-    static LINES: RefCell<Option<Pending>>;
+    static PENDING: RefCell<Option<Pending>>;
 }
 
 struct Pending {
+    admission: Option<(Inflight, OwnedSemaphorePermit)>,
+    limits: Option<BodyLimits>,
     remaining: usize,
     lines: Vec<Bytes>,
 }
 
+/// On a miss the handler takes over the same slot and job that covered the body read and cache lookup.
+pub(super) fn take_admission() -> Option<(Inflight, OwnedSemaphorePermit)> {
+    PENDING.try_with(|pending| pending.borrow_mut().as_mut()?.admission.take()).ok().flatten()
+}
+
+pub(super) fn remember_limits(limits: BodyLimits) {
+    let _ = PENDING.try_with(|pending| {
+        if let Some(p) = pending.borrow_mut().as_mut() {
+            p.limits = Some(limits);
+        }
+    });
+}
+
 /// The writer has already flushed the line. Save its invariant fields only for a cacheable HTTP miss.
 pub(super) fn remember(line: Bytes) {
-    let _ = LINES.try_with(|lines| {
-        let mut pending = lines.borrow_mut();
+    let _ = PENDING.try_with(|pending| {
+        let mut pending = pending.borrow_mut();
         if let Some(p) = pending.as_mut() {
             // Ranking can generate many subrequests. Discard all retained lines as soon as replay won't fit.
             if let Some(remaining) = p.remaining.checked_sub(line.len() + size_of::<Bytes>()) {
@@ -57,6 +73,7 @@ struct Cached {
     body: Bytes,
     lines: Arc<[Bytes]>,
     model: Option<Arc<str>>,
+    limits: BodyLimits,
 }
 
 struct Entry {
@@ -131,12 +148,13 @@ impl ResponseCache {
     }
 
     async fn put(&self, key: Key, body: Bytes, pending: Pending, model: Option<Arc<str>>) {
+        let Some(limits) = pending.limits else { return };
         let payload = body.len() + model.as_deref().map_or(0, str::len);
         if payload > pending.remaining {
             return;
         }
         let size = self.max_bytes - pending.remaining + payload;
-        let response = Cached { body, lines: pending.lines.into(), model };
+        let response = Cached { body, lines: pending.lines.into(), model, limits };
         // A single large response may displace many small entries. Yield between short critical sections.
         loop {
             {
@@ -239,8 +257,12 @@ async fn body_key(mut hash: Sha256, raw: Bytes, multipart: Option<HeaderValue>) 
     Some(hash.finalize().into())
 }
 
-async fn key(parts: &Parts, raw: &Bytes, app: &App) -> Option<Key> {
-    let mut hash = prefix(parts)?;
+async fn key(
+    parts: &Parts,
+    raw: &Bytes,
+    job: OwnedSemaphorePermit,
+) -> Result<(Option<Key>, OwnedSemaphorePermit), tokio::task::JoinError> {
+    let Some(mut hash) = prefix(parts) else { return Ok((None, job)) };
     let multipart = parts
         .headers
         .get(header::CONTENT_TYPE)
@@ -258,20 +280,17 @@ async fn key(parts: &Parts, raw: &Bytes, app: &App) -> Option<Key> {
         }
     }
     if raw.len() <= 128 * 1024 {
-        return body_key(hash, raw.clone(), multipart).await;
+        return Ok((body_key(hash, raw.clone(), multipart).await, job));
     }
     // Cancelled HTTP futures must not leave unbounded hashing jobs holding large buffers.
     let large = parts.extensions.get::<LargeBodyPermit>().cloned();
     let decoding = parts.extensions.get::<SystemOneDecodePermit>().cloned();
-    let job =
-        if large.is_none() && decoding.is_none() { Some(app.jobs.clone().try_acquire_owned().ok()?) } else { None };
     let raw = raw.clone();
     tokio::task::spawn_blocking(move || {
-        let _permits = (large, decoding, job);
-        tokio::runtime::Handle::current().block_on(body_key(hash, raw, multipart))
+        let _permits = (large, decoding);
+        (tokio::runtime::Handle::current().block_on(body_key(hash, raw, multipart)), job)
     })
     .await
-    .ok()?
 }
 
 pub(super) async fn serve(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
@@ -281,6 +300,17 @@ pub(super) async fn serve(State(app): State<Arc<App>>, request: Request, next: N
     let (parts, body) = request.with_limited_body().into_parts();
     let openai = parts.uri.path() == "/v1/decisions";
     let typesafe = parts.uri.path() == "/v1/systemone" && matches!(app.systemone_dialect, SystemOneDialect::TypeSafe);
+    let failure = |error: DispatchError| {
+        if openai {
+            error.openai_response()
+        } else {
+            error.response(if typesafe { Dialect::TypeSafe } else { Dialect::Upstream })
+        }
+    };
+    let (slot, job) = match Inflight::admit(&app) {
+        Ok(admission) => admission,
+        Err(error) => return failure(error),
+    };
     let internal = || {
         if openai {
             openai::Error::internal("response cache error").into_response()
@@ -300,15 +330,17 @@ pub(super) async fn serve(State(app): State<Arc<App>>, request: Request, next: N
         Err(e) if openai => return openai::Error::body(e.status(), e.body_text()).into_response(),
         Err(e) => return e.into_response(),
     };
-    let Some(key) = key(&parts, &raw, &app).await else {
-        return next.run(Request::from_parts(parts, raw.into())).await;
-    };
+    let Ok((key, job)) = key(&parts, &raw, job).await else { return internal() };
     let label = parts.extensions.get::<RequestModel>().cloned();
-    if let Some(hit) = cache.get(key) {
+    if let Some(hit) = key.and_then(|key| cache.get(key)) {
         drop(raw);
         if let (Some(label), Some(model)) = (label, hit.model) {
             let _ = label.0.set(model.to_string());
         }
+        let _permits = match hit.limits.reserve(&app, job, parts.extensions.get::<LargeBodyPermit>().cloned()) {
+            Ok(permits) => permits,
+            Err(error) => return failure(error),
+        };
         if let Some(log) = &app.decisions {
             for line in hit.lines.iter() {
                 if log.replay(line.clone()).await.is_err() {
@@ -320,13 +352,19 @@ pub(super) async fn serve(State(app): State<Arc<App>>, request: Request, next: N
             .into_response();
     }
     let request = Request::from_parts(parts, raw.into());
-    let pending = Pending { remaining: cache.max_bytes.saturating_sub(ENTRY_BYTES), lines: Vec::new() };
-    let (mut response, pending) = LINES
+    let pending = Pending {
+        admission: Some((slot, job)),
+        limits: None,
+        remaining: cache.max_bytes.saturating_sub(ENTRY_BYTES),
+        lines: Vec::new(),
+    };
+    let (mut response, pending) = PENDING
         .scope(RefCell::new(Some(pending)), async {
             let response = next.run(request).await;
-            (response, LINES.with(RefCell::take))
+            (response, PENDING.with(RefCell::take))
         })
         .await;
+    let Some(key) = key else { return response };
     if response.status() != StatusCode::OK {
         return response;
     }

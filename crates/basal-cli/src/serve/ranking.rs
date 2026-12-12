@@ -1,6 +1,6 @@
 //! Keep rank subrequests on the usual replica queues, with a separate shared concurrency cap.
 //! A client reserves a single ordinary slot, including while its shortlist is being assembled.
-use super::{App, Dialect, DispatchError, Job, LargeBodyPermit, Route};
+use super::{App, Dialect, DispatchError, JobPermits, Route};
 use basal_core::{
     ranking::{Part, Settings},
     DecideError,
@@ -8,42 +8,25 @@ use basal_core::{
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde_json::Value;
 use std::time::Instant;
-use tokio::sync::{oneshot, OwnedSemaphorePermit};
+use tokio::sync::TryAcquireError;
 
 async fn submit(
     app: &App,
     route: &Route,
     body: Value,
     part: Part,
-    large: Option<LargeBodyPermit>,
+    permits: JobPermits,
     review: Option<&super::decisions::Review>,
     info: Option<Value>,
 ) -> Result<(Part, Result<Value, DecideError>), DispatchError> {
-    let permit = app.rank_permits.clone().acquire_owned().await.map_err(|_| DispatchError::Stopped)?;
-    let (body, permit, large, log) = if let (Some(log), Some(parent)) = (&app.decisions, review) {
-        let mut h =
-            log.hash_request(body, permit, large).await.map_err(|e| DispatchError::Api(DecideError::Internal(e)))?;
-        h.hash.inherit(parent, info);
-        (h.body, h.job, h.large, Some((log, h.hash)))
+    let (body, permits, log) = if let (Some(log), Some(parent)) = (&app.decisions, review) {
+        let (body, permits, mut hash) = permits.hash(log, body).await?;
+        hash.inherit(parent, info);
+        (body, permits, Some((log, hash)))
     } else {
-        (body, permit, large, None)
+        (body, permits, None)
     };
-    let (reply, rx) = oneshot::channel();
-    if !route.send(Job {
-        body,
-        dialect: Dialect::Upstream,
-        arrived: Instant::now(),
-        reply,
-        load: None,
-        online_demand: None,
-        queued: None,
-        _job_permit: permit,
-        _media_permit: None,
-        _large_body_permit: large,
-    }) {
-        return Err(DispatchError::Stopped);
-    }
-    let (result, _) = rx.await.map_err(|_| DispatchError::Stopped)?;
+    let (result, _) = route.request(body, Dialect::Upstream, Instant::now(), permits, None).await?;
     let result = match (result, log) {
         (Ok(response), Some((log, hash))) => log.record(hash, response).await.map_err(DecideError::Internal),
         (result, _) => result,
@@ -56,18 +39,17 @@ pub(super) async fn execute(
     route: &Route,
     body: Value,
     settings: Settings,
-    large: Option<LargeBodyPermit>,
-    permit: OwnedSemaphorePermit,
+    permits: JobPermits,
     review: Option<&super::decisions::Review>,
 ) -> Result<Result<Value, DecideError>, DispatchError> {
     let cap = app.rank_max_candidates;
-    let retained = large.clone();
-    let (result, _permit) = tokio::task::spawn_blocking(move || {
-        let _retained = retained;
-        (settings.start(body, cap), permit)
-    })
-    .await
-    .map_err(|e| DispatchError::Api(DecideError::Internal(e.into())))?;
+    // Even planning chunk=0 can build a screen to check whether the entire list fits.
+    let reserve = || app.rank_permits.clone().acquire_owned();
+    let first = reserve().await.map_err(|_| DispatchError::Stopped)?;
+    let (result, mut permits, mut first) =
+        tokio::task::spawn_blocking(move || (settings.start(body, cap), permits, Some(first)))
+            .await
+            .map_err(|e| DispatchError::Api(DecideError::Internal(e.into())))?;
     let mut session = result.map_err(DispatchError::Api)?;
     // Bound the *expanded* working set too. One screen can already account for 32 MiB
     // of text before tokenization and backend staging. Do not retain all 10k screens.
@@ -76,12 +58,36 @@ pub(super) async fn execute(
     let mut bytes = 0;
     loop {
         while pending.len() < window && bytes < 4 * 1024 * 1024 {
+            // work() copies the state. Reserve first, but never wait with unpolled submissions
+            // holding the permits that other sessions (or this one) need to make progress.
+            let job = if let Some(first) = first.take() {
+                first
+            } else if pending.is_empty() {
+                reserve().await.map_err(|_| DispatchError::Stopped)?
+            } else {
+                match app.rank_permits.clone().try_acquire_owned() {
+                    Ok(job) => job,
+                    Err(TryAcquireError::NoPermits) => break,
+                    Err(TryAcquireError::Closed) => return Err(DispatchError::Stopped),
+                }
+            };
             let Some((part, body)) = session.work().map_err(DispatchError::Api)? else { break };
-            let size = basal_core::request::prepared_input_bytes(&body).map_err(DispatchError::Api)?;
+            let size = match basal_core::request::prepared_input_bytes(&body) {
+                Ok(size) => size,
+                Err(error) => {
+                    // A rejected screen or choice is still one of the session's outstanding parts.
+                    session.accept(part, Err(error)).map_err(DispatchError::Api)?;
+                    continue;
+                }
+            };
             bytes += size;
-            let large = large.clone();
+            let child = JobPermits {
+                job,
+                large: permits.large.clone(),
+                media: if matches!(part, Part::Ordinary) { permits.media.take() } else { None },
+            };
             let info = review.and_then(|_| session.log_part(part));
-            pending.push(async move { (submit(app, route, body, part, large, review, info).await, size) });
+            pending.push(async move { (submit(app, route, body, part, child, review, info).await, size) });
         }
         let Some((result, size)) = pending.next().await else { break };
         bytes -= size;

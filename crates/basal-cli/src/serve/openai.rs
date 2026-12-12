@@ -283,6 +283,13 @@ fn item(v: Value, param: &str, calls: &mut Calls, images: &mut Images) -> Result
 /// One question as a TypeSafe question and the key of its answer.
 fn question(v: Value, param: &str, images: &mut Images) -> Result<(Value, (Value, Kind)), Error> {
     let mut q = object(v, param)?;
+    if q.contains_key("decision_rule") {
+        return Err(Error::invalid(
+            format!("{param}.decision_rule"),
+            "decision rules are not available on /v1/decisions: send the question to /v1/systemone or /v1/basal",
+        )
+        .code("unsupported_endpoint"));
+    }
     let kind = string(&mut q, "type", param)?;
     let name = optional_string(&mut q, "name", param)?.map_or(Value::Null, Value::String);
     let instructions = content(q.remove("instructions"), &format!("{param}.instructions"), USER_PARTS, images)?;

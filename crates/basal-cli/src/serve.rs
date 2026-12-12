@@ -55,7 +55,7 @@ use basal_core::pack::TrieSize;
 use basal_core::request::Dialect;
 use basal_core::{Backend, DecideError, DeviceHealth, Engine};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 pub(crate) mod api;
 pub(crate) mod auth;
@@ -149,23 +149,26 @@ struct Timing {
     batch: usize,
 }
 
-type LargeBodyPermit = Arc<tokio::sync::OwnedSemaphorePermit>;
+type LargeBodyPermit = Arc<OwnedSemaphorePermit>;
 
 #[derive(Clone)]
 struct SystemOneDecodePermit(LargeBodyPermit);
 
 type Reply = (std::result::Result<Value, DecideError>, Option<Timing>);
 
+/// Keep queued or running work and its allocations bounded even after a client disconnects.
+struct JobPermits {
+    job: OwnedSemaphorePermit,
+    media: Option<OwnedSemaphorePermit>,
+    large: Option<LargeBodyPermit>,
+}
+
 struct Job {
     body: Value,
     dialect: Dialect,
     arrived: Instant,
     reply: oneshot::Sender<Reply>,
-    /// Lives with queued/processed media even if the HTTP handler is cancelled.
-    _media_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    _large_body_permit: Option<LargeBodyPermit>,
-    /// Bound queued/running jobs even after the HTTP handler disconnects.
-    _job_permit: tokio::sync::OwnedSemaphorePermit,
+    _permits: JobPermits,
     /// This job counted on its replica (none for a single instance without metrics), until answered or dropped.
     load: Option<Reservation>,
     /// Announced before queueing on the selected replica; lives through every round and the long lane.
@@ -281,6 +284,23 @@ impl Route {
             Self::One(r) => std::slice::from_ref(r),
             Self::Group { replicas, .. } => replicas,
         }
+    }
+
+    /// The job owns all permits once submitted, including for the ordinary questions in a rank request.
+    async fn request(
+        &self,
+        body: Value,
+        dialect: Dialect,
+        arrived: Instant,
+        permits: JobPermits,
+        queued: Option<Queued>,
+    ) -> Result<Reply, DispatchError> {
+        let (reply, rx) = oneshot::channel();
+        let job = Job { body, dialect, arrived, reply, load: None, online_demand: None, queued, _permits: permits };
+        if !self.send(job) {
+            return Err(DispatchError::Stopped);
+        }
+        rx.await.map_err(|_| DispatchError::Stopped)
     }
 
     /// Queue a job on an instance; false when none took it (the job and its reservation are then dropped). A group
@@ -687,22 +707,13 @@ async fn basal(
 async fn decode_body(
     body: axum::body::Bytes,
     dialect: Dialect,
-    permit: Option<LargeBodyPermit>,
+    _permit: Option<LargeBodyPermit>,
 ) -> Result<std::result::Result<Value, Value>, tokio::task::JoinError> {
-    let large = body.len() > 2 * 1024 * 1024;
-    let parse = move || {
-        // A blocking decoder continues after handler cancellation; retain its allocation permit until it exits.
-        let _permit = permit;
-        serde_json::from_slice::<Value>(&body).map_err(|e| match dialect {
-            Dialect::TypeSafe => json_invalid(&body, &e),
-            Dialect::Upstream => json!({"error":e.to_string()}),
-        })
-    };
-    if large {
-        tokio::task::spawn_blocking(parse).await
-    } else {
-        Ok(parse())
-    }
+    // native::decode already sent multipart and bodies over 1 MiB to the blocking pool.
+    Ok(serde_json::from_slice(&body).map_err(|e| match dialect {
+        Dialect::TypeSafe => json_invalid(&body, &e),
+        Dialect::Upstream => json!({"error":e.to_string()}),
+    }))
 }
 
 /// A coherent health snapshot across all online models and lanes. Durable background batches do not enter here.
@@ -732,11 +743,24 @@ impl RequestLoad {
 struct Inflight(Arc<RequestLoad>);
 
 impl Inflight {
-    fn new(counts: &Arc<Mutex<LoadCounts>>) -> (Self, usize) {
-        let mut total = counts.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = total.inflight;
+    /// Reserve a client slot and a job together. A worker can still own the latter after a disconnect.
+    fn admit(app: &App) -> Result<(Self, OwnedSemaphorePermit), DispatchError> {
+        let mut total = app.load.lock().unwrap_or_else(|e| e.into_inner());
+        if total.inflight >= app.max_inflight {
+            return Err(DispatchError::overloaded(
+                "Too many requests in flight. Retry after a short delay.",
+                "overloaded: too many requests in flight",
+            ));
+        }
+        let job = app.jobs.clone().try_acquire_owned().map_err(|_| {
+            DispatchError::overloaded(
+                "Too many queued or running requests. Retry after a short delay.",
+                "overloaded: too many queued or running requests",
+            )
+        })?;
         total.inflight += 1;
-        (Self(Arc::new(RequestLoad { counts: counts.clone(), queued: AtomicBool::new(false) })), previous)
+        drop(total);
+        Ok((Self(Arc::new(RequestLoad { counts: app.load.clone(), queued: AtomicBool::new(false) })), job))
     }
 
     fn queue(&self) -> Queued {
@@ -835,9 +859,7 @@ async fn openai_decisions(
             Ok(decision) => (StatusCode::OK, timing_headers(timing), Json(decision)).into_response(),
             Err(error) => error.into_response(),
         },
-        Err(DispatchError::Api(e)) => openai::Error::decide(e).into_response(),
-        Err(DispatchError::Overloaded { typesafe, .. }) => openai::Error::overloaded(typesafe).into_response(),
-        Err(DispatchError::Stopped) => openai::Error::internal("engine stopped").into_response(),
+        Err(error) => error.openai_response(),
     }
 }
 
@@ -851,6 +873,15 @@ enum DispatchError {
 impl DispatchError {
     fn overloaded(typesafe: &'static str, upstream: &'static str) -> Self {
         Self::Overloaded { typesafe, upstream }
+    }
+
+    fn openai_response(self) -> Response {
+        match self {
+            Self::Api(e) => openai::Error::decide(e),
+            Self::Overloaded { typesafe, .. } => openai::Error::overloaded(typesafe),
+            Self::Stopped => openai::Error::internal("engine stopped"),
+        }
+        .into_response()
     }
 
     fn response(self, dialect: Dialect) -> Response {
@@ -879,73 +910,90 @@ impl DispatchError {
     }
 }
 
+/// Cached alongside a response so hits obey the same limits without parsing or expanding the request again.
+#[derive(Clone, Copy)]
+struct BodyLimits {
+    expanded: bool,
+    media: bool,
+}
+
+impl BodyLimits {
+    fn reserve(
+        self,
+        app: &App,
+        job: OwnedSemaphorePermit,
+        mut large: Option<LargeBodyPermit>,
+    ) -> Result<JobPermits, DispatchError> {
+        if self.expanded && large.is_none() {
+            let permit = app.large_bodies.clone().try_acquire_owned().map_err(|_| {
+                DispatchError::overloaded(
+                    "Too many expanded requests in flight. Retry after a short delay.",
+                    "overloaded: too many expanded requests in flight",
+                )
+            })?;
+            large = Some(Arc::new(permit));
+        }
+        let media = if self.media {
+            Some(app.media_requests.clone().try_acquire_owned().map_err(|_| {
+                DispatchError::overloaded(
+                    "Too many media requests in flight. Retry after a short delay.",
+                    "overloaded: too many media requests in flight",
+                )
+            })?)
+        } else {
+            None
+        };
+        Ok(JobPermits { job, media, large })
+    }
+}
+
+impl JobPermits {
+    /// Cancelled blocking hash workers retain both the job and its large body permit until they exit.
+    async fn hash(
+        self,
+        log: &decisions::DecisionLog,
+        body: Value,
+    ) -> Result<(Value, Self, decisions::Review), DispatchError> {
+        let hashed = log
+            .hash_request(body, self.job, self.large)
+            .await
+            .map_err(|error| DispatchError::Api(DecideError::Internal(error)))?;
+        Ok((hashed.body, Self { job: hashed.job, large: hashed.large, media: self.media }, hashed.hash))
+    }
+}
+
 async fn dispatch(
     app: Arc<App>,
     body: Value,
     dialect: Dialect,
     arrived: Instant,
     label: Option<RequestModel>,
-    mut large: Option<LargeBodyPermit>,
+    large: Option<LargeBodyPermit>,
 ) -> std::result::Result<(Value, Option<Timing>), DispatchError> {
     // The request's model, or the default one when the field is missing or not a string (/v1/systemone then
-    // answers the schema error of the field). Resolved before admission so a 529 also carries the model label;
+    // answers the schema error of the field). Once decoded, a 529 also carries the model label;
     // unknown client-provided names keep the empty label.
     let model = resolve_model(&body, &app.default_model, |name| app.routes.contains_key(name));
     if let (Some(label), Ok(m)) = (label, model) {
         let _ = label.0.set(m.to_string());
     }
-    let (slot, previous) = Inflight::new(&app.load);
-    if previous >= app.max_inflight {
-        // 529 as the TypeSafe API when it is overloaded; its SDKs (and most HTTP clients) retry 5xx with backoff
-        return Err(DispatchError::overloaded(
-            "Too many requests in flight. Retry after a short delay.",
-            "overloaded: too many requests in flight",
-        ));
-    }
+    let (slot, job) = match app.response_cache.as_ref().and_then(|_| response_cache::take_admission()) {
+        Some(admission) => admission,
+        None => Inflight::admit(&app)?,
+    };
     let model = match model {
         Ok(m) => m,
         Err(m) => return Err(DispatchError::Api(basal_core::request::api_usage_error(format!("Unknown model: {m}")))),
     };
-    let job_permit = match app.jobs.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return Err(DispatchError::overloaded(
-                "Too many queued or running requests. Retry after a short delay.",
-                "overloaded: too many queued or running requests",
-            ));
-        }
+    let limits = BodyLimits {
+        expanded: basal_core::request::prepared_input_bytes(&body).map_err(DispatchError::Api)? > 128 * 1024,
+        media: body.get("media").is_some_and(|v| !v.is_null())
+            || (dialect == Dialect::TypeSafe && body.get("assets").is_some()),
     };
-    let expanded = match basal_core::request::prepared_input_bytes(&body) {
-        Ok(n) => n,
-        Err(e) => return Err(DispatchError::Api(e)),
-    };
-    if large.is_none() && expanded > 128 * 1024 {
-        match app.large_bodies.clone().try_acquire_owned() {
-            Ok(permit) => large = Some(Arc::new(permit)),
-            Err(_) => {
-                return Err(DispatchError::overloaded(
-                    "Too many expanded requests in flight. Retry after a short delay.",
-                    "overloaded: too many expanded requests in flight",
-                ));
-            }
-        }
+    let permits = limits.reserve(&app, job, large)?;
+    if app.response_cache.is_some() {
+        response_cache::remember_limits(limits);
     }
-    let (tx, rx) = oneshot::channel();
-    let media_permit = if body.get("media").is_some_and(|v| !v.is_null())
-        || (dialect == Dialect::TypeSafe && body.get("assets").is_some())
-    {
-        match app.media_requests.clone().try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            Err(_) => {
-                return Err(DispatchError::overloaded(
-                    "Too many media requests in flight. Retry after a short delay.",
-                    "overloaded: too many media requests in flight",
-                ));
-            }
-        }
-    } else {
-        None
-    };
     let admitted = app.metrics.as_ref().map(|metrics| metrics.admitted(model));
     // Look the route up while `model` still borrows the body, which request hashing may take below.
     let route = &app.routes[model];
@@ -955,38 +1003,18 @@ async fn dispatch(
         None
     };
     let queued = slot.queue();
-    // Hash only when enabled, on the original incoming body. Moving admission permits through the blocking
-    // worker keeps cancelled hashing jobs bounded and retains their large-body allocation until it is released.
-    let (body, request_sha256, job_permit, large) = if let Some(log) = &app.decisions {
-        match log.hash_request(body, job_permit, large).await {
-            Ok(hashed) => (hashed.body, Some(hashed.hash), hashed.job, hashed.large),
-            Err(error) => return Err(DispatchError::Api(DecideError::Internal(error))),
-        }
+    let (body, permits, request_sha256) = if let Some(log) = &app.decisions {
+        let (body, permits, hash) = permits.hash(log, body).await?;
+        (body, permits, Some(hash))
     } else {
-        (body, None, job_permit, large)
+        (body, permits, None)
     };
     let is_rank = ranked.is_some();
     let (result, timing) = if let Some(settings) = ranked {
         drop(queued);
-        (ranking::execute(&app, route, body, settings, large, job_permit, request_sha256.as_ref()).await?, None)
+        (ranking::execute(&app, route, body, settings, permits, request_sha256.as_ref()).await?, None)
     } else {
-        let sent = route.send(Job {
-            body,
-            dialect,
-            arrived,
-            reply: tx,
-            load: None,
-            online_demand: None,
-            queued: Some(queued),
-            _media_permit: media_permit,
-            _large_body_permit: large,
-            _job_permit: job_permit,
-        });
-        let reply = if sent { rx.await.ok() } else { None };
-        let Some((result, timing)) = reply else {
-            return Err(DispatchError::Stopped);
-        };
-        (result, timing)
+        route.request(body, dialect, arrived, permits, Some(queued)).await?
     };
     // Rank records its individual readings under the original sampling decision.
     let result = match (result, &app.decisions, request_sha256) {
