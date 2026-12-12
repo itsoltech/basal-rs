@@ -131,7 +131,7 @@ pub(super) struct Lora {
 
 impl Lora {
     pub(super) fn apply(&self, x: &Tensor, base: Tensor) -> Result<Tensor> {
-        let delta = (linear(&linear(x, &self.a)?, &self.b)? * self.scale)?;
+        let delta = (linear(&linear(x, &self.a)?, &self.b)?.to_dtype(DType::F32)? * self.scale)?.to_dtype(x.dtype())?;
         Ok((base + delta)?)
     }
 }

@@ -976,7 +976,7 @@ impl GemmaBackend {
         ensure!(readouts.iter().all(|pos| *pos < n), "Gemma batch readout bounds");
         if prompt.two_way || self.cfg.text_only {
             ensure!(offset == 0 && !cache_next && readouts == [n - 1], "expected one whole, unpadded Gemma prompt");
-            // Standalone CUDA elementwise kernels address their operands with 32-bit indices.
+            // Candle's CUDA RMSNorm uses signed 32-bit offsets.
             let mut width = (2 * self.cfg.hidden).max(self.cfg.layers.len() * self.cfg.per_layer_input);
             for layer in &self.cfg.layers {
                 width = width.max(layer.intermediate).max(layer.heads * layer.head_dim);
@@ -984,7 +984,7 @@ impl GemmaBackend {
             if let Some(moe) = &self.cfg.moe {
                 width = width.max(2 * moe.intermediate);
             }
-            ensure!(n <= u32::MAX as usize / width, "Gemma whole prompt exceeds CUDA indexing range");
+            ensure!(n <= i32::MAX as usize / width, "Gemma whole prompt exceeds CUDA indexing range");
         }
         let (mut x, ple) = {
             let dt = self.precision.compute();
@@ -999,7 +999,7 @@ impl GemmaBackend {
                 .to_dtype(dt)?
                 .reshape((batch, n, self.cfg.hidden))?;
             x = (x * rounded((self.cfg.hidden as f64).sqrt(), dt))?;
-            let mut ple_ids = ids.to_vec();
+            let mut ple_ids = std::borrow::Cow::Borrowed(ids);
             if let Some(media) = media {
                 let mut parts = Vec::new();
                 let mut cursor = 0;
@@ -1019,7 +1019,9 @@ impl GemmaBackend {
                             .to_dtype(dt)?
                             .unsqueeze(0)?,
                     );
-                    ple_ids[start..stop].fill(self.cfg.pad_token);
+                    if self.cfg.per_layer_input > 0 {
+                        ple_ids.to_mut()[start..stop].fill(self.cfg.pad_token);
+                    }
                     cursor = stop;
                 }
                 if cursor < n {
@@ -1033,15 +1035,26 @@ impl GemmaBackend {
             let ple = if let (Some(embed), Some(proj), Some(w)) =
                 (&self.weights.get().ple_embed, &self.weights.get().ple_projection, &self.weights.get().ple_norm)
             {
-                let ple_indices = Tensor::from_vec(ple_ids, ids.len(), embed.device())?;
+                let ple_indices =
+                    if matches!(ple_ids, std::borrow::Cow::Borrowed(_)) && embed.device().same_device(&self.dev) {
+                        indices
+                    } else {
+                        Tensor::from_slice(ple_ids.as_ref(), ids.len(), embed.device())?
+                    };
                 let identity = (embed.index_select(&ple_indices, 0)?.to_device(&self.dev)?.to_dtype(dt)?
                     * rounded((self.cfg.per_layer_input as f64).sqrt(), dt))?
                 .reshape((batch, n, self.cfg.layers.len(), self.cfg.per_layer_input))?;
-                let context = (self.linear(&x, proj)? / (self.cfg.hidden as f64).sqrt())?.reshape(identity.shape())?;
-                Some(
-                    ((self.decoder_norm(&context, Some(w), self.cfg.rms_eps)? + identity)?
-                        * std::f64::consts::FRAC_1_SQRT_2)?,
-                )
+                // Omni 2 uses Python scalars, with only the result rounded to the model dtype.
+                let scaled = |x: Tensor, factor: f64| -> Result<Tensor> {
+                    if self.two_way.is_some() {
+                        return Ok((x.to_dtype(DType::F32)? * factor)?.to_dtype(dt)?);
+                    }
+                    Ok((x * factor)?)
+                };
+                let context = scaled(self.linear(&x, proj)?, (self.cfg.hidden as f64).sqrt().recip())?
+                    .reshape(identity.shape())?;
+                let sum = (self.decoder_norm(&context, Some(w), self.cfg.rms_eps)? + identity)?;
+                Some(scaled(sum, std::f64::consts::FRAC_1_SQRT_2)?)
             } else {
                 None
             };
@@ -1221,7 +1234,7 @@ impl GemmaBackend {
             } else if discard_kv {
                 cache[i] = None;
             }
-            if !discard_kv {
+            if !discard_kv && self.cfg.layers.iter().any(|other| other.shared_kv && other.kv_source == i) {
                 active[i] = Some(kv);
             }
             gates.checkpoint()?;
@@ -1382,14 +1395,19 @@ impl GemmaBackend {
                 ensure!(
                     !row.ids.is_empty()
                         && row.ids.len() <= limits.max_prompt.min(limits.max_record)
-                        && row.last == [row.ids.len() - 1],
+                        && row.last == [row.ids.len() - 1]
+                        && row.parent.len() == 1
+                        && row.pos.iter().enumerate().all(|(i, &pos)| pos as usize == i),
                     "expected one complete prompt within Gemma two-way limits"
                 );
             }
             for (code_index, (&last, codes)) in row.last.iter().zip(*codes).enumerate() {
+                if row.two_way {
+                    singles.entry(row.ids.len()).or_default().push((row_index, code_index));
+                    continue;
+                }
                 let ids = Self::prompt_ids(row, last)?;
-                ensure!(!row.two_way || ids.len() == row.ids.len(), "two-way Gemma input has unrelated branches");
-                if row.two_way || self.cfg.text_only || ids.len() > 512 {
+                if self.cfg.text_only || ids.len() > 512 {
                     // Keep coordinates into the borrowed packed rows, rather than retaining
                     // one full copy of a potentially large state for every question.
                     singles.entry(ids.len()).or_default().push((row_index, code_index));
@@ -1420,8 +1438,15 @@ impl GemmaBackend {
         // Run long, bidirectional and recurrent prompts individually, in length and input order.
         for indexes in singles.values() {
             for &(row, code) in indexes {
-                let ids = Self::prompt_ids(rows[row], rows[row].last[code])?;
-                out[row][code] = self.read_prompt(&ids, &letters[row][code], None, rows[row].two_way, gates)?;
+                let prompt = rows[row];
+                let owned;
+                let ids = if prompt.two_way {
+                    &prompt.ids
+                } else {
+                    owned = Self::prompt_ids(prompt, prompt.last[code])?;
+                    &owned
+                };
+                out[row][code] = self.read_prompt(ids, &letters[row][code], None, prompt.two_way, gates)?;
             }
         }
         Ok(out)
