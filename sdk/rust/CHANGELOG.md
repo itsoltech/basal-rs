@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### 0.9.0 (local, unpublished)
+
+- **Breaking change** for Basal 3.0.5. Remove the experimental `classify`, `verify`,
+  `compress` and `extract` question types and their answers, plus `FactsMode` and
+  `DecisionOptions::facts`. Compose the remaining primitives directly.
+- Add experimental `rank` and `rank_with_options`, with typed candidate rankings.
+  The low-level `Answer.ranking` is now an optional `Ranking` enum. Typed tool
+  answers retain their `&[ToolRanking]` view.
+- Add `ask_if`, `depends_on`, answer sets, abstention and experimental decision
+  rules. Support request options `errors`, `trace`, and multipart `files`, plus
+  `Client::capabilities` with an optional model name. No new crate dependencies.
+- Match server bounds for error targets and multi selection. The threshold
+  objective allows a minimum above the maximum. The minimum cannot exceed
+  the number of labels selectable together.
+- **Breaking change** to raw responses. Match `AnswerOutcome` entries in `answers`
+  or call `.required()?` to borrow a successful answer. `AnswerResult` gains
+  `Skipped`, `Error` and `Rank`. The named `questions!` view still requires successful
+  answers. Use `response.answer(id)?` for mixed results.
+- New optional fields on request options and response types may break exhaustive
+  struct literals. Use constructors and `..Default::default()` for options.
+  `EvidenceOptions` now borrows the rule ID. Named wire fields such as `max_error`,
+  `review`, `trace`, `errors` and `skipped` move out of their respective `extra` maps.
+
 ### 0.8.0 (local, unpublished)
 
 - Restore optional `ClientOptions::api_key`. When set, every inference and Batch/Files request

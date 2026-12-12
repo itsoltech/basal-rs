@@ -1,8 +1,9 @@
 //! Typed question factories and checked result views, without a schema/runtime dependency.
 
 use crate::{
-    Answer, DecisionRequest, DecisionResponse, Error, EvidenceSpan, Language, MediaDetail, MediaInput, Question,
-    QuestionType, ToolRanking, Usage,
+    Answer, AnswerOutcome, DecisionInfo, DecisionRequest, DecisionResponse, Error, ErrorMode, EvidenceSpan, Language,
+    MediaDetail, MediaFile, MediaInput, Question, QuestionError, QuestionTrace, QuestionType, RankAnswer, RankKind,
+    Ranking, ToolRanking, Usage,
 };
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -25,12 +26,22 @@ pub struct ChoiceOptions {
     pub evidence: bool,
     /// Show or hide keys.
     pub option_keys: OptionKeys,
+    /// Target coverage for the answer set, strictly between zero and one.
+    pub coverage: Option<f64>,
+    /// Error target for abstention, strictly between zero and one.
+    pub max_error: Option<f64>,
 }
-/// Supporting spans for noul and score.
+/// Supporting spans, automation and experimental decision rules for noul and score.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct EvidenceOptions {
+pub struct EvidenceOptions<'a> {
     /// Request supporting spans.
     pub evidence: bool,
+    /// Target coverage for the answer set, strictly between zero and one.
+    pub coverage: Option<f64>,
+    /// Error target for abstention, strictly between zero and one.
+    pub max_error: Option<f64>,
+    /// Fitted rule ID or `builtin:argmax-v1`.
+    pub decision_rule: Option<&'a str>,
 }
 /// Multi options intentionally have no evidence field.
 #[derive(Debug, Clone, Copy, Default)]
@@ -116,14 +127,6 @@ pub struct ActOptions<'a> {
 }
 /// Explicit action/outcome cost matrix.
 pub type CostMatrix = IndexMap<String, IndexMap<String, f64>>;
-/// Native facts preprocessing mode.
-#[derive(Debug, Clone, Copy)]
-pub enum FactsMode {
-    /// No preprocessing.
-    Off,
-    /// Let the model preprocess facts.
-    Auto,
-}
 /// Native thinking request mode. Response policy strings remain open.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -140,8 +143,10 @@ pub enum ThinkMode {
 pub struct DecisionOptions<'a> {
     /// Exact model name, or server default.
     pub model: Option<&'a str>,
-    /// Native facts mode.
-    pub facts: Option<FactsMode>,
+    /// Handle validation failures at request or question level.
+    pub errors: Option<ErrorMode>,
+    /// Ask for traces for all questions.
+    pub trace: Option<bool>,
     /// Native thinking mode; omitted keeps the capability-dependent server default.
     pub think: Option<ThinkMode>,
     /// Include generated notes when true; omitted keeps the server default.
@@ -152,6 +157,8 @@ pub struct DecisionOptions<'a> {
     pub lang: Option<Language>,
     /// Inline media in request order.
     pub media: Option<&'a [MediaInput]>,
+    /// Binary parts sent after any inline media, in order.
+    pub files: Option<&'a [MediaFile]>,
     /// Image detail budget.
     pub detail: Option<MediaDetail>,
 }
@@ -176,6 +183,16 @@ pub struct ChoiceAnswer<'a> {
     pub confidence: f64,
     /// Native probabilities.
     pub probabilities: &'a IndexMap<String, f64>,
+    /// Requested coverage when returned.
+    pub coverage: Option<f64>,
+    /// Options in descending probability order at this coverage.
+    pub answer_set: Option<&'a [String]>,
+    /// Reason for a full answer set when calibration is unavailable.
+    pub coverage_note: Option<&'a str>,
+    /// Whether to withhold this decision from automation.
+    pub abstain: Option<bool>,
+    /// Explanation when no threshold was certified.
+    pub max_error: Option<&'a str>,
     /// Supporting spans, empty if none were returned.
     pub evidence: &'a [EvidenceSpan],
     /// Original answer, including evidence/extensions.
@@ -190,6 +207,18 @@ pub struct NoulAnswer<'a> {
     pub confidence: f64,
     /// Native probabilities.
     pub probabilities: &'a IndexMap<String, f64>,
+    /// Requested coverage when returned.
+    pub coverage: Option<f64>,
+    /// Options in descending probability order at this coverage.
+    pub answer_set: Option<&'a [String]>,
+    /// Reason for a full answer set when calibration is unavailable.
+    pub coverage_note: Option<&'a str>,
+    /// Whether to withhold this decision from automation.
+    pub abstain: Option<bool>,
+    /// Explanation when no threshold was certified.
+    pub max_error: Option<&'a str>,
+    /// Experimental decision selected by the requested rule.
+    pub decision: Option<&'a DecisionInfo>,
     /// Supporting spans, empty if none were returned.
     pub evidence: &'a [EvidenceSpan],
     /// Original answer.
@@ -206,6 +235,18 @@ pub struct ScoreAnswer<'a> {
     pub legend: &'a IndexMap<String, String>,
     /// Native probabilities.
     pub probabilities: &'a IndexMap<String, f64>,
+    /// Requested coverage when returned.
+    pub coverage: Option<f64>,
+    /// Options in descending probability order at this coverage.
+    pub answer_set: Option<&'a [String]>,
+    /// Reason for a full answer set when calibration is unavailable.
+    pub coverage_note: Option<&'a str>,
+    /// Whether to withhold this decision from automation.
+    pub abstain: Option<bool>,
+    /// Explanation when no threshold was certified.
+    pub max_error: Option<&'a str>,
+    /// Experimental decision selected by the requested rule.
+    pub decision: Option<&'a DecisionInfo>,
     /// Supporting spans, empty if none were returned.
     pub evidence: &'a [EvidenceSpan],
     /// Original answer.
@@ -299,6 +340,11 @@ kind!(ChoiceKind, ChoiceAnswer, Choice, a, {
         choice: a.choice.as_deref().ok_or(Error::InvalidResponse("missing choice"))?,
         confidence: result_number(a.confidence)?,
         probabilities: &a.probabilities,
+        coverage: a.coverage,
+        answer_set: a.answer_set.as_deref(),
+        coverage_note: a.coverage_note.as_deref(),
+        abstain: a.abstain,
+        max_error: a.max_error.as_deref(),
         evidence: a.evidence.as_deref().unwrap_or_default(),
         raw: a,
     })
@@ -308,6 +354,12 @@ kind!(NoulKind, NoulAnswer, Noul, a, {
         noul: result_number(a.noul)?,
         confidence: result_number(a.confidence)?,
         probabilities: &a.probabilities,
+        coverage: a.coverage,
+        answer_set: a.answer_set.as_deref(),
+        coverage_note: a.coverage_note.as_deref(),
+        abstain: a.abstain,
+        max_error: a.max_error.as_deref(),
+        decision: a.decision.as_ref(),
         evidence: a.evidence.as_deref().unwrap_or_default(),
         raw: a,
     })
@@ -318,6 +370,12 @@ kind!(ScoreKind, ScoreAnswer, Score, a, {
         confidence: result_number(a.confidence)?,
         legend: a.legend.as_ref().ok_or(Error::InvalidResponse("missing legend"))?,
         probabilities: &a.probabilities,
+        coverage: a.coverage,
+        answer_set: a.answer_set.as_deref(),
+        coverage_note: a.coverage_note.as_deref(),
+        abstain: a.abstain,
+        max_error: a.max_error.as_deref(),
+        decision: a.decision.as_ref(),
         evidence: a.evidence.as_deref().unwrap_or_default(),
         raw: a,
     })
@@ -378,7 +436,12 @@ kind!(ToolKind, ToolAnswer, Tool, a, {
         }
         None
     };
-    if a.ranking.as_deref().unwrap_or_default().iter().any(|r| {
+    let ranking: &[ToolRanking] = match &a.ranking {
+        Some(Ranking::Tools(rows)) => rows,
+        None => &[],
+        _ => return Err(Error::InvalidResponse("invalid tool ranking")),
+    };
+    if ranking.iter().any(|r| {
         !a.probabilities.contains_key(&r.tool) || !r.probability.is_finite() || !(0.0..=1.0).contains(&r.probability)
     }) {
         return Err(Error::InvalidResponse("invalid tool ranking"));
@@ -390,7 +453,7 @@ kind!(ToolKind, ToolAnswer, Tool, a, {
         multi,
         tools: a.tools.as_deref().unwrap_or_default(),
         selection,
-        ranking: a.ranking.as_deref().unwrap_or_default(),
+        ranking,
         probabilities: &a.probabilities,
         raw: a,
     })
@@ -411,6 +474,30 @@ impl<A: AnswerKind> QuestionSpec<A> {
     pub(crate) fn new(question: Question) -> Self {
         Self { data: Arc::new(question), marker: PhantomData }
     }
+    /// Require one of these answers to a choice, noul or score question. Chain calls for
+    /// different IDs to require all conditions. The server validates references and cycles.
+    pub fn ask_if(mut self, id: &str, values: &[&str]) -> Result<Self, Error> {
+        text(id)?;
+        if values.is_empty() || matches!(self.data.kind, QuestionType::Rank) {
+            return Err(Error::InvalidRequest("ask_if requires answer values and a non-rank question"));
+        }
+        let conditions = Arc::make_mut(&mut self.data).ask_if.get_or_insert_default();
+        if conditions.insert(id.into(), values.iter().map(|&v| Value::from(v)).collect()).is_some() {
+            return Err(Error::InvalidRequest("duplicate ask_if condition"));
+        }
+        Ok(self)
+    }
+    /// Declare dependencies. Earlier answers are never inserted into this question's prompt.
+    pub fn depends_on(mut self, ids: &[&str]) -> Result<Self, Error> {
+        if matches!(self.data.kind, QuestionType::Rank) {
+            return Err(Error::InvalidRequest("rank does not support depends_on"));
+        }
+        for id in ids {
+            text(id)?;
+        }
+        Arc::make_mut(&mut self.data).depends_on.get_or_insert_default().extend(ids.iter().map(|&id| id.to_owned()));
+        Ok(self)
+    }
     /// Borrow the immutable native question.
     pub fn to_wire(&self) -> &Question {
         &self.data
@@ -429,7 +516,7 @@ pub type ActQuestion = QuestionSpec<ActKind>;
 /// Tool routing definition.
 pub type ToolQuestion = QuestionSpec<ToolKind>;
 
-fn text(value: &str) -> Result<(), Error> {
+pub(super) fn text(value: &str) -> Result<(), Error> {
     if value.trim().is_empty() {
         Err(Error::InvalidRequest("expected nonempty text"))
     } else {
@@ -464,6 +551,26 @@ fn base(kind: QuestionType, instructions: &str, evidence: bool) -> Result<Questi
     }
     Ok(q)
 }
+fn target(value: Option<f64>) -> Result<Option<f64>, Error> {
+    if value.is_some_and(|p| !(0.0 < p && p < 1.0)) {
+        return Err(Error::InvalidRequest("coverage and max_error must be strictly between zero and one"));
+    }
+    Ok(value)
+}
+fn plain_options(
+    q: &mut Question,
+    coverage: Option<f64>,
+    max_error: Option<f64>,
+    rule: Option<&str>,
+) -> Result<(), Error> {
+    if let Some(id) = rule {
+        text(id)?;
+        q.decision_rule = Some(id.to_owned());
+    }
+    q.coverage = target(coverage)?;
+    q.max_error = target(max_error)?;
+    Ok(())
+}
 /// Choose one of 2–255 ordered named options.
 pub fn choice_with_options(
     instructions: &str,
@@ -472,20 +579,23 @@ pub fn choice_with_options(
 ) -> Result<ChoiceQuestion, Error> {
     let mut q = base(QuestionType::Choice, instructions, options.evidence)?;
     q.criteria = Some(criteria(values, 2, 255)?);
+    plain_options(&mut q, options.coverage, options.max_error, None)?;
     if matches!(options.option_keys, OptionKeys::Hide) {
         q.extra.insert("option_keys".into(), Value::String("hide".into()));
     }
     Ok(QuestionSpec::new(q))
 }
 /// Read a yes/no probability.
-pub fn noul_with_options(instructions: &str, options: EvidenceOptions) -> Result<NoulQuestion, Error> {
-    Ok(QuestionSpec::new(base(QuestionType::Noul, instructions, options.evidence)?))
+pub fn noul_with_options(instructions: &str, options: EvidenceOptions<'_>) -> Result<NoulQuestion, Error> {
+    let mut q = base(QuestionType::Noul, instructions, options.evidence)?;
+    plain_options(&mut q, options.coverage, options.max_error, options.decision_rule)?;
+    Ok(QuestionSpec::new(q))
 }
 /// Score over 2–255 ordered text levels.
 pub fn score_with_options(
     instructions: &str,
     levels: &[&str],
-    options: EvidenceOptions,
+    options: EvidenceOptions<'_>,
 ) -> Result<ScoreQuestion, Error> {
     if !(2..=255).contains(&levels.len()) {
         return Err(Error::InvalidRequest("score requires 2–255 levels"));
@@ -497,6 +607,7 @@ pub fn score_with_options(
     }
     let mut q = base(QuestionType::Score, instructions, options.evidence)?;
     q.criteria = Some(Value::Array(values));
+    plain_options(&mut q, options.coverage, options.max_error, options.decision_rule)?;
     Ok(QuestionSpec::new(q))
 }
 /// Select labels independently; options have no evidence.
@@ -507,12 +618,12 @@ pub fn multi_with_options(
 ) -> Result<MultiQuestion, Error> {
     let mut q = base(QuestionType::Multi, instructions, false)?;
     q.criteria = Some(criteria(values, 1, usize::MAX)?);
-    q.extra.extend(selection_fields(options, Some(values))?);
+    q.extra.extend(selection_fields(options, q.criteria.as_ref().and_then(Value::as_object))?);
     Ok(QuestionSpec::new(q))
 }
-pub(crate) fn selection_fields(
+fn selection_fields(
     options: MultiOptions<'_>,
-    values: Option<&[(&str, &str)]>,
+    labels: Option<&Map<String, Value>>,
 ) -> Result<Map<String, Value>, Error> {
     let mut fields = Map::new();
     if options.objective != MultiObjective::Threshold {
@@ -526,18 +637,16 @@ pub(crate) fn selection_fields(
     }
     for (key, limit) in [("min", options.min), ("max", options.max)] {
         if let Some(n) = limit {
-            if values.is_some_and(|v| n > v.len()) {
-                return Err(Error::InvalidRequest("selection limit exceeds labels"));
-            }
             fields.insert(key.into(), n.into());
         }
     }
-    if options.min.zip(options.max).is_some_and(|(a, b)| a > b) {
+    // With the threshold objective the server applies the minimum after the maximum.
+    if options.objective != MultiObjective::Threshold && options.min.zip(options.max).is_some_and(|(a, b)| a > b) {
         return Err(Error::InvalidRequest("min exceeds max"));
     }
     let valid_key = |key: &str| -> Result<(), Error> {
         text(key)?;
-        if values.is_some_and(|vs| !vs.iter().any(|(k, _)| *k == key)) {
+        if labels.is_some_and(|labels| !labels.contains_key(key)) {
             return Err(Error::InvalidRequest("unknown selection key"));
         }
         Ok(())
@@ -551,6 +660,12 @@ pub(crate) fn selection_fields(
     if let Some(key) = options.fallback {
         valid_key(key)?;
         fields.insert("fallback".into(), key.into());
+    }
+    if let (Some(min), Some(labels)) = (options.min, labels) {
+        let alone: std::collections::HashSet<_> = options.exclusive.iter().copied().chain(options.fallback).collect();
+        if min > labels.len().saturating_sub(alone.len()) {
+            return Err(Error::InvalidRequest("min exceeds the labels selectable together"));
+        }
     }
     if let Some(t) = options.fallback_threshold {
         if options.fallback.is_none() {
@@ -579,9 +694,7 @@ pub fn tool_with_options(instructions: &str, tools: &[Value], options: ToolOptio
         }
         q.extra.insert("rank".into(), rank.into());
     }
-    if let Some(v) = options.max_error {
-        q.extra.insert("max_error".into(), finite(v, true)?);
-    }
+    q.max_error = target(options.max_error)?;
     let fields = selection_fields(options.selection, None)?;
     if !options.multi && !fields.is_empty() {
         return Err(Error::InvalidRequest("selection rules require multi"));
@@ -627,9 +740,7 @@ pub fn act_with_options(instructions: &str, costs: &CostMatrix, options: ActOpti
         }
         q.extra.insert("defer_action".into(), Value::String(action.into()));
     }
-    if let Some(error) = options.max_error {
-        q.extra.insert("max_error".into(), finite(error, true)?);
-    }
+    q.max_error = target(options.max_error)?;
     Ok(QuestionSpec::new(q))
 }
 
@@ -637,8 +748,66 @@ type Validator = fn(&Answer) -> Result<(), Error>;
 #[derive(Debug, Clone)]
 struct Entry {
     data: Arc<Question>,
-    validate: Validator,
+    check_shape: Validator,
 }
+
+impl Entry {
+    fn validate(&self, answer: &Answer) -> Result<(), Error> {
+        (self.check_shape)(answer)?;
+        if matches!(answer.kind, QuestionType::Rank) {
+            return crate::rank::validate_candidates(&self.data, answer);
+        }
+        if answer.coverage.is_some_and(|level| !(0.0 < level && level < 1.0)) {
+            return Err(Error::InvalidResponse("invalid coverage"));
+        }
+        if let Some(set) = &answer.answer_set {
+            if set.is_empty() || set.iter().any(|key| !answer.probabilities.contains_key(key)) {
+                return Err(Error::InvalidResponse("invalid answer set"));
+            }
+        }
+        if let Some(decision) = &answer.decision {
+            if decision.index >= answer.probabilities.len()
+                || !answer.probabilities.contains_key(&decision.key)
+                || !(0.0..=1.0).contains(&decision.probability)
+            {
+                return Err(Error::InvalidResponse("invalid decision"));
+            }
+        }
+        if matches!(answer.kind, QuestionType::Tool)
+            && answer.multi.unwrap_or(false) != self.data.extra.get("multi").and_then(Value::as_bool).unwrap_or(false)
+        {
+            return Err(Error::InvalidResponse("mismatched tool selection mode"));
+        }
+        if matches!(answer.kind, QuestionType::Multi)
+            || (matches!(answer.kind, QuestionType::Tool) && answer.multi == Some(true))
+        {
+            let expected = self.data.extra.get("objective").and_then(Value::as_str).unwrap_or("threshold");
+            if answer.objective.unwrap_or_default().as_str() != expected {
+                return Err(Error::InvalidResponse("mismatched selection objective"));
+            }
+        }
+        if answer.probabilities.values().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
+            return Err(Error::InvalidResponse("invalid probabilities"));
+        }
+        if let Some(key) = &answer.choice {
+            if self.data.criteria.as_ref().is_none_or(|v| v.get(key).is_none()) {
+                return Err(Error::InvalidResponse("unknown choice"));
+            }
+        }
+        if let Some(keys) = &answer.selected {
+            if keys.iter().any(|key| self.data.criteria.as_ref().is_none_or(|v| v.get(key).is_none())) {
+                return Err(Error::InvalidResponse("unknown multi label"));
+            }
+        }
+        if let Some(action) = &answer.action {
+            if self.data.extra.get("costs").is_none_or(|v| v.get(action).is_none()) {
+                return Err(Error::InvalidResponse("unknown action"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Ordered heterogeneous request builder. Request keys identify answers, not definition identity.
 #[derive(Debug, Clone, Default)]
 pub struct Questions {
@@ -655,7 +824,8 @@ impl Questions {
         if self.entries.contains_key(id) {
             return Err(Error::InvalidRequest("duplicate question ID"));
         }
-        self.entries.insert(id.into(), Entry { data: question.data.clone(), validate: |a| A::parse(a).map(|_| ()) });
+        self.entries
+            .insert(id.into(), Entry { data: Arc::clone(&question.data), check_shape: |a| A::parse(a).map(|_| ()) });
         Ok(self)
     }
     pub(crate) fn request(&self, state: Value, options: DecisionOptions<'_>) -> Result<DecisionRequest, Error> {
@@ -667,31 +837,11 @@ impl Questions {
             text(model)?;
             request.model = Some(model.into());
         }
-        if let Some(facts) = options.facts {
-            request.extra.insert(
-                "facts".into(),
-                Value::String(
-                    match facts {
-                        FactsMode::Off => "off",
-                        FactsMode::Auto => "auto",
-                    }
-                    .into(),
-                ),
-            );
-        }
+        request.errors = options.errors;
+        request.trace = options.trace;
         request.lang = options.lang;
         if let Some(think) = options.think {
-            request.extra.insert(
-                "think".into(),
-                Value::String(
-                    match think {
-                        ThinkMode::Off => "off",
-                        ThinkMode::Auto => "auto",
-                        ThinkMode::Force => "force",
-                    }
-                    .into(),
-                ),
-            );
+            request.extra.insert("think".into(), serde_json::to_value(think).map_err(Error::Encode)?);
         }
         if let Some(text) = options.think_text {
             request.extra.insert("think_text".into(), Value::Bool(text));
@@ -701,7 +851,7 @@ impl Questions {
         }
         request.detail = options.detail;
         if let Some(media) = options.media {
-            if !(1..=8).contains(&media.len()) {
+            if media.len() > 8 || (media.is_empty() && options.files.unwrap_or_default().is_empty()) {
                 return Err(Error::InvalidRequest("media requires 1 to 8 inputs"));
             }
             for input in media {
@@ -718,41 +868,15 @@ impl Questions {
         self,
         raw: DecisionResponse,
         schema: S,
+        errors: Option<ErrorMode>,
     ) -> Result<TypedDecisionResponse<S>, Error> {
         for (id, entry) in &self.entries {
-            let answer = raw.answers.get(id).ok_or(Error::InvalidResponse("missing answer"))?;
-            (entry.validate)(answer)?;
-            if matches!(answer.kind, QuestionType::Tool)
-                && answer.multi.unwrap_or(false)
-                    != entry.data.extra.get("multi").and_then(Value::as_bool).unwrap_or(false)
-            {
-                return Err(Error::InvalidResponse("mismatched tool selection mode"));
-            }
-            if matches!(answer.kind, QuestionType::Multi)
-                || (matches!(answer.kind, QuestionType::Tool) && answer.multi == Some(true))
-            {
-                let expected = entry.data.extra.get("objective").and_then(Value::as_str).unwrap_or("threshold");
-                if answer.objective.unwrap_or_default().as_str() != expected {
-                    return Err(Error::InvalidResponse("mismatched selection objective"));
-                }
-            }
-            if answer.probabilities.values().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
-                return Err(Error::InvalidResponse("invalid probabilities"));
-            }
-            if let Some(key) = &answer.choice {
-                if entry.data.criteria.as_ref().is_none_or(|v| v.get(key).is_none()) {
-                    return Err(Error::InvalidResponse("unknown choice"));
-                }
-            }
-            if let Some(keys) = &answer.selected {
-                if keys.iter().any(|key| entry.data.criteria.as_ref().is_none_or(|v| v.get(key).is_none())) {
-                    return Err(Error::InvalidResponse("unknown multi label"));
-                }
-            }
-            if let Some(action) = &answer.action {
-                if entry.data.extra.get("costs").is_none_or(|v| v.get(action).is_none()) {
-                    return Err(Error::InvalidResponse("unknown action"));
-                }
+            let outcome = raw.answers.get(id).ok_or(Error::InvalidResponse("missing answer"))?;
+            match outcome {
+                AnswerOutcome::Answered(answer) => entry.validate(answer)?,
+                AnswerOutcome::Skipped if entry.data.ask_if.is_some() => (),
+                AnswerOutcome::Error(_) if errors == Some(ErrorMode::PerQuestion) => (),
+                _ => return Err(Error::InvalidResponse("unexpected skipped or failed question")),
             }
         }
         Ok(TypedDecisionResponse { raw, questions: self, schema })
@@ -773,18 +897,21 @@ pub enum AnswerResult<'a> {
     Act(ActAnswer<'a>),
     /// Tool routing result.
     Tool(ToolAnswer<'a>),
-    /// Document classification.
-    Classify(crate::ClassifyAnswer<'a>),
-    /// Claim verification.
-    Verify(crate::VerifyAnswer<'a>),
-    /// Extractive compression.
-    Compress(crate::CompressAnswer<'a>),
-    /// Schema extraction.
-    Extract(crate::ExtractAnswer<'a>),
+    /// Candidates ranked best first.
+    Rank(RankAnswer<'a>),
+    /// Skipped by a condition.
+    Skipped,
+    /// Individual validation error.
+    Error(&'a QuestionError),
 }
 
 impl<'a> AnswerResult<'a> {
-    fn parse(answer: &'a Answer) -> Result<Self, Error> {
+    fn parse(outcome: &'a AnswerOutcome) -> Result<Self, Error> {
+        let answer = match outcome {
+            AnswerOutcome::Skipped => return Ok(Self::Skipped),
+            AnswerOutcome::Error(error) => return Ok(Self::Error(error)),
+            AnswerOutcome::Answered(answer) => answer,
+        };
         match answer.kind {
             QuestionType::Choice => ChoiceKind::parse(answer).map(Self::Choice),
             QuestionType::Noul => NoulKind::parse(answer).map(Self::Noul),
@@ -792,10 +919,7 @@ impl<'a> AnswerResult<'a> {
             QuestionType::Multi => MultiKind::parse(answer).map(Self::Multi),
             QuestionType::Act => ActKind::parse(answer).map(Self::Act),
             QuestionType::Tool => ToolKind::parse(answer).map(Self::Tool),
-            QuestionType::Classify => crate::ClassifyKind::parse(answer).map(Self::Classify),
-            QuestionType::Verify => crate::VerifyKind::parse(answer).map(Self::Verify),
-            QuestionType::Compress => crate::CompressKind::parse(answer).map(Self::Compress),
-            QuestionType::Extract => crate::ExtractKind::parse(answer).map(Self::Extract),
+            QuestionType::Rank => RankKind::parse(answer).map(Self::Rank),
         }
     }
 }
@@ -900,11 +1024,23 @@ impl<S: AnswerSchema> TypedDecisionResponse<S> {
         &self.raw.usage
     }
     /// Borrow named fields inferred by [`crate::questions!`], or a map for dynamic questions.
-    /// The normal macro-generated schema has already been validated before the client returns.
+    /// Named fields require all questions to have succeeded. For partial results use
+    /// [`Self::answer`] or a dynamic map, which preserve skipped and failed entries.
     pub fn answers(&self) -> Result<S::Answers<'_>, Error> {
         self.schema.parse(&self.raw, &self.questions)
     }
-    fn answer_raw(&self, id: &str) -> Result<&Answer, Error> {
+    /// Borrow the trace for a question, including a skipped or failed one, when reported.
+    pub fn trace(&self, id: &str) -> Option<&QuestionTrace> {
+        self.raw.trace.as_ref()?.get(id)
+    }
+    /// The sampled review marker on a successful answer, when reported.
+    pub fn review(&self, id: &str) -> Option<bool> {
+        match self.raw.answers.get(id)? {
+            AnswerOutcome::Answered(answer) => answer.review,
+            _ => None,
+        }
+    }
+    fn outcome(&self, id: &str) -> Result<&AnswerOutcome, Error> {
         if !self.questions.entries.contains_key(id) {
             return Err(Error::InvalidRequest("question key was not part of this response"));
         }
@@ -912,7 +1048,14 @@ impl<S: AnswerSchema> TypedDecisionResponse<S> {
     }
     /// Look up a checked answer by its request key. Match the enum for dynamic heterogeneous keys.
     pub fn answer(&self, id: &str) -> Result<AnswerResult<'_>, Error> {
-        AnswerResult::parse(self.answer_raw(id)?)
+        AnswerResult::parse(self.outcome(id)?)
+    }
+    fn answer_raw(&self, id: &str) -> Result<&Answer, Error> {
+        self.outcome(id)?.required()
+    }
+    /// Look up a candidate ranking by key.
+    pub fn rank(&self, id: &str) -> Result<RankAnswer<'_>, Error> {
+        RankKind::parse(self.answer_raw(id)?)
     }
     /// Look up a choice answer by key; a different question kind is an error.
     pub fn choice(&self, id: &str) -> Result<ChoiceAnswer<'_>, Error> {
@@ -988,7 +1131,7 @@ macro_rules! questions {
                             let id = ::std::stringify!($field);
                             let id = id.strip_prefix("r#").unwrap_or(id);
                             let answer = raw.answers.get(id).ok_or($crate::Error::InvalidResponse("missing answer"))?;
-                            <$field as $crate::AnswerKind>::parse(answer)?
+                            <$field as $crate::AnswerKind>::parse(answer.required()?)?
                         },)+
                     })
                 }

@@ -4,30 +4,31 @@ use serde_json::{json, Value};
 use std::{env, error::Error as StdError, fs, path::Path};
 type Result<T> = std::result::Result<T, Box<dyn StdError>>;
 
-fn selection<'a>(q: &'a Value, exclusive: &'a [&'a str]) -> MultiOptions<'a> {
-    MultiOptions {
+fn selection<'a>(q: &'a Value, exclusive: &'a [&'a str]) -> Result<MultiOptions<'a>> {
+    Ok(MultiOptions {
         threshold: q["threshold"].as_f64(),
         min: q["min"].as_u64().map(|n| n as usize),
         max: q["max"].as_u64().map(|n| n as usize),
-        objective: serde_json::from_value(q.get("objective").cloned().unwrap_or(json!("threshold")))
-            .expect("diagnostic objective"),
+        objective: serde_json::from_value(q.get("objective").cloned().unwrap_or(json!("threshold")))?,
         exclusive,
         fallback: q["fallback"].as_str(),
         fallback_threshold: q["fallback_threshold"].as_f64(),
-    }
+    })
 }
 fn tool_definition(q: &Value) -> Result<ToolQuestion> {
     let extras: Vec<_> = q["extra"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|v| match v.as_str() {
-            Some("none") => ToolExtra::None,
-            Some("ask_user") => ToolExtra::AskUser,
-            Some("answer_directly") => ToolExtra::AnswerDirectly,
-            _ => panic!("diagnostic extra"),
+        .map(|v| {
+            Ok(match v.as_str() {
+                Some("none") => ToolExtra::None,
+                Some("ask_user") => ToolExtra::AskUser,
+                Some("answer_directly") => ToolExtra::AnswerDirectly,
+                _ => return Err("diagnostic extra".into()),
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let exclusive: Vec<_> = q["exclusive"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     Ok(tool_with_options(
         q["instructions"].as_str().ok_or("missing instructions")?,
@@ -38,10 +39,30 @@ fn tool_definition(q: &Value) -> Result<ToolQuestion> {
             description_chars: q["description_chars"].as_u64().map(|n| n as usize),
             multi: q["multi"].as_bool().unwrap_or(false),
             max_error: q["max_error"].as_f64(),
-            selection: selection(q, &exclusive),
+            selection: selection(q, &exclusive)?,
         },
     )?)
 }
+fn add<A: AnswerKind>(questions: Questions, id: &str, q: &Value, mut spec: QuestionSpec<A>) -> Result<Questions> {
+    for (name, values) in q["ask_if"].as_object().into_iter().flatten() {
+        let answers = values
+            .as_array()
+            .ok_or("ask_if values")?
+            .iter()
+            .map(|value| value.as_str().ok_or("ask_if answer key"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        spec = spec.ask_if(name, &answers)?;
+    }
+    if let Some(dependencies) = q["depends_on"].as_array() {
+        let ids = dependencies
+            .iter()
+            .map(|id| id.as_str().ok_or("depends_on id"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        spec = spec.depends_on(&ids)?;
+    }
+    Ok(questions.with(id, &spec)?)
+}
+
 fn definitions(case: &Value) -> Result<Questions> {
     let mut result = Questions::new();
     for (id, q) in case["questions"].as_object().ok_or("missing questions")? {
@@ -53,52 +74,44 @@ fn definitions(case: &Value) -> Result<Questions> {
             .map(|(k, v)| Ok((k.as_str(), v.as_str().ok_or("criterion text")?)))
             .collect::<Result<_>>()?;
         let exclusive: Vec<_> = q["exclusive"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        let errors: Vec<f64> = match q.get("max_error") {
-            None => vec![],
-            Some(Value::Array(v)) => {
-                v.iter().map(|v| v.as_f64().ok_or("error target")).collect::<std::result::Result<_, _>>()?
-            }
-            Some(v) => vec![v.as_f64().ok_or("error target")?],
+        let options = EvidenceOptions {
+            evidence: q["evidence"].as_bool().unwrap_or(false),
+            coverage: q["coverage"].as_f64(),
+            max_error: q["max_error"].as_f64(),
+            decision_rule: q["decision_rule"].as_str(),
         };
-        let max_error = q.get("max_error").map(|_| errors.as_slice());
         result = match q["type"].as_str() {
-            Some("classify") => result.with(
+            Some("rank") => {
+                let prior: Option<_> = serde_json::from_value(q["prior"].clone())?;
+                let options = RankOptions {
+                    label: q["label"].as_str(),
+                    list_title: q["list_title"].as_str(),
+                    chunk: serde_json::from_value(q["chunk"].clone())?,
+                    top: serde_json::from_value(q["top"].clone())?,
+                    choice_instructions: q["choice_instructions"].as_str(),
+                    choice_context: serde_json::from_value(q["choice_context"].clone())?,
+                    order: serde_json::from_value(q["order"].clone())?,
+                    prior: prior.as_ref(),
+                    limit: serde_json::from_value(q["limit"].clone())?,
+                };
+                add(result, id, q, rank_with_options(instructions, q["candidates"].clone(), options)?)?
+            }
+            Some("choice") => add(
+                result,
                 id,
-                &classify(
+                q,
+                choice_with_options(
                     instructions,
-                    q["labels"].clone(),
-                    ClassifyOptions {
-                        multi_label: q["multi_label"].as_bool().unwrap_or(false),
-                        none: q["none"].as_bool().unwrap_or(false),
-                        max_error,
-                        hide_keys: q["option_keys"] == "hide",
-                        selection: selection(q, &exclusive),
+                    &values,
+                    ChoiceOptions {
+                        evidence: options.evidence,
+                        option_keys: if q["option_keys"] == "hide" { OptionKeys::Hide } else { OptionKeys::Show },
+                        coverage: options.coverage,
+                        max_error: options.max_error,
                     },
                 )?,
             )?,
-            Some("verify") => result.with(
-                id,
-                &verify(
-                    instructions,
-                    q["claims"].clone(),
-                    VerifyOptions { binary: q["binary"].as_bool().unwrap_or(false), max_error },
-                )?,
-            )?,
-            Some("compress") => result.with(
-                id,
-                &compress(
-                    instructions,
-                    CompressOptions {
-                        unit: serde_json::from_value(q.get("unit").cloned().unwrap_or(json!("sentence")))?,
-                        keep_ratio: q["keep_ratio"].as_f64(),
-                        threshold: q["threshold"].as_f64(),
-                        min_keep: q["min_keep"].as_u64().map(|v| v as usize),
-                    },
-                )?,
-            )?,
-            Some("extract") => result.with(id, &extract(instructions, q["schema"].clone())?)?,
-            Some("choice") => result.with(id, &choice(instructions, &values)?)?,
-            Some("noul") => result.with(id, &noul(instructions)?)?,
+            Some("noul") => add(result, id, q, noul_with_options(instructions, options)?)?,
             Some("score") => {
                 let levels: Vec<_> = q["criteria"]
                     .as_array()
@@ -106,22 +119,24 @@ fn definitions(case: &Value) -> Result<Questions> {
                     .iter()
                     .map(|v| v.as_str().ok_or("level text"))
                     .collect::<std::result::Result<_, _>>()?;
-                result.with(id, &score(instructions, &levels)?)?
+                add(result, id, q, score_with_options(instructions, &levels, options)?)?
             }
-            Some("multi") => result.with(id, &multi_with_options(instructions, &values, selection(q, &exclusive))?)?,
-            Some("tool") => result.with(id, &tool_definition(q)?)?,
+            Some("multi") => add(result, id, q, multi_with_options(instructions, &values, selection(q, &exclusive)?)?)?,
+            Some("tool") => add(result, id, q, tool_definition(q)?)?,
             Some("act") => {
                 let costs: CostMatrix = serde_json::from_value(q["costs"].clone())?;
-                result.with(
+                add(
+                    result,
                     id,
-                    &act_with_options(
+                    q,
+                    act_with_options(
                         instructions,
                         &costs,
                         ActOptions {
                             criteria: q.get("criteria").map(|_| values.as_slice()),
                             defer_action: q["defer_action"].as_str(),
-                            max_error: q["max_error"].as_f64(),
-                            ..Default::default()
+                            max_error: options.max_error,
+                            evidence: options.evidence,
                         },
                     )?,
                 )?
@@ -136,16 +151,17 @@ fn selection_projection(a: MultiAnswer<'_>) -> Value {
 }
 fn project(answer: AnswerResult<'_>) -> Value {
     match answer {
-        AnswerResult::Classify(a) => {
-            json!({"type":"classify","experimental":true,"scores":a.scores,"label":a.label,"top_label":a.top_label,"confidence":a.confidence,"automated":a.automated,"labels":a.labels,"set_confidence":a.set_confidence})
+        AnswerResult::Skipped => Value::Null,
+        AnswerResult::Error(error) => {
+            let mut out = json!({"code":error.code,"error":error.error});
+            if let Some(code) = &error.decision_rules_code {
+                out["decision_rules_code"] = json!(code);
+            }
+            out
         }
-        AnswerResult::Verify(a) => {
-            json!({"type":"verify","experimental":true,"claims":a.claims,"all_supported":a.all_supported,"not_supported":a.not_supported})
+        AnswerResult::Rank(a) => {
+            json!({"type":"rank","top":a.top,"ranking":a.ranking,"requests":a.requests,"candidates":a.candidates,"experimental":a.raw.experimental})
         }
-        AnswerResult::Compress(a) => {
-            json!({"type":"compress","experimental":true,"compressed":a.compressed,"kept":a.kept,"units":a.units,"unit":a.unit,"original_chars":a.original_chars,"compressed_chars":a.compressed_chars,"ratio":a.ratio})
-        }
-        AnswerResult::Extract(a) => json!({"type":"extract","experimental":true,"data":a.data,"fields":a.fields}),
         AnswerResult::Choice(a) => {
             json!({"type":"choice","choice":a.choice,"confidence":a.confidence,"probabilities":a.probabilities})
         }
@@ -178,18 +194,42 @@ fn raw_metadata(response: &DecisionResponse) -> Value {
     if let Some(count) = u.think_questions {
         usage["think_questions"] = json!(count);
     }
+    for (name, value) in [("skipped", &u.skipped), ("errors", &u.errors)] {
+        if let Some(ids) = value {
+            usage[name] = json!(ids);
+        }
+    }
     let answers: serde_json::Map<_, _> = response
         .answers
         .iter()
-        .map(|(name, answer)| {
-            let additions: serde_json::Map<_, _> = ["think", "meta"]
+        .map(|(name, outcome)| {
+            let AnswerOutcome::Answered(answer) = outcome else {
+                return (name.clone(), Value::Null);
+            };
+            let mut additions: serde_json::Map<_, _> = ["think", "meta"]
                 .into_iter()
                 .filter_map(|key| answer.extra.get(key).map(|value| (key.to_owned(), value.clone())))
                 .collect();
+            for (key, value) in [
+                ("coverage", json!(answer.coverage)),
+                ("answer_set", json!(answer.answer_set)),
+                ("coverage_note", json!(answer.coverage_note)),
+                ("abstain", json!(answer.abstain)),
+                ("decision", json!(answer.decision)),
+                ("review", json!(answer.review)),
+            ] {
+                if !value.is_null() {
+                    additions.insert(key.to_owned(), value);
+                }
+            }
             (name.clone(), Value::Object(additions))
         })
         .collect();
-    json!({"model":response.model,"usage":usage,"answers":answers})
+    let mut result = json!({"model":response.model,"usage":usage,"answers":answers});
+    if let Some(trace) = &response.trace {
+        result["trace"] = json!(trace);
+    }
+    result
 }
 fn model_projection(model: &ModelMetadata) -> Value {
     let mut value = json!({"name":model.name,"prompt_format":model.prompt_format,"orders":model.orders,"temperature_per_prim":model.temperature_per_prim,"media":model.media.as_ref().map(|ks|ks.iter().map(|k|match k {MediaKind::Image=>"image",MediaKind::Audio=>"audio"}).collect::<Vec<_>>())});
@@ -277,12 +317,9 @@ async fn main() -> Result<()> {
         }
         let options = DecisionOptions {
             model: Some(&model),
-            facts: match case.get("facts") {
-                None => None,
-                Some(Value::String(v)) if v == "off" => Some(FactsMode::Off),
-                Some(Value::String(v)) if v == "auto" => Some(FactsMode::Auto),
-                _ => return Err("invalid diagnostic facts".into()),
-            },
+            errors: serde_json::from_value(case["errors"].clone())?,
+            trace: serde_json::from_value(case["trace"].clone())?,
+            files: None,
             think: match case.get("think") {
                 None => None,
                 Some(Value::String(v)) if v == "off" => Some(ThinkMode::Off),
@@ -324,11 +361,11 @@ async fn main() -> Result<()> {
                 .as_object()
                 .ok_or("labels")?
                 .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str().expect("diagnostic text")))
-                .collect();
+                .map(|(k, v)| Ok((k.as_str(), v.as_str().ok_or("diagnostic text")?)))
+                .collect::<Result<_>>()?;
             let route = tool_definition(&case["questions"]["route"])?;
             let labels =
-                multi_with_options(q["instructions"].as_str().ok_or("instructions")?, &values, selection(q, &[]))?;
+                multi_with_options(q["instructions"].as_str().ok_or("instructions")?, &values, selection(q, &[])?)?;
             let named = questions! {route:&route,labels:&labels}?;
             let result = client.decide_with_options(case["state"].clone(), &named, options).await?;
             let answers = result.answers()?;
