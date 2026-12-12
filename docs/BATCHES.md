@@ -362,6 +362,13 @@ nie jest tożsamością modelu. Nowy katalog tworzy rewizję. Przyjęte batche
 pozostają przypięte do poprzedniej rewizji; utrzymuj zgodnych workerów do ich
 zakończenia lub świadomego wygaśnięcia.
 
+Przed przejściem na `basal-planner.6` należy zakończyć oczekujące batche
+lub pozostawić im procesy z poprzednią wersją. Zmieniło się rozpoznawanie języka
+dla tekstu NFD i rozbrajanie dosłownych tokenów specjalnych, również dla starszych
+modeli. Odcisk uwzględnia dodatkowe pliki Cortex. Dla `two_way` planowanie nalicza
+pełną długość każdego promptu. Nowe ścieżki Gemma nie udostępniają ograniczenia
+pamięci potrzebnego do kwalifikacji wykonania w tle.
+
 Wersja planera `basal-planner.5` zachowuje wprowadzony w .4 kontrakt thinking, jego osobne
 źródła/kalibrację, limity i usage, poza skracaniem kontekstu wprowadzonego w .3.
 Dodaje snapshot available/default i efektywną politykę [early-exit](EARLY_EXIT.md),

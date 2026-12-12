@@ -1,5 +1,8 @@
 # Basal Omni: tekst, obraz i audio
 
+Dla [Omni 2.0](UPSTREAM_3.0.md) dostępne są Nano, Mini Preview, Mini i Max.
+Opis profili wykonania i pomiary serii 1.x poniżej dotyczą starszych wersji.
+
 Pico (`pico`, `Remek/basal-omni-pico`) jest modelem wyłącznie tekstowym,
 z osobnym backendem Qwen3.5. Opis Gemma poniżej go nie dotyczy;
 [użycie i ograniczenia Pico](PICO.md).

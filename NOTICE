@@ -8,10 +8,13 @@ This project reimplements in Rust the inference protocol of basal
 the prompt format and letter readout (basal/prompt.py), the System One request handling and answer semantics
 including multi, act, tool and set objectives (basal/server.py), facts injection (basal/facts.py -> crates/basal-core/src/facts.rs),
 evidence spans (basal/evidence.py -> crates/basal-core/src/evidence.rs), shared-prefix packing (basal/engine.py),
+two-way attention (basal/engine.py), Cortex adaptive passes and U1 A16 decoding
+(basal/varloop.py, basal/varloop_graph_compact.py, basal/u1_a16_triton.py),
 and the experimental task layer (basal/tasks.py -> crates/basal-core/src/tasks/).
 Reference requests in tools/reference include examples from basal/examples.
 
-The basal model weights (Remek/basal-1.0-*, Remek/basal-1.5-*, Remek/basal-2.0-*, Remek/basal-omni-1.0-*) are not part of this repository; they are released by
+The basal model weights (Remek/basal-1.0-*, Remek/basal-1.5-*, Remek/basal-2.0-*, Remek/basal-omni-1.0-*,
+Remek/basal-3.0-*, Remek/basal-omni-2.0-*, Remek/basal-cortex-1.0-*) are not part of this repository; they are released by
 their author under the Apache License 2.0.
 
 Native Gemma 4 and text-only Qwen3.5 decoders, and media processors/encoders, follow Hugging Face Transformers 5.17.0
@@ -26,7 +29,7 @@ The copyright notices, redistribution conditions and disclaimer are reproduced i
 The FP16 GELU arithmetic in crates/basal-gpu/src/kernels.cu follows candle-kernels 0.11.0
 (https://github.com/huggingface/candle, MIT OR Apache-2.0), used under Apache-2.0 (see LICENSE).
 
-The NOTICE file of basal (v2.1.0) follows.
+The NOTICE file of basal (v3.0.5) follows.
 
 --------------------------------------------------------------------------------
 
@@ -35,6 +38,8 @@ Copyright 2026 Remigiusz Kinas
 
 This product includes models fine-tuned from the following works, licensed under the Apache License, Version 2.0:
 
+  basal-3.0-mini  <- speakleash/Bielik-4.5B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-4.5B-v3.0-Instruct)
+  basal-3.0-max   <- speakleash/Bielik-PL-11B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-PL-11B-v3.0-Instruct)
   basal-2.0-4.5B  <- speakleash/Bielik-4.5B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-4.5B-v3.0-Instruct)
   basal-2.0-max   <- speakleash/Bielik-PL-11B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-PL-11B-v3.0-Instruct)
   basal-2.0-mini  <- speakleash/Bielik-1.5B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-1.5B-v3.0-Instruct)
@@ -43,10 +48,24 @@ This product includes models fine-tuned from the following works, licensed under
   basal-1.5-mini  <- speakleash/Bielik-1.5B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-1.5B-v3.0-Instruct)
   basal-1.0-4.5B  <- speakleash/Bielik-4.5B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-4.5B-v3.0-Instruct)
   basal-1.0-1.5B  <- speakleash/Bielik-1.5B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-1.5B-v3.0-Instruct)
+  basal-omni-2.0-max   <- google/gemma-4-12B-it  (https://huggingface.co/google/gemma-4-12B-it)
+  basal-omni-2.0-mini  <- google/gemma-4-E4B-it  (https://huggingface.co/google/gemma-4-E4B-it)
+  basal-omni-2.0-nano  <- google/gemma-4-E2B-it  (https://huggingface.co/google/gemma-4-E2B-it)
+  basal-cortex-1.0-max     <- google/gemma-4-12B-it      (https://huggingface.co/google/gemma-4-12B-it)
+  basal-cortex-1.0-expert  <- google/gemma-4-26B-A4B-it  (https://huggingface.co/google/gemma-4-26B-A4B-it)
+  basal-cortex-1.0-ultra   <- google/gemma-4-31B-it      (https://huggingface.co/google/gemma-4-31B-it)
   basal-omni-1.0-max   <- google/gemma-4-12B-it  (https://huggingface.co/google/gemma-4-12B-it)
   basal-omni-1.0-mini  <- google/gemma-4-E4B-it  (https://huggingface.co/google/gemma-4-E4B-it)
+  basal-omni-1.0-ultra <- google/gemma-4-31B-it  (https://huggingface.co/google/gemma-4-31B-it)
 
-The inference engine in this repository is original work licensed under the Apache License, Version 2.0.
+The inference engine in this repository is original work licensed under the Apache License, Version 2.0. It
+includes contributions by Paweł Kiszczak, Piotr Durlej, Kuba Sołtys, Michał Kardyś and @lukaspoloki (README.md,
+Contributors).
+
+Fonts of the basal-serve web page (basal/fonts, latin and latin-ext subsets), licensed under the SIL Open Font License,
+Version 1.1 (basal/fonts/OFL-*.txt):
+  DM Sans        Copyright 2014 The DM Sans Project Authors (https://github.com/googlefonts/dm-fonts)
+  Space Grotesk  Copyright 2020 The Space Grotesk Project Authors (https://github.com/floriankarsten/space-grotesk)
 
 Training data attribution (basal-1.0 models):
   English decision items in the training data were converted from the public corpus
@@ -54,6 +73,9 @@ Training data attribution (basal-1.0 models):
   derived from many upstream sources. Its maintainers ask users to check and attribute those upstream sources; row-level
   source identifiers are not available, so the upstream sources of these items are not documented individually.
 
+basal-3.0 models: released under the Apache License, Version 2.0.
+basal-omni-2.0 models: released under the Apache License, Version 2.0.
+basal-cortex-1.0 models: released under the Apache License, Version 2.0.
 basal-1.5 models: released under the Apache License, Version 2.0.
 basal-2.0 models: released under the Apache License, Version 2.0.
 basal-omni-1.0 models: released under the Apache License, Version 2.0.

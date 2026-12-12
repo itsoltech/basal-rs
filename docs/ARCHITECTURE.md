@@ -375,6 +375,13 @@ p_cal = softmax(log(max(p, 1e-12)) / T_type)
 
 ## Pakowanie
 
+Dla [Basal 3.0, Omni 2.0 i Cortex](UPSTREAM_3.0.md) pole `two_way` w manifeście
+zmienia wykonanie. Planer oblicza limity na całej rundzie pojedynczego żądania.
+Każdy porządek opcji tworzy odrębny wiersz z własną maską, również po przekroczeniu
+limitu. Cache KV i współdzielenie prefiksów dotyczą poniższej ścieżki przyczynowej.
+W eksporcie `pack` opisuje logiczne drzewo opcji. Pole `orders[].two_way` podaje
+maskę, a koszt wykonania obejmuje sumę długości wszystkich wierszy.
+
 Prompty partii są pakowane w wiersze-drzewa: skompresowane trie wszystkich
 promptów wiersza (jak `_pack` upstream 1.5), spłaszczone w głąb. Każdy
 wspólny prefiks liczy się raz: szablon, stan wspólny dla wszystkich pytań o
@@ -530,6 +537,10 @@ podaje `dequant_ms_per_item`, `dequant_values_per_item`, `dequant_format` i
 `dequant_scope` (ten sam zakres co klucze `q8_dequant_*`).
 
 ### Niezależność od partii
+
+Poniższe wyniki dotyczą przyczynowej ścieżki Llama. W modelach dwukierunkowych
+izolacja danych żądań wynika z masek. W trybie adaptacyjnym dobór GEMM i długość
+dopełnienia wierszy mogą zmieniać zaokrąglenia w zależności od partii.
 
 Z tabelą `--invariant` (dla każdego kształtu wag algorytmy bez split-K z
 jednej grupy dającej bitowo te same wyniki, najszybszy w każdej klasie M), attention kafelkowanym według pozycji klucza i odczytem liter

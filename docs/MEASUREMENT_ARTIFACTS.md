@@ -38,6 +38,18 @@ które odczytują archiwizowane wyniki, powinny przyjmować katalog przez
 To konwencja dla takich runnerów, np. `tools/perf/run-w4a16-cloud.py` i
 `tools/perf/run-layer-split-cloud.py`; CLI basal nie ma tej opcji.
 
+## Basal 3.0.5 na CUDA
+
+[Raport](../reports/upstream-305-2026-12-12/README.md) obejmuje 13 modeli
+Bielik, Omni i Cortex. Zawiera porównania logitów i decyzji, pomiary HTTP
+trzech modeli, odchylenia BF16 i ograniczenia prób na obu kartach Ada.
+Dane są pod `reports/upstream-305-2026-12-12/` w archiwum. Raport podaje
+polecenia odtworzenia i opis narzędzi.
+
+Archiwum `hf://buckets/itsoltech/basal-rs/measurements/upstream-305-2026-12-12/33b934090a4babe71d231d97f4c21cbee1b77a4d67f70a7c29c716d15afd9ab9/measurement-data.tar.gz`
+ma 1 096 876 B i SHA-256 `33b934090a4babe71d231d97f4c21cbee1b77a4d67f70a7c29c716d15afd9ab9`.
+Pobrania z autoryzacją i anonimowo potwierdziły SHA archiwum i 492/492 sum plików.
+
 ## Pico: refaktor bez zmiany obliczeń
 
 [Raport](../reports/pico-refactor-rtx4060-2026-10-27/README.md) opisuje
