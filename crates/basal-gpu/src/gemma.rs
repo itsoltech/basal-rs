@@ -616,7 +616,9 @@ impl GemmaBackend {
     }
 
     fn project(&self, x: &Tensor, weight: &packed::Matrix, adapter: Option<&varloop::Lora>) -> Result<Tensor> {
-        let base = {
+        let base = if let Some(output) = weight.u1_gemm(x)? {
+            output
+        } else {
             let w = weight.materialize()?;
             if w.device().is_cpu() {
                 self.linear(x, &w.to_device(&self.dev)?)?
@@ -694,7 +696,7 @@ impl GemmaBackend {
                         .into_iter()
                         .chain([&layer.k, &layer.v].into_iter().filter_map(Option::as_ref))
                     {
-                        if let Ok(shape) = weight.dims2() {
+                        if let Some(shape) = weight.gemm_table_shape() {
                             shapes.insert(shape);
                         }
                     }

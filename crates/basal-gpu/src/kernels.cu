@@ -2152,3 +2152,185 @@ extern "C" __global__ void gemma_u1_f32(const unsigned *codes, const __half *sca
                                        unsigned pairs, const __grid_constant__ U1Signs signs) {
     gemma_u1(codes, scales, out, pairs, signs);
 }
+
+// U1 W4A16: rotate activations once, then decode weights only in the B fragments.
+// As in mma16816, each lane owns two adjacent columns of two rows eight apart.
+__device__ __forceinline__ void u1_mma(float *c, uint4 a, uint2 b) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
+}
+
+__device__ __forceinline__ unsigned u1_pair(float x, float y) {
+    unsigned pair;
+    // PTX places the second source in the low half.
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(pair) : "f"(y), "f"(x));
+    return pair;
+}
+
+struct U1Rotation {
+    unsigned short negative[16];
+};
+
+__device__ __forceinline__ unsigned u1_sign_pair(unsigned mask) {
+    // BF16 0.25, with the two signs from a row of Had.16.3.
+    return 0x3e803e80u | ((mask & 1u) << 15) | ((mask & 2u) << 30);
+}
+
+// One warp per 16x16 tile. Store the BF16 result in the register order of the
+// GEMM's A operand: [ceil(M/16), K/16, 32 lanes] of uint4, with zero row padding.
+extern "C" __global__ void gemma_u1_rotate_bf16(const unsigned *x, uint4 *rotated, unsigned m, unsigned k,
+                                                const __grid_constant__ U1Rotation rotation) {
+    const unsigned tile = blockIdx.x * 4 + threadIdx.x / 32;
+    const unsigned tiles_k = k / 16;
+    const unsigned row0 = (tile / tiles_k) * 16;
+    if (row0 >= m) return;
+    const unsigned lane = threadIdx.x % 32, row = lane / 4, pair = lane % 4;
+    const unsigned col = (tile % tiles_k) * 8 + pair;
+    uint4 a = {};
+    if (row0 + row < m) {
+        const unsigned at = (row0 + row) * (k / 2) + col;
+        a.x = x[at];
+        a.z = x[at + 4];
+    }
+    if (row0 + row + 8 < m) {
+        const unsigned at = (row0 + row + 8) * (k / 2) + col;
+        a.y = x[at];
+        a.w = x[at + 4];
+    }
+    // X @ R^T selects one row of R per output channel.
+    float lo[4] = {}, hi[4] = {};
+    const unsigned r0 = rotation.negative[row] >> (pair * 2);
+    const unsigned r1 = rotation.negative[row + 8] >> (pair * 2);
+    u1_mma(lo, a, make_uint2(u1_sign_pair(r0), u1_sign_pair(r0 >> 8)));
+    u1_mma(hi, a, make_uint2(u1_sign_pair(r1), u1_sign_pair(r1 >> 8)));
+    rotated[tile * 32 + lane] = make_uint4(u1_pair(lo[0], lo[1]), u1_pair(lo[2], lo[3]),
+                                           u1_pair(hi[0], hi[1]), u1_pair(hi[2], hi[3]));
+}
+
+// Two consecutive bytes contain one pair for each half of a 32-weight group.
+template <bool HalfScale>
+__device__ __forceinline__ unsigned u1_weight_pair(unsigned bytes, __half scale) {
+    const unsigned x = bytes & 15, y = (bytes >> 8) & 15;
+    if constexpr (HalfScale) {
+        // Compact's aligned path uses an FP16 product before rounding to BF16.
+        // 0x6400 | digit is exactly 1024 + digit in FP16.
+        const __half2 digits = __halves2half2(__ushort_as_half(0x6400 | x), __ushort_as_half(0x6400 | y));
+        const __half2 signed_q = __hsub2(digits, __float2half2_rn(1032.f));
+        const float2 w = __half22float2(__hmul2(signed_q, __half2half2(scale)));
+        return u1_pair(w.x, w.y);
+    } else {
+        const float s = __half2float(scale);
+        return u1_pair(float(int(x) - 8) * s, float(int(y) - 8) * s);
+    }
+}
+
+// Four warps share the rotated A tiles. A group has 16 bytes of packed B
+// per output column. Keep the codes packed in shared memory across both dots.
+template <unsigned MT, unsigned Groups>
+struct U1Tile {
+    uint4 a[MT][2 * Groups][32];
+    unsigned short q[Groups][64][8];
+};
+
+template <unsigned MT, unsigned Groups>
+__device__ __forceinline__ void u1_copy(U1Tile<MT, Groups> &dst, const uint4 *rotated, const uint4 *codes,
+                                        unsigned m, unsigned n, unsigned ng, unsigned first) {
+    const unsigned tid = threadIdx.x;
+#pragma unroll
+    for (unsigned base = 0; base < MT * 2 * Groups; base += 4) {
+        const unsigned tile = base + tid / 32;
+        const unsigned r = tile / (2 * Groups), col = tile % (2 * Groups), lane = tid % 32;
+        const unsigned mr = blockIdx.y * MT + r, kc = first * 2 + col;
+        const bool valid = mr * 16 < m && kc < 2 * ng;
+        const unsigned at = (mr * (2 * ng) + kc) * 32 + lane;
+        cp_async16(&dst.a[r][col][lane], valid ? rotated + at : rotated, valid ? 16 : 0);
+    }
+#pragma unroll
+    for (unsigned base = 0; base < 64 * Groups; base += 128) {
+        const unsigned i = base + tid;
+        const unsigned col = i / Groups, g = i % Groups;
+        const unsigned nc = blockIdx.x * 64 + col, kg = first + g;
+        const bool valid = nc < n && kg < ng;
+        cp_async16(dst.q[g][col], valid ? codes + nc * ng + kg : codes, valid ? 16 : 0);
+    }
+    cp_async_commit();
+}
+
+template <unsigned MT, unsigned Groups, bool HalfScale>
+__device__ __forceinline__ void u1_gemm(const uint4 *rotated, const uint4 *codes, const __half *scales,
+                                        __nv_bfloat16 *out, unsigned m, unsigned n, unsigned k) {
+    __shared__ U1Tile<MT, Groups> tiles[2];
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32, row = lane / 4, pair = lane % 4;
+    const unsigned ng = k / 32, col0 = blockIdx.x * 64 + warp * 16;
+    float acc[MT][2][4] = {};
+    u1_copy(tiles[0], rotated, codes, m, n, ng, 0);
+    for (unsigned first = 0; first < ng; first += Groups) {
+        const unsigned slot = (first / Groups) % 2;
+        const auto &tile = tiles[slot];
+        __half scale[Groups][2];
+#pragma unroll
+        for (unsigned g = 0; g < Groups; ++g) {
+#pragma unroll
+            for (unsigned j = 0; j < 2; ++j) {
+                const unsigned col = col0 + j * 8 + row;
+                scale[g][j] = col < n && first + g < ng ? scales[col * ng + first + g] : __ushort_as_half(0);
+            }
+        }
+        cp_async_wait<0>();
+        // All copies into this slot and all reads of the other slot must finish
+        // before any warp reads this tile or overwrites the preceding one.
+        __syncthreads();
+        if (first + Groups < ng)
+            u1_copy(tiles[slot ^ 1], rotated, codes, m, n, ng, first + Groups);
+
+        // Triton consumes all low nibbles of the K tile before the high nibbles.
+#pragma unroll
+        for (unsigned part = 0; part < 2; ++part) {
+#pragma unroll
+            for (unsigned g = 0; g < Groups; ++g) {
+                uint2 b[2];
+#pragma unroll
+                for (unsigned j = 0; j < 2; ++j) {
+                    const unsigned short *q = tile.q[g][warp * 16 + j * 8 + row];
+                    b[j].x = u1_weight_pair<HalfScale>(q[pair] >> (part * 4), scale[g][j]);
+                    b[j].y = u1_weight_pair<HalfScale>(q[pair + 4] >> (part * 4), scale[g][j]);
+                }
+#pragma unroll
+                for (unsigned i = 0; i < MT; ++i) {
+                    const uint4 a = tile.a[i][2 * g + part][lane];
+                    u1_mma(acc[i][0], a, b[0]);
+                    u1_mma(acc[i][1], a, b[1]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (unsigned i = 0; i < MT; ++i) {
+#pragma unroll
+        for (unsigned j = 0; j < 2; ++j) {
+#pragma unroll
+            for (unsigned e = 0; e < 4; ++e) {
+                const unsigned r = (blockIdx.y * MT + i) * 16 + row + (e / 2) * 8;
+                const unsigned c = col0 + j * 8 + pair * 2 + e % 2;
+                if (r < m && c < n) out[(size_t)r * n + c] = __float2bfloat16_rn(acc[i][j][e]);
+            }
+        }
+    }
+}
+
+#define U1_GEMM(NAME, MT, GROUPS, HALF_SCALE)                                                                         \
+    extern "C" __global__ void gemma_u1_gemm_##NAME(                                                                 \
+        const uint4 *rotated, const uint4 *codes, const __half *scales, __nv_bfloat16 *out,                           \
+        unsigned m, unsigned n, unsigned k) {                                                                           \
+        u1_gemm<MT, GROUPS, HALF_SCALE>(rotated, codes, scales, out, m, n, k);                                         \
+    }
+U1_GEMM(edge_16, 1, 2, false)
+U1_GEMM(edge_64, 4, 2, false)
+U1_GEMM(compact_16, 1, 4, true)
+U1_GEMM(compact_64, 4, 4, true)
+U1_GEMM(compact_fp32_scale_16, 1, 4, false)
+U1_GEMM(compact_fp32_scale_64, 4, 4, false)
+#undef U1_GEMM

@@ -1,5 +1,5 @@
 //! Cortex U1 A16 v1. Gauge changes are already folded into the checkpoint, including
-//! its ordinary BF16 weights. Only the group scale and inverse Had.16.3 remain here.
+//! its ordinary BF16 weights. Apply Had.16.3 to weights or, for fused GEMM, to activations.
 
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read};
@@ -15,13 +15,14 @@ use serde::Deserialize;
 #[cfg(feature = "cuda")]
 mod cuda;
 
-/// A CUDA U1 projection owns just the checkpoint bytes between calls to `materialize`.
+/// A CUDA U1 projection keeps only the packed checkpoint data between calls.
 pub(super) enum Matrix {
     Dense(Tensor),
     #[cfg(feature = "cuda")]
     U1 {
         shape: (usize, usize),
         weights: Box<cuda::Packed>,
+        fused: Option<cuda::Fused>,
     },
 }
 
@@ -31,11 +32,22 @@ impl Matrix {
     }
 
     #[cfg(feature = "cuda")]
-    pub(super) fn dims2(&self) -> Result<(usize, usize)> {
+    pub(super) fn gemm_table_shape(&self) -> Option<(usize, usize)> {
         match self {
-            Self::Dense(weight) => Ok(weight.dims2()?),
-            Self::U1 { shape, .. } => Ok(*shape),
+            Self::Dense(weight) => weight.dims2().ok(),
+            Self::U1 { shape, fused: None, .. } => Some(*shape),
+            Self::U1 { .. } => None,
         }
+    }
+
+    pub(super) fn u1_gemm(&self, x: &Tensor) -> Result<Option<Tensor>> {
+        #[cfg(feature = "cuda")]
+        if let Self::U1 { shape, weights, fused: Some(mode) } = self {
+            return weights.gemm(*shape, x, *mode).map(Some);
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = x;
+        Ok(None)
     }
 
     /// Keep the returned tensor only for the duration of one projection.
@@ -43,7 +55,7 @@ impl Matrix {
         match self {
             Self::Dense(weight) => Ok(weight.clone()),
             #[cfg(feature = "cuda")]
-            Self::U1 { shape, weights } => weights.unpack(*shape),
+            Self::U1 { shape, weights, .. } => weights.unpack(*shape),
         }
     }
 }
@@ -66,6 +78,8 @@ struct Gauge {
 pub(super) struct PackedWeights {
     gauge: Gauge,
     shards: Vec<Shard>,
+    #[cfg(feature = "cuda")]
+    fused: Option<cuda::Fused>,
 }
 
 struct Shard {
@@ -150,7 +164,18 @@ impl PackedWeights {
             ensure!(gauge.compact_format.is_none(), "compact_format requires physical_compact");
             vec![Shard::edge(dir, &gauge)?]
         };
-        Ok(Some(Self { gauge, shards }))
+        Ok(Some(Self {
+            #[cfg(feature = "cuda")]
+            fused: match std::env::var_os("BASAL_U1_GEMM") {
+                None => None,
+                Some(mode) if mode == "fused" => {
+                    Some(if gauge.physical_compact { cuda::Fused::Compact } else { cuda::Fused::Edge })
+                }
+                Some(_) => bail!("BASAL_U1_GEMM accepts only 'fused' or must be unset"),
+            },
+            gauge,
+            shards,
+        }))
     }
 
     fn keys(&self, name: &str) -> Option<(String, String, Part)> {
@@ -199,6 +224,8 @@ impl PackedWeights {
     }
 
     pub(super) fn projection(&self, name: &str, shape: &[usize], dtype: DType, dev: &Device) -> Result<Option<Matrix>> {
+        #[cfg(feature = "cuda")]
+        ensure!(self.fused.is_none() || dtype == DType::BF16, "BASAL_U1_GEMM=fused requires BF16 compute precision");
         let Some((q, scales, part)) = self.keys(name) else {
             return Ok(None);
         };
@@ -220,7 +247,7 @@ impl PackedWeights {
         #[cfg(feature = "cuda")]
         if let (Device::Cuda(device), DType::BF16 | DType::F16 | DType::F32) = (dev, dtype) {
             let weights = cuda::Packed::upload(&source, dtype, device).with_context(|| format!("loading {name}"))?;
-            return Ok(Some(Matrix::U1 { shape: (rows, cols), weights: Box::new(weights) }));
+            return Ok(Some(Matrix::U1 { shape: (rows, cols), weights: Box::new(weights), fused: self.fused }));
         }
         let weight = source.dense(shape, dtype, dev).with_context(|| format!("loading {name}"))?;
         Ok(Some(Matrix::dense(weight)))
