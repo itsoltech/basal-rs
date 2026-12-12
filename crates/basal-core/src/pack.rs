@@ -14,6 +14,8 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use serde::Serialize;
 
+use crate::manifest::TwoWay;
+
 /// Upstream bucket lengths, batch sizes and token budget; MLX pads to the longest row of a chunk but keeps the same
 /// chunking rule, so this runtime does too.
 pub const LENS: [usize; 14] = [128, 192, 256, 320, 384, 448, 512, 640, 768, 1024, 1280, 1536, 2048, 3072];
@@ -35,9 +37,28 @@ pub struct Packed {
     /// Tokens at the start of the row that form the prompt up to and including the state (0 = unknown); a backend
     /// may keep their K/V for later requests about the same state.
     pub state_len: usize,
+    /// Read this whole single prompt bidirectionally in global layers. No prefix K/V may be reused.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub two_way: bool,
 }
 
 impl Packed {
+    /// Upstream `_pack([prompt])` for two-way models, including their causal fallback rows.
+    pub(crate) fn isolated(ids: &[u32], two_way: bool) -> anyhow::Result<Self> {
+        anyhow::ensure!(!ids.is_empty(), "empty decision prompt");
+        let len = u32::try_from(ids.len())?;
+        Ok(Self {
+            ids: ids.to_vec(),
+            pos: (0..len).collect(),
+            node: vec![0; ids.len()],
+            parent: vec![-1],
+            last: vec![ids.len() - 1],
+            prefix_len: ids.len(),
+            state_len: 0,
+            two_way,
+        })
+    }
+
     /// True when block `a` is block `b` or one of its ancestors.
     pub fn is_ancestor_or_self(&self, a: u32, b: u32) -> bool {
         let mut n = b as i32;
@@ -69,6 +90,7 @@ pub fn pack_tree(questions: &[Vec<Vec<u32>>]) -> Packed {
         last: vec![0; all.len()],
         prefix_len: 0,
         state_len: 0,
+        two_way: false,
     };
     if all.len() == 1 {
         // a single prompt: empty root and one block (upstream 1.0 `_pack`: no shared prefix)
@@ -140,6 +162,16 @@ fn common(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+/// Upstream `engine.two_way_rows` for one complete request round, before any batching.
+/// The record counts only the prefix common to *all* prompts once, even when some suffixes repeat.
+pub fn two_way_rows(prompts: &[&[u32]], limits: &TwoWay) -> Vec<bool> {
+    let Some((&first, rest)) = prompts.split_first() else { return Vec::new() };
+    let prefix = rest.iter().fold(first.len(), |n, ids| common(&first[..n], ids));
+    let record = prompts.iter().try_fold(prefix, |n, ids| n.checked_add(ids.len() - prefix));
+    let fits = record.is_some_and(|n| n <= limits.max_record);
+    prompts.iter().map(|ids| fits && ids.len() <= limits.max_prompt).collect()
+}
+
 impl TrieSize {
     /// Tokens that `prompts` (in this order) would add.
     pub fn growth(&self, prompts: &[&[u32]]) -> usize {
@@ -177,6 +209,7 @@ pub(crate) fn pack_exit(tokens: &[&[u32]]) -> anyhow::Result<Packed> {
         last: vec![0; tokens.len()],
         prefix_len: 0,
         state_len: 0,
+        two_way: false,
     };
     let mut roots: Vec<(u32, Vec<usize>)> = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
@@ -220,6 +253,10 @@ fn bucket(n: usize, xs: &[usize]) -> usize {
 
 /// Indices sorted by length, cut into chunks whose padded size stays within the token budget (upstream `_chunks`).
 pub fn chunks(lens: &[usize]) -> Vec<Vec<usize>> {
+    chunks_with_budget(lens, TOKEN_BUDGET)
+}
+
+pub(crate) fn chunks_with_budget(lens: &[usize], budget: usize) -> Vec<Vec<usize>> {
     let mut order: Vec<usize> = (0..lens.len()).collect();
     order.sort_by_key(|&k| lens[k]); // stable, like Python sorted
     let mut out = Vec::new();
@@ -228,7 +265,7 @@ pub fn chunks(lens: &[usize]) -> Vec<Vec<usize>> {
         let n = cur.len() + 1;
         let over = n > BATCHES[BATCHES.len() - 1]
             || lens[k] > LENS[LENS.len() - 1]
-            || bucket(n, &BATCHES).saturating_mul(bucket(lens[k], &LENS)) > TOKEN_BUDGET;
+            || bucket(n, &BATCHES).saturating_mul(bucket(lens[k], &LENS)) > budget;
         if !cur.is_empty() && over {
             out.push(std::mem::take(&mut cur));
         }

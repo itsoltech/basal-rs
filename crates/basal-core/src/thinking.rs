@@ -183,9 +183,10 @@ impl<B: Backend> Thinking<B> {
     ) -> Result<Self> {
         ensure!(
             manifest.chat_style == ChatStyle::Llama
+                && manifest.two_way.is_none()
                 && manifest.layout == PromptLayout::Canonical
                 && manifest.orders == OptionOrders::One,
-            "thinking requires canonical Llama order1"
+            "thinking requires causal canonical Llama order1"
         );
         let settings = ThinkSettings::new(settings.tokens, settings.max_len.min(manifest.config.max_positions()))?;
         let tok = BasalTokenizer::load_for(&manifest.dir.join("tokenizer.json"), manifest.chat_style)?;
@@ -250,14 +251,15 @@ impl<B: Backend> Thinking<B> {
         };
         check()?;
         let start = Instant::now();
+        let options: Vec<_> = item.options.iter().map(|o| self.tok.defang(o)).collect();
         let prompt = render_model_with_layout(
             self.manifest.chat_style,
             self.manifest.prompt_format,
             PromptLayout::Canonical,
             &self.manifest.bos_token,
-            &item.state,
-            &item.question,
-            &item.options.iter().map(String::as_str).collect::<Vec<_>>(),
+            &self.tok.defang(&item.state),
+            &self.tok.defang(&item.question),
+            &options.iter().map(|o| o.as_ref()).collect::<Vec<_>>(),
             item.lang,
         )?;
         let head = format!("{}<think>\n", prompt.strip_suffix(PREFILL).context("thinking prefill invariant")?);
@@ -377,7 +379,8 @@ impl ThinkCaps {
         let staging = self.host_staging.as_ref()?;
         let context = self.settings.max_len as u64;
         let head_bytes: u64 = plan.prepared.iter().map(|p| crate::planner::item_bytes(&p.item)).max().unwrap_or(0);
-        let text = head_bytes.saturating_add(self.note_bytes()).saturating_add(4096);
+        // Escaping a special token can add three bytes at each character.
+        let text = head_bytes.saturating_mul(4).saturating_add(self.note_bytes()).saturating_add(4096);
         let tokenizer = text.saturating_mul(crate::planner::TOKENIZER_BYTES_PER_BYTE);
         let retained =
             (plan.questions.len() as u64).saturating_mul(self.note_bytes().saturating_mul(8).saturating_add(65536));

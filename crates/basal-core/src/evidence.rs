@@ -31,18 +31,37 @@ pub fn input(tok: &BasalTokenizer, bos: &str, item: &Item) -> Result<Option<Evid
 }
 
 pub fn input_format(tok: &BasalTokenizer, bos: &str, item: &Item, fmt: PromptFormat) -> Result<Option<EvidenceInput>> {
-    let opts: Vec<&str> = item.options.iter().map(String::as_str).collect();
-    let prompt = render_format(fmt, bos, &item.state, &item.question, &opts, item.lang)?;
-    let needle = format!("\n{}", item.state);
+    let shown = tok.defang(&item.state);
+    let options: Vec<_> = item.options.iter().map(|o| tok.defang(o)).collect();
+    let opts: Vec<_> = options.iter().map(|o| o.as_ref()).collect();
+    let prompt = render_format(fmt, bos, &shown, &tok.defang(&item.question), &opts, item.lang)?;
+    let needle = format!("\n{shown}");
     let Some(byte) = prompt.find(&needle) else { return Ok(None) };
     let s0 = prompt[..byte].chars().count() + 1;
-    let s1 = s0 + item.state.chars().count();
+    let s1 = s0 + shown.chars().count();
     let (ids, offsets) = tok.encode_char_offsets(&prompt)?;
     let idx: Vec<usize> =
         offsets.iter().enumerate().filter(|(_, &(a, b))| a >= s0 && b <= s1 && b > a).map(|(i, _)| i).collect();
     let (Some(&t0), Some(&last)) = (idx.first(), idx.last()) else { return Ok(None) };
     let t1 = last + 1;
-    let rel = offsets[t0..t1].iter().map(|&(a, b)| (a.saturating_sub(s0), b.saturating_sub(s0))).collect();
+    let mut rel: Vec<_> = offsets[t0..t1].iter().map(|&(a, b)| (a.saturating_sub(s0), b.saturating_sub(s0))).collect();
+    if shown != item.state {
+        // Upstream shown_to_state: an inserted zero-width space does not advance the original offset.
+        let mut original = item.state.chars().peekable();
+        let mut back = Vec::with_capacity(s1 - s0 + 1);
+        let mut offset = 0;
+        back.push(offset);
+        for ch in shown.chars() {
+            if original.next_if_eq(&ch).is_some() {
+                offset += 1;
+            }
+            back.push(offset);
+        }
+        for (start, end) in &mut rel {
+            *start = back.get(*start).copied().unwrap_or(offset);
+            *end = back.get(*end).copied().unwrap_or(offset);
+        }
+    }
     Ok(Some(EvidenceInput { ids, t0, t1, rel }))
 }
 
@@ -68,7 +87,7 @@ pub fn best_spans(ls: &[f32], le: &[f32], rel: &[(usize, usize)], state: &[char]
     for (v, k) in cand {
         let (i, j) = (k / n, k % n);
         let (a, b) = (rel[i].0, rel[j].1);
-        if out.iter().any(|&(s, e, _)| !(b <= s || a >= e)) {
+        if b <= a || out.iter().any(|&(s, e, _)| !(b <= s || a >= e)) {
             continue;
         }
         out.push((a, b, (v as f64).exp()));
