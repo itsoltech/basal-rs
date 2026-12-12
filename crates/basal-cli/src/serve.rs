@@ -10,7 +10,7 @@
 //! each round. The budget counts shared prefixes once on causal models and full prompt lengths on two-way models.
 //! A request larger than the budget runs alone. Requests
 //! whose client disconnected while waiting are dropped. More than `max_inflight` waiting or running requests are
-//! refused with 529 and `Retry-After: 1` (the TypeSafe API's status when it is overloaded).
+//! refused with 529 (TypeSafe) or 503 (upstream) and `Retry-After: 1`.
 //!
 //! Long requests (`--long-tokens`, default 4096 packed tokens) go to a second lane: a second engine on the same GPU
 //! sharing the weights, admitted the same way. The two lanes take turns on the GPU (`basal_core::gate`): when the
@@ -688,7 +688,7 @@ fn json_invalid(body: &[u8], e: &serde_json::Error) -> Value {
 }
 
 /// Upstream-compatible endpoint (`Server.decide` conventions): 422 for invalid requests, 503 for recognized OOM,
-/// 500 for other engine failures, with `{"error": message}`. Admission retains 529.
+/// 503 for overload and 500 for other engine failures.
 async fn basal(
     State(app): State<Arc<App>>,
     label: Option<Extension<RequestModel>>,
@@ -702,18 +702,6 @@ async fn basal(
         Ok(v) => decide(app, v, Dialect::Upstream, arrived, label.map(|Extension(l)| l), large).await,
         Err(response) => response,
     }
-}
-
-async fn decode_body(
-    body: axum::body::Bytes,
-    dialect: Dialect,
-    _permit: Option<LargeBodyPermit>,
-) -> Result<std::result::Result<Value, Value>, tokio::task::JoinError> {
-    // native::decode already sent multipart and bodies over 1 MiB to the blocking pool.
-    Ok(serde_json::from_slice(&body).map_err(|e| match dialect {
-        Dialect::TypeSafe => json_invalid(&body, &e),
-        Dialect::Upstream => json!({"error":e.to_string()}),
-    }))
 }
 
 /// A coherent health snapshot across all online models and lanes. Durable background batches do not enter here.
@@ -888,13 +876,7 @@ impl DispatchError {
         match self {
             Self::Api(error) => error_body(dialect, error),
             Self::Overloaded { typesafe, upstream } => overloaded(dialect, typesafe, upstream),
-            Self::Stopped => error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                match dialect {
-                    Dialect::Upstream => json!({"error": "engine stopped"}),
-                    Dialect::TypeSafe => json!({"error": "internal", "detail": "engine stopped"}),
-                },
-            ),
+            Self::Stopped => error_body(dialect, DecideError::Internal(anyhow::anyhow!("engine stopped"))),
         }
     }
 
@@ -904,11 +886,13 @@ impl DispatchError {
                 let (status, body) = error_parts(Dialect::Upstream, error);
                 format!("basal server {}: {}", status.as_u16(), body["error"].as_str().unwrap_or("decision failed"))
             }
-            Self::Overloaded { upstream, .. } => format!("basal server 529: {upstream}; Retry-After: 1"),
+            Self::Overloaded { upstream, .. } => format!("basal server 503: {upstream}; Retry-After: 1"),
             Self::Stopped => "basal server 500: engine stopped".into(),
         }
     }
 }
+
+const LARGE_INPUT_BYTES: usize = 128 * 1024;
 
 /// Cached alongside a response so hits obey the same limits without parsing or expanding the request again.
 #[derive(Clone, Copy)]
@@ -918,20 +902,27 @@ struct BodyLimits {
 }
 
 impl BodyLimits {
-    fn reserve(
-        self,
-        app: &App,
-        job: OwnedSemaphorePermit,
-        mut large: Option<LargeBodyPermit>,
-    ) -> Result<JobPermits, DispatchError> {
-        if self.expanded && large.is_none() {
+    fn reserve_large(app: &App, large: &mut Option<LargeBodyPermit>) -> Result<(), DispatchError> {
+        if large.is_none() {
             let permit = app.large_bodies.clone().try_acquire_owned().map_err(|_| {
                 DispatchError::overloaded(
                     "Too many expanded requests in flight. Retry after a short delay.",
                     "overloaded: too many expanded requests in flight",
                 )
             })?;
-            large = Some(Arc::new(permit));
+            *large = Some(Arc::new(permit));
+        }
+        Ok(())
+    }
+
+    fn reserve(
+        self,
+        app: &App,
+        job: OwnedSemaphorePermit,
+        mut large: Option<LargeBodyPermit>,
+    ) -> Result<JobPermits, DispatchError> {
+        if self.expanded {
+            Self::reserve_large(app, &mut large)?;
         }
         let media = if self.media {
             Some(app.media_requests.clone().try_acquire_owned().map_err(|_| {
@@ -971,7 +962,7 @@ async fn dispatch(
     large: Option<LargeBodyPermit>,
 ) -> std::result::Result<(Value, Option<Timing>), DispatchError> {
     // The request's model, or the default one when the field is missing or not a string (/v1/systemone then
-    // answers the schema error of the field). Once decoded, a 529 also carries the model label;
+    // answers the schema error of the field). Once decoded, an overload also carries the model label;
     // unknown client-provided names keep the empty label.
     let model = resolve_model(&body, &app.default_model, |name| app.routes.contains_key(name));
     if let (Some(label), Ok(m)) = (label, model) {
@@ -986,7 +977,7 @@ async fn dispatch(
         Err(m) => return Err(DispatchError::Api(basal_core::request::api_usage_error(format!("Unknown model: {m}")))),
     };
     let limits = BodyLimits {
-        expanded: basal_core::request::prepared_input_bytes(&body).map_err(DispatchError::Api)? > 128 * 1024,
+        expanded: basal_core::request::prepared_input_bytes(&body).map_err(DispatchError::Api)? > LARGE_INPUT_BYTES,
         media: body.get("media").is_some_and(|v| !v.is_null())
             || (dialect == Dialect::TypeSafe && body.get("assets").is_some()),
     };
@@ -1063,26 +1054,38 @@ fn resolve_model<'a>(
     }
 }
 
-/// Pure native error mapping shared by HTTP and durable batch results.
+/// Keep driver messages and local paths in the server log.
+fn engine_failure(error: &anyhow::Error) -> (StatusCode, Value) {
+    let oom = error.chain().any(|cause| {
+        let message = cause.to_string();
+        message.to_ascii_lowercase().contains("out of memory")
+            || message.contains("OutOfMemory")
+            || message.contains("CUDA_ERROR_OUT_OF_MEMORY")
+    });
+    let id = decisions::current_id();
+    crate::warn!("request {id}: {error:#}");
+    if oom {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"code":"OUT_OF_MEMORY",
+            "error":format!("out of GPU memory (request id {id}): retry later, or send a shorter request or fewer questions; the server's log has the details")}),
+        )
+    } else {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"code":"INTERNAL_ERROR",
+            "error":format!("internal server error (request id {id}): the server's log has its cause")}),
+        )
+    }
+}
+
+/// Native error mapping shared by HTTP and durable batch results.
 fn error_parts(dialect: Dialect, e: DecideError) -> (StatusCode, Value) {
     if dialect == Dialect::Upstream {
-        let status = match &e {
-            DecideError::Internal(error) => {
-                let oom = error.chain().any(|cause| {
-                    let message = cause.to_string();
-                    message.to_ascii_lowercase().contains("out of memory") || message.contains("OutOfMemory")
-                });
-                if oom {
-                    StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                }
-            }
-            DecideError::Validation(_) | DecideError::Usage(_) | DecideError::Unsupported(_) => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+        return match e {
+            DecideError::Internal(error) => engine_failure(&error),
+            _ => (StatusCode::UNPROCESSABLE_ENTITY, e.to_upstream_json()),
         };
-        return (status, e.to_upstream_json());
     }
     match e {
         e @ DecideError::Usage(_) => (StatusCode::BAD_REQUEST, e.to_json()),
@@ -1139,7 +1142,7 @@ async fn large_body_admission(State(app): State<Arc<App>>, mut request: Request,
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
-        .is_none_or(|n| n > if mcp { 128 * 1024 } else { 2 * 1024 * 1024 })
+        .is_none_or(|n| n > if mcp { LARGE_INPUT_BYTES } else { 2 * 1024 * 1024 })
         || (typesafe && request.headers().get(axum::http::header::CONTENT_ENCODING).is_some_and(|v| v != "identity"));
     let _permit = if large {
         match app.large_bodies.clone().try_acquire_owned() {
@@ -1264,11 +1267,14 @@ pub(crate) fn serve_benchmark<B: Backend + Send + 'static>(
 
 /// Preserve the dialect's overload body and the retry contract at every admission boundary.
 fn overloaded(dialect: Dialect, typesafe: &str, upstream: &str) -> Response {
-    let body = match dialect {
-        Dialect::TypeSafe => json!({"detail": {"error_type": "overloaded_error", "message": typesafe}}),
-        Dialect::Upstream => json!({"error": upstream}),
+    let (status, body) = match dialect {
+        Dialect::TypeSafe => (
+            StatusCode::from_u16(529).expect("529 is a valid HTTP status"),
+            json!({"detail": {"error_type": "overloaded_error", "message": typesafe}}),
+        ),
+        Dialect::Upstream => (StatusCode::SERVICE_UNAVAILABLE, json!({"error":upstream,"code":"OVERLOADED"})),
     };
-    let mut response = error_response(StatusCode::from_u16(529).expect("529 is a valid HTTP status"), body);
+    let mut response = error_response(status, body);
     response.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     response
 }
@@ -1279,7 +1285,7 @@ fn metadata_for_model<B: Backend>(engine: &Engine<B>) -> Value {
         manifest.temperatures.iter().map(|(k, v)| (k.as_str().into(), json!(v))).collect();
     let mut metadata = json!({
         "name": manifest.name,
-        "description": "basal typed-decision model (choice / noul / score / act / multi / tool), Polish and English",
+        "description": "basal typed-decision model (choice / noul / score / act / multi / tool / rank), Polish and English",
         "mode": "basal-rs",
         "early_exit": [],
         "prompt_format": manifest.prompt_format,

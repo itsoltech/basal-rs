@@ -345,18 +345,30 @@ fn gated(questions: &Map<String, Value>) -> bool {
     questions.values().any(|q| !q["ask_if"].is_null() || !q["depends_on"].is_null())
 }
 
-/// Keep every name until rank failures have propagated. A successful rank
-/// satisfies depends_on, but cannot supply an answer to ask_if.
-pub(crate) fn resolve_ranks(
-    questions: &mut Map<String, Value>,
+/// Check independent cycles before any rank enters the inference queue. Keep
+/// rank edges to propagate failures discovered later by a screen or choice.
+pub(crate) fn admit_ranks(
+    questions: &Map<String, Value>,
     errors: &mut Map<String, Value>,
     per_question: bool,
 ) -> Result<(), String> {
+    if gated(questions) {
+        let nodes = validate(questions, errors, per_question, None)?;
+        ordered(nodes, errors)?;
+    }
+    Ok(())
+}
+
+/// Keep every name until rank failures have propagated. A successful rank
+/// satisfies depends_on, but cannot supply an answer to ask_if.
+pub(crate) fn resolve_ranks(questions: &mut Map<String, Value>, errors: &mut Map<String, Value>) {
     if !gated(questions) {
         questions.retain(|_, q| q["type"] != "rank");
-        return Ok(());
+        return;
     }
-    validate(questions, errors, per_question, None)?;
+    if !errors.is_empty() {
+        propagate(&graph(questions), errors);
+    }
     let mut ranks = HashSet::new();
     questions.retain(|name, q| {
         if q["type"] == "rank" {
@@ -370,7 +382,6 @@ pub(crate) fn resolve_ranks(
             names.retain(|n| !n.as_str().is_some_and(|s| ranks.contains(s)));
         }
     }
-    Ok(())
 }
 
 pub(crate) fn build(

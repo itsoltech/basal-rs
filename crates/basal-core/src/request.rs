@@ -185,22 +185,24 @@ impl From<anyhow::Error> for DecideError {
 }
 
 impl DecideError {
-    /// Upstream basal error body `{"error": message}` (it answers every failed request with 422).
+    /// Public Basal error. HTTP attaches a request ID for internal failures.
     pub fn to_upstream_json(&self) -> Value {
         let msg = match self {
-            DecideError::Validation(d) | DecideError::Unsupported(d) => {
-                d.iter().map(|e| e.msg.clone()).collect::<Vec<_>>().join("; ")
+            DecideError::Validation(fields) | DecideError::Unsupported(fields) => {
+                fields.first().map_or("invalid request", |f| f.msg.as_str())
             }
-            DecideError::Usage(Value::String(s)) => s.clone(),
-            DecideError::Usage(d) => d.get("message").and_then(Value::as_str).unwrap_or_default().to_string(),
-            DecideError::Internal(e) => format!("{e:#}"),
+            DecideError::Usage(Value::String(s)) => s,
+            DecideError::Usage(d) => d.get("message").and_then(Value::as_str).unwrap_or("invalid request"),
+            DecideError::Internal(_) => return json!({"error":"internal server error","code":"INTERNAL_ERROR"}),
         };
+        let mut body = json!({"error":msg, "code":"INVALID_REQUEST",
+            "detail":[{"loc":["body"],"msg":msg,"type":"value_error"}]});
         if let DecideError::Validation(fields) = self {
-            if let Some(code) = fields.iter().find_map(|e| e.ctx.as_ref()?.get("decision_rules_code")) {
-                return json!({"error":msg,"decision_rules_code":code});
+            if let Some(code) = fields.first().and_then(|f| f.ctx.as_ref()?.get("decision_rules_code")) {
+                body["decision_rules_code"] = code.clone();
             }
         }
-        json!({"error": msg})
+        body
     }
 
     pub fn to_json(&self) -> Value {

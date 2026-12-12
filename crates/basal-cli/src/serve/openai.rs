@@ -80,7 +80,10 @@ impl Error {
         let fields = match &e {
             DecideError::Validation(fields) | DecideError::Unsupported(fields) => fields.as_slice(),
             DecideError::Usage(_) => &[],
-            DecideError::Internal(_) => return Self::internal(message),
+            DecideError::Internal(error) => {
+                let (status, body) = super::engine_failure(error);
+                return Self::new(status, "server_error", body["error"].as_str().unwrap_or("engine failure"));
+            }
         };
         let mut error = Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", message);
         error.param = fields.first().and_then(|f| param(&f.loc));

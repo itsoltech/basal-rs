@@ -315,12 +315,10 @@ pub(super) async fn serve(State(app): State<Arc<App>>, request: Request, next: N
         if openai {
             openai::Error::internal("response cache error").into_response()
         } else {
-            let body = if typesafe {
-                json!({"error":"internal","detail":"response cache error"})
-            } else {
-                json!({"error":"response cache error"})
-            };
-            super::error_response(StatusCode::INTERNAL_SERVER_ERROR, body)
+            super::error_body(
+                if typesafe { Dialect::TypeSafe } else { Dialect::Upstream },
+                basal_core::DecideError::Internal(anyhow::anyhow!("response cache error")),
+            )
         }
     };
     let mut input = Request::new(body);

@@ -81,6 +81,15 @@ pub(super) async fn execute(
                 }
             };
             bytes += size;
+            // A small request may repeat the full candidate list for every prompt.
+            // Admit the session's expanded window once, and retain its permit in
+            // queued jobs even if the caller disconnects during a screen.
+            if bytes > super::LARGE_INPUT_BYTES && permits.large.is_none() {
+                super::BodyLimits::reserve_large(app, &mut permits.large)?;
+                if app.response_cache.is_some() {
+                    super::response_cache::remember_limits(super::BodyLimits { expanded: true, media: false });
+                }
+            }
             let child = JobPermits {
                 job,
                 large: permits.large.clone(),

@@ -147,6 +147,9 @@ impl Settings {
             }
         }
         let other = qs.len() > ranks.len() + errors.len();
+        if other && !media {
+            crate::gates::admit_ranks(qs, &mut errors, per_question).map_err(|why| invalid("questions", why))?;
+        }
         let response =
             json!({"model":self.model,"usage":{"questions":0,"branches":0,"input_tokens":0,"output_tokens":0}});
         Ok(Session {
@@ -228,8 +231,7 @@ impl Session {
             let media = has_media(&other);
             let qs = other["questions"].as_object_mut().ok_or_else(|| anyhow::anyhow!("missing ordinary questions"))?;
             if !media {
-                crate::gates::resolve_ranks(qs, &mut self.errors, self.per_question)
-                    .map_err(|why| invalid("questions", why))?;
+                crate::gates::resolve_ranks(qs, &mut self.errors);
             }
             if !qs.is_empty() {
                 self.pending = 1;

@@ -2,14 +2,14 @@
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap};
 use axum::response::Response;
 use basal_core::media::{MAX_BYTES, MAX_ITEMS};
-use basal_core::request::Dialect;
+use basal_core::request::{api_usage_error, DecideError, Dialect};
 use base64::Engine;
 use serde_json::{json, Value};
 
-use super::{decode_body, error_response, LargeBodyPermit};
+use super::{error_body, LargeBodyPermit};
 
 pub(super) fn is_multipart(headers: &HeaderMap) -> bool {
     headers
@@ -27,8 +27,7 @@ pub(super) async fn decode(
     headers: HeaderMap,
     permit: Option<LargeBodyPermit>,
 ) -> Result<Value, Response> {
-    let invalid = |message: String| error_response(StatusCode::UNPROCESSABLE_ENTITY, json!({"error":message}));
-    let failed = |_| error_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error":"request decoder failed"}));
+    let invalid = |message: String| error_body(Dialect::Upstream, api_usage_error(message));
     let form = is_multipart(&headers);
     if form || body.len() > 1024 * 1024 {
         // Keep the entire scan, parse and base64 encoding on one worker, with the allocation
@@ -43,14 +42,10 @@ pub(super) async fn decode(
             normalize_images(value)
         })
         .await
-        .map_err(failed)?
+        .map_err(|e| error_body(Dialect::Upstream, DecideError::Internal(e.into())))?
         .map_err(invalid);
     }
-    let body = decode_body(body, Dialect::Upstream, permit)
-        .await
-        .map_err(failed)?
-        .map_err(|error| error_response(StatusCode::UNPROCESSABLE_ENTITY, error))?;
-    normalize_images(body).map_err(invalid)
+    read_json(&body).and_then(normalize_images).map_err(invalid)
 }
 
 /// Upstream request.check_values: bound container-heavy JSON before allocating its tree. A media

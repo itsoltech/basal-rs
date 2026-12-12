@@ -36,7 +36,7 @@ fn new_id() -> String {
     format!("req_{}", uuid::Uuid::new_v4().simple())
 }
 
-fn current_id() -> String {
+pub(super) fn current_id() -> String {
     REQUEST_ID.try_with(Clone::clone).unwrap_or_else(|_| new_id())
 }
 
