@@ -16,6 +16,13 @@ W katalogu przekazanym przez `--measurement-artifacts` umieść
 to samo pytanie i te same opcje. Do kalibracji samych modeli użyj osobnych
 grup spoza tego pliku.
 
+Pobieraj odpowiedzi przez `POST /v1/basal`. Zachowaj oryginalny `choice`
+i kolejność opcji. W razie remisu wygrywa pierwsza opcja z maksimum.
+Przed zapisaniem wiersza sprawdź, czy `confidence` jest równe
+`max(probabilities)` bez zaokrąglania. Tryb TypeSafe w `/v1/systemone`
+może zwracać inną miarę pewności. Sam plik wynikowy bez rozkładów
+nie wystarczy do wykrycia tej różnicy.
+
 | Pole | Znaczenie |
 |---|---|
 | `id` | Unikalny identyfikator pytania w całym pliku. |
