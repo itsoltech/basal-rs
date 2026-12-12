@@ -365,18 +365,27 @@ extern "C" __global__ void gemma_gelu_mul_f16(const __half *gate, const __half *
 }
 
 // Cortex and Omni 2 use Candle 0.11.0 gelu_fwd<float> (Apache-2.0).
-// Allow the same FP32 contraction in alpha, then round GELU to BF16 before the product.
-extern "C" __global__ void gemma_gelu_mul_bf16(const __nv_bfloat16 *gate, const __nv_bfloat16 *up,
-                                               __nv_bfloat16 *out, unsigned total) {
+// Allow the same FP32 contraction in alpha, then round GELU before the product.
+template <typename T>
+__device__ void gemma_gelu_mul_f32(const T *gate, const T *up, T *out, unsigned total) {
     const unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
     if (id >= total) return;
-    const float x = __bfloat162float(gate[id]);
+    const float x = to_f(gate[id]);
     const float square = x * x;
     const float cube = square * x;
     const float alpha = x + 0.044715f * cube;
     const float t = tanhf(0.7978845608028654f * alpha);
-    const __nv_bfloat16 gelu = __float2bfloat16_rn(0.5f * x * (1.0f + t));
+    const T gelu = T(0.5f * x * (1.0f + t));
     out[id] = gelu * up[id];
+}
+
+extern "C" __global__ void gemma_gelu_mul_bf16(const __nv_bfloat16 *gate, const __nv_bfloat16 *up,
+                                               __nv_bfloat16 *out, unsigned total) {
+    gemma_gelu_mul_f32(gate, up, out, total);
+}
+
+extern "C" __global__ void gemma_gelu_mul_f32_f16(const __half *gate, const __half *up, __half *out, unsigned total) {
+    gemma_gelu_mul_f32(gate, up, out, total);
 }
 
 // out[m, i] = T(silu(T(g + bg))) * T(u + bu), with gu = [M, 2I] = [gate | up] (fused projection without bias)

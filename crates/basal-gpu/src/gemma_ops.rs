@@ -108,14 +108,14 @@ pub(crate) fn rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
 
 enum Pointwise {
     Scale,
-    GeluMul,
+    GeluMul { fp32: bool },
 }
 
 impl CustomOp2 for Pointwise {
     fn name(&self) -> &'static str {
         match self {
             Self::Scale => "gemma-scale",
-            Self::GeluMul => "gemma-gelu-mul",
+            Self::GeluMul { .. } => "gemma-gelu-mul",
         }
     }
 
@@ -127,7 +127,9 @@ impl CustomOp2 for Pointwise {
         let count = xl.shape().elem_count();
         let (f16, bf16) = match self {
             Self::Scale if rl.shape().elem_count() == 1 => ("gemma_scale_f16", "gemma_scale_bf16"),
-            Self::GeluMul if rl.shape() == xl.shape() => ("gemma_gelu_mul_f16", "gemma_gelu_mul_bf16"),
+            Self::GeluMul { fp32 } if rl.shape() == xl.shape() => {
+                (if *fp32 { "gemma_gelu_mul_f32_f16" } else { "gemma_gelu_mul_f16" }, "gemma_gelu_mul_bf16")
+            }
             _ => candle_core::bail!("invalid Gemma fused pointwise operand shape"),
         };
         if count == 0
@@ -161,9 +163,9 @@ pub(crate) fn scale(x: &Tensor, scale: &Tensor) -> Result<Tensor> {
     x.contiguous()?.apply_op2_no_bwd(scale, &Pointwise::Scale)
 }
 
-/// Preserve FP16 GELU intermediates for FP16 gates. BF16 gates use FP32 GELU rounded to BF16 before the product.
-pub(crate) fn gelu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
-    gate.contiguous()?.apply_op2_no_bwd(&up.contiguous()?, &Pointwise::GeluMul)
+/// Preserve legacy FP16 intermediates. Two-way models use FP32 GELU rounded before the product.
+pub(crate) fn gelu_mul(gate: &Tensor, up: &Tensor, fp32: bool) -> Result<Tensor> {
+    gate.contiguous()?.apply_op2_no_bwd(&up.contiguous()?, &Pointwise::GeluMul { fp32 })
 }
 
 struct AttentionPack {

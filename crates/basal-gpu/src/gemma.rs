@@ -641,14 +641,10 @@ impl GemmaBackend {
         let up = self.project(input, &layer.up, adapters.map(|a| &a.up))?;
         let down = adapters.map(|a| &a.down);
         #[cfg(feature = "cuda")]
-        if self.fused_gelu() {
-            return self.project(&crate::gemma_ops::gelu_mul(&gate, &up)?, &layer.down, down);
+        if self.optimized {
+            return self.project(&crate::gemma_ops::gelu_mul(&gate, &up, self.two_way.is_some())?, &layer.down, down);
         }
         self.project(&(self.gelu(&gate)? * up)?, &layer.down, down)
-    }
-
-    fn fused_gelu(&self) -> bool {
-        self.optimized && (self.precision == Precision::Bf16 || (self.two_way.is_none() && !self.cfg.text_only))
     }
 
     /// An invariant table takes precedence. The adaptive two-way CUDA profile also
@@ -665,7 +661,7 @@ impl GemmaBackend {
                     .reshape((batch, n, out))?);
             }
         }
-        if self.optimized && self.two_way.is_some() && self.precision == Precision::Bf16 {
+        if self.optimized && self.two_way.is_some() {
             return linear(x, w);
         }
         let rows: Vec<Tensor> =
@@ -1872,7 +1868,7 @@ impl Backend for GemmaBackend {
         let mut description = json!({"backend":"cuda", "device": self.device, "architecture":if self.cfg.unified {"gemma4_unified"} else {"gemma4"},
             "precision":format!("{:?}",self.precision), "attention_products":format!("{:?}",self.attention_dtype),
             "fused_weighted_norm":self.optimized, "fused_rope":self.optimized,
-            "fused_value_norm":self.optimized, "fused_gelu_mul":self.fused_gelu(),
+            "fused_value_norm":self.optimized, "fused_gelu_mul":self.optimized,
             "fused_layer_scale":self.optimized, "text_padding_multiple":if self.optimized {8} else {32},
             "chunk_kv_retention":if self.discard_unused_kv() {"continuation chunks only"} else {"original"},
             "attention_accumulation":"F32", "softmax":"F32 with positional masks on CUDA", "query_tile_max":QUERY_TILE,

@@ -1470,7 +1470,7 @@ fn run() -> Result<()> {
             {
                 let instances = placement.instances();
                 // Replicas must agree even when they receive different neighbours in a batch.
-                // Auto BF16 on two-way Omni can vary the GEMM and softmax reduction length.
+                // Auto on two-way Omni can vary the GEMM and softmax reduction length.
                 let isolate = instances.len() > 1
                     && mc.inference_mode == "auto"
                     && manifest.two_way.is_some()

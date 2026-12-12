@@ -372,7 +372,7 @@ pub enum DispatchRule {
     /// readout, else refused); `auto` QK1 when that is available, `BASAL_ATT` is not set and the GPU of every stage
     /// is one of `balanced_auto_gpus`, otherwise the device default of [`DeviceDefaultRule::V1`] per stage.
     LlamaV1 { balanced_auto_gpus: &'static [&'static str] },
-    /// Omni 2 and Cortex. Adaptive CUDA BF16 may batch whole prompts and use fused pointwise operations.
+    /// Omni 2 and Cortex. Adaptive CUDA FP16/BF16 may batch whole prompts and use fused pointwise operations.
     GemmaTwoWayV1,
     /// Gemma (Omni) v1. `auto`: f16 when the GPU of the first stage is one of `f16_decoder_auto_gpus`, else bf16.
     /// `balanced` is refused. Per stage, with that stage's GPU: `auto` uses FP16 attention products on a CUDA f16
@@ -419,6 +419,13 @@ impl DispatchRule {
                 }
             }
             Self::LlamaV1 { .. } => Precision::F16,
+            // Omni Nano showed smaller probability errors in FP16 than BF16 on CUDA.
+            Self::GemmaTwoWayV1
+                if BackendKind::gemma() == BackendKind::Cuda
+                    && matches!(arch, Architecture::Gemma4(cfg) if !cfg.text_only && cfg.hidden == 1536) =>
+            {
+                Precision::F16
+            }
             Self::GemmaTwoWayV1 => Precision::Bf16,
             Self::GemmaV1 { f16_decoder_auto_gpus, .. } => {
                 if first_gpu().is_some_and(|name| f16_decoder_auto_gpus.contains(&name.as_str())) {
@@ -490,10 +497,13 @@ impl DispatchRule {
                 let ops = if BackendKind::gemma() == BackendKind::Cuda
                     && o.kernels == Kernels::Fused
                     && o.mode == InferenceMode::Auto
-                    && o.precision == Precision::Bf16
                     && o.reproducibility != Reproducibility::Pinned
                 {
-                    GemmaOps::FusedBf16
+                    match o.precision {
+                        Precision::F16 => GemmaOps::FusedF16,
+                        Precision::Bf16 => GemmaOps::FusedBf16,
+                        Precision::F32 => GemmaOps::Reference,
+                    }
                 } else {
                     GemmaOps::Reference
                 };
@@ -868,8 +878,9 @@ impl ResolvedExecutionPlan {
             Architecture::Llama(_) if pinned => GemmFallback::Refused,
             Architecture::Llama(_) => GemmFallback::RuntimeTiming,
             Architecture::Gemma4(cfg)
-                if !cfg.text_only
-                    && matches!(&policy, ExecutionPolicy::Gemma { stages } if stages.iter().all(|s| s.ops == GemmaOps::FusedBf16)) =>
+                if matches!(rule, DispatchRule::GemmaTwoWayV1)
+                    && !cfg.text_only
+                    && matches!(&policy, ExecutionPolicy::Gemma { stages } if stages.iter().all(|s| s.ops != GemmaOps::Reference)) =>
             {
                 GemmFallback::Batched
             }
