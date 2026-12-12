@@ -25,7 +25,7 @@ public sealed class Question
     [JsonPropertyName("min")] public int? Min { get; init; }
     /// <summary>Maximum selected labels.</summary>
     [JsonPropertyName("max")] public int? Max { get; init; }
-    /// <summary>Act base: noul, choice or score.</summary>
+    /// <summary>Act base, noul or choice.</summary>
     [JsonPropertyName("base")] public string? Base { get; init; }
     /// <summary>Act cost matrix or short form with wrong/defer costs.</summary>
     [JsonPropertyName("costs")] public JsonNode? Costs { get; init; }
@@ -143,8 +143,15 @@ public sealed class Answer : IJsonOnDeserialized
     [JsonPropertyName("review")] public bool? Review { get; init; }
     /// <summary>Requested coverage returned with an answer set.</summary>
     [JsonPropertyName("coverage")] public double? Coverage { get; init; }
-    /// <summary>Answer keys at the requested coverage, most probable first.</summary>
-    [JsonPropertyName("answer_set")] public IReadOnlyList<string>? AnswerSet { get; init; }
+    /// <summary>Native array of covered keys, most probable first. Undefined when absent.</summary>
+    [JsonPropertyName("answer_set"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public JsonElement RawAnswerSet { get; init; }
+    /// <summary>Text keys in the answer set, or null if absent or any key is non-text.</summary>
+    [JsonIgnore] public IReadOnlyList<string>? AnswerSet
+    {
+        get => TextKeys(RawAnswerSet);
+        init => RawAnswerSet = JsonSerializer.SerializeToElement(value);
+    }
     /// <summary>Explanation when coverage includes every option as a fallback.</summary>
     [JsonPropertyName("coverage_note")] public string? CoverageNote { get; init; }
     /// <summary>Whether the answer failed the requested error target.</summary>
@@ -155,30 +162,65 @@ public sealed class Answer : IJsonOnDeserialized
     [JsonPropertyName("probabilities")] public Dictionary<string, double> Probabilities { get; init; } = [];
     /// <summary>Max probability for choice/noul/score/act; multi uses set_confidence.</summary>
     [JsonPropertyName("confidence")] public double? Confidence { get; init; }
-    /// <summary>Chosen choice key.</summary>
-    [JsonPropertyName("choice")] public string? Choice { get; init; }
+    /// <summary>Chosen scalar key, including JSON null. Undefined when absent.</summary>
+    [JsonPropertyName("choice"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public JsonElement RawChoice { get; init; }
+    /// <summary>Chosen text key, or null for a missing or non-text key.</summary>
+    [JsonIgnore] public string? Choice
+    {
+        get => TextKey(RawChoice);
+        init => RawChoice = JsonSerializer.SerializeToElement(value);
+    }
     /// <summary>P(yes) for noul.</summary>
     [JsonPropertyName("noul")] public double? Noul { get; init; }
     /// <summary>Weighted zero-based score.</summary>
     [JsonPropertyName("score")] public double? Score { get; init; }
     /// <summary>Displayed level texts for score.</summary>
     [JsonPropertyName("legend")] public Dictionary<string, string>? Legend { get; init; }
-    /// <summary>Selected multi keys.</summary>
-    [JsonPropertyName("selected")] public List<string>? Selected { get; init; }
+    /// <summary>Native array of selected multi keys. Undefined when absent.</summary>
+    [JsonPropertyName("selected"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public JsonElement RawSelected { get; init; }
+    /// <summary>Copy of selected text keys, or null if absent or any key is non-text.</summary>
+    [JsonIgnore] public List<string>? Selected
+    {
+        get => TextKeys(RawSelected);
+        init => RawSelected = JsonSerializer.SerializeToElement(value);
+    }
     /// <summary>Multi threshold.</summary>
     [JsonPropertyName("threshold")] public double? Threshold { get; init; }
     /// <summary>Probability of exactly the selected multi set.</summary>
     [JsonPropertyName("set_confidence")] public double? SetConfidence { get; init; }
-    /// <summary>Chosen act action.</summary>
-    [JsonPropertyName("action")] public string? Action { get; init; }
-    /// <summary>Most probable act outcome.</summary>
-    [JsonPropertyName("answer")] public string? Outcome { get; init; }
+    /// <summary>Chosen act action, possibly a scalar outcome key for short-form costs.</summary>
+    [JsonPropertyName("action"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public JsonElement RawAction { get; init; }
+    /// <summary>Chosen text action, or null for a missing or non-text key.</summary>
+    [JsonIgnore] public string? Action
+    {
+        get => TextKey(RawAction);
+        init => RawAction = JsonSerializer.SerializeToElement(value);
+    }
+    /// <summary>Most probable act outcome with its original JSON type.</summary>
+    [JsonPropertyName("answer"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public JsonElement RawOutcome { get; init; }
+    /// <summary>Most probable text outcome, or null for a missing or non-text key.</summary>
+    [JsonIgnore] public string? Outcome
+    {
+        get => TextKey(RawOutcome);
+        init => RawOutcome = JsonSerializer.SerializeToElement(value);
+    }
     /// <summary>Expected cost by act action.</summary>
     [JsonPropertyName("expected_costs")] public Dictionary<string, double>? ExpectedCosts { get; init; }
     /// <summary>validated, unvalidated or text.</summary>
     [JsonPropertyName("calibration")] public string? Calibration { get; init; }
-    /// <summary>Refused automatic act action.</summary>
-    [JsonPropertyName("refused")] public string? Refused { get; init; }
+    /// <summary>Refused automatic action or tool with its original JSON type.</summary>
+    [JsonPropertyName("refused"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public JsonElement RawRefused { get; init; }
+    /// <summary>Refused text key, or null for a missing or non-text key.</summary>
+    [JsonIgnore] public string? Refused
+    {
+        get => TextKey(RawRefused);
+        init => RawRefused = JsonSerializer.SerializeToElement(value);
+    }
     /// <summary>Message when the requested certified threshold is unavailable.</summary>
     [JsonPropertyName("max_error")] public string? MaxError { get; init; }
     /// <summary>Whether the automatic decision was deferred.</summary>
@@ -217,9 +259,43 @@ public sealed class Answer : IJsonOnDeserialized
     {
         if (Type is null && (string.IsNullOrEmpty(Error) || string.IsNullOrEmpty(Code)))
             throw new JsonException("An answer needs a type or an individual question error and code");
+        ValidateKey(RawChoice);
+        ValidateKey(RawAction);
+        ValidateKey(RawOutcome);
+        ValidateKey(RawRefused);
+        ValidateKeys(RawAnswerSet);
+        ValidateKeys(RawSelected);
         if (NativeRanking is JsonElement entries)
             NativeRanking = Type == "rank" ? entries.Deserialize<List<RankEntry>>() : entries.Deserialize<List<ToolRanking>>();
     }
+
+    private static void ValidateKey(JsonElement key)
+    {
+        if (key.ValueKind is JsonValueKind.Array or JsonValueKind.Object)
+            throw new JsonException("An option key must be a JSON scalar");
+    }
+
+    private static void ValidateKeys(JsonElement keys)
+    {
+        if (keys.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) return;
+        if (keys.ValueKind != JsonValueKind.Array) throw new JsonException("Expected an array of option keys");
+        foreach (var key in keys.EnumerateArray()) ValidateKey(key);
+    }
+
+    private static string? TextKey(JsonElement key) => key.ValueKind == JsonValueKind.String ? key.GetString() : null;
+
+    private static List<string>? TextKeys(JsonElement keys)
+    {
+        if (keys.ValueKind != JsonValueKind.Array) return null;
+        var result = new List<string>(keys.GetArrayLength());
+        foreach (var key in keys.EnumerateArray())
+        {
+            if (TextKey(key) is not string text) return null;
+            result.Add(text);
+        }
+        return result;
+    }
+
     /// <summary>Key of the highest ranked candidate.</summary>
     [JsonPropertyName("top")] public string? Top { get; init; }
     /// <summary>Number of candidates before the result limit.</summary>

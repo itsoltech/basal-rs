@@ -14,6 +14,10 @@
   the wire. Named fields expose `Skipped`, `Error`, `ResultOrNull` and `Trace`.
 - Expose answer sets, coverage notes and abstention on choice, noul and score,
   plus experimental rule decisions on noul and score.
+- Keep scalar JSON option keys in `Answer.RawChoice`, `RawAnswerSet`, `RawSelected`,
+  `RawAction`, `RawOutcome` and `RawRefused`. The string properties remain available
+  for text keys. `Answer.Selected` and `Answer.AnswerSet` now return detached copies.
+- Support either or both noul descriptions through `EvidenceOptions.NoulCriteria`.
 - For threshold selection allow `Min` above `Max`, with the minimum taking precedence.
   `DecisionRequest.ToJson()` omits unset options when preparing batch records.
 - Add experimental candidate ranking. The raw `Answer.CandidateRanking` exposes

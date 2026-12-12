@@ -22,7 +22,10 @@ if (args is ["rank"])
     var result = await client.DecideAsync("Ile dni mam na zwrot telefonu?", q => new
     {
         Returns = q.Noul("Czy klient pyta o zwrot?", new EvidenceOptions(
-            Coverage: 0.9, MaxError: 0.05, DecisionRule: "builtin:argmax-v1")),
+            Coverage: 0.9, MaxError: 0.05, DecisionRule: "builtin:argmax-v1")
+        {
+            NoulCriteria = new(True: "Pytanie o zwrot produktu", False: "Inna sprawa")
+        }),
         Urgency = q.Score("Jak pilna jest sprawa?", ["mało pilna", "pilna"], new EvidenceOptions
         {
             AskIf = new Dictionary<string, string[]> { ["Returns"] = ["true"] },

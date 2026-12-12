@@ -177,6 +177,34 @@ with `JsonExtensionData`; do not duplicate explicit property names in `Extra`.
 For a completely native request, use the `DecideAsync(JsonObject)` overload. It preserves explicit
 JSON null fields, including `instructions: null`; null DTO properties are omitted.
 
+When a list of criteria contains numbers, booleans or JSON null, use the native
+`Answer` properties to read the original key types. This example imports
+`System.Text.Json.Nodes` for `JsonArray`.
+
+```csharp
+var result = await client.DecideAsync(new DecisionRequest
+{
+    State = "The parcel weighs 20 kg.",
+    Questions = new()
+    {
+        ["weight"] = new Question
+        {
+            Type = "choice", Instructions = "What is the weight in kg?",
+            Criteria = new JsonArray(10, 20)
+        }
+    }
+});
+int weight = result.Answers["weight"]!.RawChoice.GetInt32();
+```
+
+`RawChoice`, `RawAnswerSet`, `RawSelected`, `RawAction`, `RawOutcome` (wire field
+`answer`) and `RawRefused` are `JsonElement` values. Check `ValueKind` to distinguish
+an absent field (`Undefined`) from a JSON null key (`Null`). Iterate the two array
+fields with `EnumerateArray()`. The corresponding text properties return null for
+non-text keys or arrays containing any non-text key. `Selected` and `AnswerSet` give
+detached copies. The typed question helpers still use string keys. JSON object
+members in `Probabilities` and `ExpectedCosts` always have string names.
+
 `ModelsAsync()` reads `/v1/models`. Use `await client.CapabilitiesAsync()` to discover
 the default model's question types and limits or `await client.CapabilitiesAsync(model)`
 for an exact model name on a multi-model server. The latter sends a percent-encoded
@@ -196,8 +224,10 @@ HTTPS is required except for loopback HTTP, suitable for a local server or SSH t
 query and fragment are rejected. `maxResponseBytes` defaults to 8 MiB and limits the actual stream,
 including HTTP errors. An oversized response raises `BasalException`.
 
-`BasalHttpException` provides `StatusCode`, `Body` and raw `RetryAfter`. Other SDK failures raise
-`BasalException` with the original cause in `InnerException`. Caller cancellation remains an
+`BasalHttpException` provides `StatusCode`, `Body` and raw `RetryAfter`. When overloaded,
+the native endpoint returns HTTP 503 with code `OVERLOADED` and a `Retry-After` header.
+Other SDK failures raise `BasalException` with the original cause in `InnerException`.
+Caller cancellation remains an
 `OperationCanceledException`. No automatic retries. Responses deserialize into typed native DTOs.
 
 Native choice/score accepts 2–255 options for format-2 models (older model limits are checked by the server). Preserve criterion insertion order. Multi probabilities are
@@ -427,7 +457,10 @@ member leaves its dependencies as originally written.
 var response = await client.DecideAsync("I want to return my phone.", q => new
 {
     Returns = q.Noul("Is this about a return?", new EvidenceOptions(
-        Coverage: 0.9, MaxError: 0.05, DecisionRule: "builtin:argmax-v1")),
+        Coverage: 0.9, MaxError: 0.05, DecisionRule: "builtin:argmax-v1")
+    {
+        NoulCriteria = new(True: "A product return", False: "Another topic")
+    }),
     Urgency = q.Score("How urgent is the request?", ["low", "medium", "high"],
         new EvidenceOptions { AskIf = new Dictionary<string, string[]> { ["Returns"] = ["true"] } }),
     FollowUp = q.Noul("Does this need a reply?", new EvidenceOptions { DependsOn = ["Returns"] })
@@ -448,6 +481,9 @@ if (response.Answers.Returns.ResultOrNull is { } answer)
 }
 ```
 
+- `NoulCriteria` sets the descriptions in `criteria.true` and `criteria.false`.
+  You can omit either side to keep the default wording for the prompt language.
+  The keys remain `"true"` and `"false"`.
 - `AskIf` requires each named answer to match a listed choice key, noul side
   (`yes`/`no` or `true`/`false`) or score key/text. The server checks references and
   cycles. `DependsOn` declares dependencies without putting earlier answers into

@@ -19,7 +19,7 @@ public sealed class BasalHttpException(int statusCode, JsonNode? body, string? r
         _ => $"Basal HTTP {statusCode}",
     })
 {
-    /// <summary>HTTP status code, including native validation 422 and overload 529.</summary>
+    /// <summary>HTTP status code, including native validation 422 and overload 503 (OVERLOADED).</summary>
     public int StatusCode { get; } = statusCode;
     /// <summary>JSON error body, or a JSON string holding a non-JSON response.</summary>
     public JsonNode? Body { get; } = body;

@@ -34,9 +34,15 @@ public abstract record QuestionOptions
 /// <summary>Choice display, evidence and calibration options.</summary>
 public sealed record ChoiceOptions(bool Evidence = false, OptionKeys OptionKeys = OptionKeys.Show,
     double? Coverage = null, double? MaxError = null) : QuestionOptions;
+/// <summary>Optional descriptions of the two noul outcomes. Omitted sides use the server's language defaults.</summary>
+public sealed record NoulCriteria(string? True = null, string? False = null);
 /// <summary>Evidence, calibration and decision options for noul and score.</summary>
 public sealed record EvidenceOptions(bool Evidence = false, double? Coverage = null, double? MaxError = null,
-    string? DecisionRule = null) : QuestionOptions;
+    string? DecisionRule = null) : QuestionOptions
+{
+    /// <summary>Custom true and false descriptions for noul questions only.</summary>
+    public NoulCriteria? NoulCriteria { get; init; }
+}
 /// <summary>Multi options deliberately do not include evidence.</summary>
 public sealed record MultiOptions(double? Threshold = null, int? Min = null, int? Max = null,
     string Objective = "threshold", IReadOnlyList<string>? Exclusive = null, string? Fallback = null, double? FallbackThreshold = null) : QuestionOptions;
@@ -87,6 +93,8 @@ public abstract class QuestionSpec
         if (type != "rank" && (answer.Probabilities is not { Count: > 0 } ||
             answer.Probabilities.Values.Any(v => !double.IsFinite(v) || v < 0 || v > 1)))
             throw new BasalException("Basal returned invalid probabilities");
+        if (type is "act" or "tool" && answer.RawRefused.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.String))
+            throw new BasalException("Expected a text key for the refused action");
         if (answer.Evidence is not null && answer.Evidence.Any(span => span is null || span.Text is null || span.Start < 0 || span.End < 0 || !double.IsFinite(span.Probability) || span.Probability < 0 || span.Probability > 1))
             throw new BasalException("Invalid evidence span");
         return answer;
@@ -223,9 +231,9 @@ public sealed class ChoiceQuestion : QuestionSpec<ChoiceResult>
     public override ChoiceResult Read(DecisionResponse response, string id)
     {
         var answer = Find(response, id, "choice");
-        if (answer.Choice is null || ToJson()["criteria"]!.AsObject().ContainsKey(answer.Choice) == false)
+        if (answer.Choice is not string choice || !ToJson()["criteria"]!.AsObject().ContainsKey(choice))
             throw new BasalException("Basal returned an unknown choice");
-        return Questions.WithLimits(new ChoiceResult(answer.Choice, Number(answer.Confidence), answer.Probabilities), answer);
+        return Questions.WithLimits(new ChoiceResult(choice, Number(answer.Confidence), answer.Probabilities), answer);
     }
 }
 /// <summary>Read a yes/no probability.</summary>
@@ -233,7 +241,19 @@ public sealed class NoulQuestion : QuestionSpec<NoulResult>
 {
     /// <summary>Create a yes/no question.</summary>
     public NoulQuestion(string instructions, EvidenceOptions? options = null)
-        : base("noul", instructions, Questions.PlainOptions(options ?? new()), options) { }
+        : base("noul", instructions, Build(options ?? new()), options) { }
+    private static JsonObject Build(EvidenceOptions options)
+    {
+        var fields = Questions.PlainOptions(options);
+        if (options.NoulCriteria is { } descriptions)
+        {
+            var criteria = new JsonObject();
+            if (descriptions.True is string yes) { Questions.Text(yes, "true"); criteria["true"] = yes; }
+            if (descriptions.False is string no) { Questions.Text(no, "false"); criteria["false"] = no; }
+            fields["criteria"] = criteria;
+        }
+        return fields;
+    }
     /// <inheritdoc/>
     public override NoulResult Read(DecisionResponse response, string id)
     {
@@ -251,6 +271,7 @@ public sealed class ScoreQuestion : QuestionSpec<ScoreResult>
     private static JsonObject Build(IReadOnlyList<string> levels, EvidenceOptions options)
     {
         ArgumentNullException.ThrowIfNull(levels);
+        if (options.NoulCriteria is not null) throw new ArgumentException("NoulCriteria applies only to noul questions", nameof(options));
         if (levels.Count is < 2 or > 255) throw new ArgumentException("Score requires 2–255 levels");
         var fields = Questions.PlainOptions(options);
         var array = new JsonArray();
@@ -281,10 +302,12 @@ public sealed class MultiQuestion : QuestionSpec<MultiResult>
     /// <inheritdoc/>
     public override MultiResult Read(DecisionResponse response, string id)
     {
-        var a = Find(response, id, "multi"); var criteria = ToJson()["criteria"]!.AsObject();
-        if (a.Selected is null || a.Selected.Any(k => k is null || !criteria.ContainsKey(k))) throw new BasalException("Invalid selected labels");
-        Questions.ValidateSelection(a, ToJson()["objective"]?.GetValue<string>() ?? "threshold");
-        return new(a.Selected, a.Threshold, Number(a.SetConfidence), a.Probabilities)
+        var a = Find(response, id, "multi");
+        var question = ToJson();
+        var criteria = question["criteria"]!.AsObject();
+        if (a.Selected is not { } selected || selected.Any(k => !criteria.ContainsKey(k))) throw new BasalException("Invalid selected labels");
+        Questions.ValidateSelection(a, question["objective"]?.GetValue<string>() ?? "threshold");
+        return new(selected, a.Threshold, Number(a.SetConfidence), a.Probabilities)
         { Objective = a.Objective ?? "threshold", ExpectedScore = a.ExpectedScore, ConstraintsApplied = a.ConstraintsApplied, Review = a.Review, Extra = a.Extra ?? [] };
     }
 }
@@ -318,10 +341,10 @@ public sealed class ActQuestion : QuestionSpec<ActResult>
     public override ActResult Read(DecisionResponse response, string id)
     {
         var a = Find(response, id, "act");
-        if (a.Action is null || a.Outcome is null || a.Calibration is not ("validated" or "unvalidated" or "text") || a.ExpectedCosts is null
-            || !ToJson()["costs"]!.AsObject().ContainsKey(a.Action) || a.ExpectedCosts.Values.Any(v => !double.IsFinite(v)))
+        if (a.Action is not string action || a.Outcome is not string outcome || a.Calibration is not ("validated" or "unvalidated" or "text") || a.ExpectedCosts is null
+            || !ToJson()["costs"]!.AsObject().ContainsKey(action) || a.ExpectedCosts.Values.Any(v => !double.IsFinite(v)))
             throw new BasalException("Invalid act answer");
-        return new(a.Action, a.Outcome, Number(a.Confidence), a.Calibration, a.ExpectedCosts, a.Probabilities)
+        return new(action, outcome, Number(a.Confidence), a.Calibration, a.ExpectedCosts, a.Probabilities)
         { Review = a.Review, Evidence = a.Evidence ?? [], Extra = a.Extra ?? [], Refused = a.Refused, MaxError = a.MaxError, Deferred = a.Deferred };
     }
 }
@@ -480,8 +503,10 @@ public static partial class Questions
 
     internal static T WithLimits<T>(T result, Answer answer) where T : CalibratedResult
     {
+        var keys = answer.AnswerSet;
         if (answer.Coverage is not (null or > 0 and < 1) ||
-            answer.AnswerSet is { } keys && (keys.Count == 0 || keys.Any(k => k is null || !answer.Probabilities.ContainsKey(k))))
+            answer.RawAnswerSet.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null) &&
+            (keys is not { Count: > 0 } || keys.Any(k => !answer.Probabilities.ContainsKey(k))))
             throw new BasalException("Invalid answer set or coverage");
         if (answer.Decision is { } rule && (rule.Key is null || !answer.Probabilities.ContainsKey(rule.Key) ||
             rule.Probability is not (null or >= 0 and <= 1)))
@@ -492,7 +517,7 @@ public static partial class Questions
             Extra = answer.Extra ?? [],
             Review = answer.Review,
             Coverage = answer.Coverage,
-            AnswerSet = answer.AnswerSet,
+            AnswerSet = keys,
             CoverageNote = answer.CoverageNote,
             Abstain = answer.Abstain,
             MaxError = answer.MaxError
