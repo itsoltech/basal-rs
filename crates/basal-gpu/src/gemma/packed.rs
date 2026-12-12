@@ -218,7 +218,7 @@ impl PackedWeights {
         let source =
             Source { q_file, q_start: q_start + first as u64 / 2, s_file, s_start: s_start + first as u64 / 16, len };
         #[cfg(feature = "cuda")]
-        if let (Device::Cuda(device), DType::BF16 | DType::F16) = (dev, dtype) {
+        if let (Device::Cuda(device), DType::BF16 | DType::F16 | DType::F32) = (dev, dtype) {
             let weights = cuda::Packed::upload(&source, dtype, device).with_context(|| format!("loading {name}"))?;
             return Ok(Some(Matrix::U1 { shape: (rows, cols), weights: Box::new(weights) }));
         }

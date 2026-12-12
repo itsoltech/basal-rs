@@ -2138,3 +2138,8 @@ extern "C" __global__ void gemma_u1_f16(const unsigned *codes, const __half *sca
                                         unsigned pairs, const __grid_constant__ U1Signs signs) {
     gemma_u1(codes, scales, out, pairs, signs);
 }
+
+extern "C" __global__ void gemma_u1_f32(const unsigned *codes, const __half *scales, float *out,
+                                       unsigned pairs, const __grid_constant__ U1Signs signs) {
+    gemma_u1(codes, scales, out, pairs, signs);
+}

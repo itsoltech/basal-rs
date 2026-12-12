@@ -75,6 +75,7 @@ impl CatalogEntry {
     pub fn cli_dtype(&self) -> &'static str {
         match self.profile.dispatch {
             DispatchRule::GemmaV1 { .. }
+            | DispatchRule::GemmaTwoWayV1
             | DispatchRule::Qwen35V1
             | DispatchRule::Qwen35V2
             | DispatchRule::Qwen35V3
@@ -373,6 +374,9 @@ static LLAMA_GENERIC: Profile = llama("llama-generic.v1", LLAMA_V1, GEMM_ANY_V1)
 /// Profile of a Gemma model without a dedicated profile: BF16 `auto`, FP32 attention products.
 static GEMMA_GENERIC: Profile = gemma("gemma-generic.v1", GEMMA_V1, GEMM_ANY_V1, SchedulingPolicy::Immediate);
 
+static GEMMA_TWO_WAY: Profile =
+    gemma("gemma-two-way.v1", DispatchRule::GemmaTwoWayV1, GEMM_ANY_V1, SchedulingPolicy::Immediate);
+
 static OMNI_PICO: Profile = Profile {
     id: "basal-omni-pico.v4",
     kernel_set: KernelSet::Qwen35V4,
@@ -503,7 +507,7 @@ pub static CATALOG: [CatalogEntry; 24] = [
         "Remek/basal-omni-2.0-nano",
         "2702c64c4528d3dbe925e1aa5a6c38d80f245a0a",
         10.24,
-        &GEMMA_GENERIC,
+        &GEMMA_TWO_WAY,
     ),
     entry(
         ModelId::Omni20MiniPreview,
@@ -511,7 +515,7 @@ pub static CATALOG: [CatalogEntry; 24] = [
         "Remek/basal-omni-2.0-mini-preview",
         "faabeed3de0d3136d2e3c23705d599b55abb4a2a",
         15.91,
-        &GEMMA_GENERIC,
+        &GEMMA_TWO_WAY,
     ),
     entry(
         ModelId::Omni20Mini,
@@ -519,7 +523,7 @@ pub static CATALOG: [CatalogEntry; 24] = [
         "Remek/basal-omni-2.0-mini",
         "b2c623e05d1ffa6f6d21d8dd0b2fd03df5a0ef60",
         15.91,
-        &GEMMA_GENERIC,
+        &GEMMA_TWO_WAY,
     ),
     entry(
         ModelId::Omni20Max,
@@ -527,7 +531,7 @@ pub static CATALOG: [CatalogEntry; 24] = [
         "Remek/basal-omni-2.0-max",
         "2ced01c2e254c70a8c4837d3758181a572232fad",
         23.95,
-        &GEMMA_GENERIC,
+        &GEMMA_TWO_WAY,
     ),
     entry(
         ModelId::Cortex10Max,
@@ -535,7 +539,7 @@ pub static CATALOG: [CatalogEntry; 24] = [
         "Remek/basal-cortex-1.0-max",
         "bfe9c840488f5faba16757440012a66891a6959e",
         24.49,
-        &GEMMA_GENERIC,
+        &GEMMA_TWO_WAY,
     ),
     entry(
         ModelId::Cortex10Edge,
@@ -543,7 +547,7 @@ pub static CATALOG: [CatalogEntry; 24] = [
         "Remek/basal-cortex-1.0-edge",
         "568140b05c78e3a6af7da278cef1ac6e8c147c1e",
         26.63,
-        &GEMMA_GENERIC,
+        &GEMMA_TWO_WAY,
     ),
     entry(
         ModelId::Cortex10Expert,
@@ -551,7 +555,7 @@ pub static CATALOG: [CatalogEntry; 24] = [
         "Remek/basal-cortex-1.0-expert",
         "8758a3024c90899e1ef397982ea91a48e4757d0b",
         50.80,
-        &GEMMA_GENERIC,
+        &GEMMA_TWO_WAY,
     ),
     entry(
         ModelId::Cortex10ExpertEdge,
@@ -559,7 +563,7 @@ pub static CATALOG: [CatalogEntry; 24] = [
         "Remek/basal-cortex-1.0-expert-edge",
         "10c56bec7e8966db0a95b7d072b36e3864547a34",
         51.01,
-        &GEMMA_GENERIC,
+        &GEMMA_TWO_WAY,
     ),
     entry(
         ModelId::Cortex10Ultra,
@@ -567,7 +571,7 @@ pub static CATALOG: [CatalogEntry; 24] = [
         "Remek/basal-cortex-1.0-ultra",
         "e62979421c69fd165a4d242b348fa3a3a6372f58",
         62.30,
-        &GEMMA_GENERIC,
+        &GEMMA_TWO_WAY,
     ),
     entry(
         ModelId::Cortex10UltraEdge,
@@ -575,7 +579,7 @@ pub static CATALOG: [CatalogEntry; 24] = [
         "Remek/basal-cortex-1.0-ultra-edge",
         "2f4ff2917f637bdb99dbb44a6d6e269801cf3ea3",
         68.22,
-        &GEMMA_GENERIC,
+        &GEMMA_TWO_WAY,
     ),
     entry(
         ModelId::Cortex10UltraCompact,
@@ -583,7 +587,7 @@ pub static CATALOG: [CatalogEntry; 24] = [
         "Remek/basal-cortex-1.0-ultra-compact",
         "fefa299ac98508860e43f744e1954021d48caa91",
         19.63,
-        &GEMMA_GENERIC,
+        &GEMMA_TWO_WAY,
     ),
 ];
 

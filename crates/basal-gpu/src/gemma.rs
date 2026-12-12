@@ -105,11 +105,13 @@ struct Prompt<'a> {
     media: Option<&'a MediaPrompt>,
     two_way: bool,
     codes: &'a [u32],
+    padding: Option<&'a Tensor>,
 }
 
 struct AttentionMask<'a> {
     two_way: bool,
     positions: Option<&'a [u32]>,
+    padding: Option<&'a Tensor>,
     groups: &'a [Option<usize>],
     #[cfg(feature = "cuda")]
     device_groups: &'a Tensor,
@@ -249,11 +251,6 @@ impl GemmaBackend {
         // byte buffer rather than faulting in a new allocation for every checkpoint tensor.
         let buffer = std::cell::RefCell::new(Vec::new());
         let load_as = |name: &str, shape: &[usize], dtype: DType| -> Result<Tensor> {
-            if let Some(packed) = &packed {
-                if let Some(weight) = packed.load(name, shape, dtype, &dev)? {
-                    return Ok(weight);
-                }
-            }
             crate::check(&st, name, shape)?;
             let mut data = buffer.try_borrow_mut().context("overlapping checkpoint weight loads")?;
             data.clear();
@@ -281,11 +278,6 @@ impl GemmaBackend {
         // Copy straight from the checked mapping. A second host staging buffer would
         // double peak RAM for the per-layer embedding, several GiB even on Nano.
         let host = |name: &str, shape: &[usize]| -> Result<Tensor> {
-            if let Some(packed) = &packed {
-                if let Some(weight) = packed.load(name, shape, precision.storage(), &Device::Cpu)? {
-                    return Ok(weight);
-                }
-            }
             crate::check(&st, name, shape)?;
             let view = st.get(name)?;
             let weight = Tensor::from_raw_buffer(view.data(), DType::BF16, shape, &Device::Cpu)?;
@@ -313,7 +305,7 @@ impl GemmaBackend {
                         &dev
                     };
                     let key = format!("{prefix}.{name}");
-                    if let Some(matrix) = packed.projection(&key, shape, precision.storage(), device)? {
+                    if let Some(matrix) = packed.projection(&key, shape, precision.compute(), device)? {
                         return Ok(matrix);
                     }
                 }
@@ -386,7 +378,17 @@ impl GemmaBackend {
             encoders,
             // Tied embedding: input on the first stage, code rows on the last. Middle stages need neither.
             embed: if range.start == 0 || range.end == cfg.layers.len() {
-                Some(load(&format!("{root}.embed_tokens.weight"), &[cfg.vocab, h])?)
+                let key = format!("{root}.embed_tokens.weight");
+                let shape = &[cfg.vocab, h];
+                let compressed = packed
+                    .as_ref()
+                    .map(|packed| packed.load(&key, shape, precision.compute(), &dev))
+                    .transpose()?
+                    .flatten();
+                Some(match compressed {
+                    Some(weight) => weight,
+                    None => load(&key, shape)?,
+                })
             } else {
                 None
             },
@@ -580,20 +582,20 @@ impl GemmaBackend {
             crate::plan::AttentionProducts::F16 => DType::F16,
             crate::plan::AttentionProducts::F32 => DType::F32,
         };
-        self.optimized = policy.ops == crate::plan::GemmaOps::FusedF16;
+        self.optimized = policy.ops != crate::plan::GemmaOps::Reference;
     }
 
     fn decoder_norm(&self, x: &Tensor, weight: Option<&Tensor>, eps: f64) -> Result<Tensor> {
-        if self.optimized && x.dtype() == DType::F16 {
+        if self.optimized && matches!(x.dtype(), DType::F16 | DType::BF16) {
             let unit = if weight.is_none() {
                 Some(self.weights.get().unit_norm.narrow(0, 0, x.dim(D::Minus1)?)?)
             } else {
                 None
             };
-            if let Some(w) = weight.or(unit.as_ref()).filter(|w| w.dtype() == DType::F16) {
-                // Candle's CUDA FP16 kernel converts both operands to FP32 internally,
+            if let Some(w) = weight.or(unit.as_ref()).filter(|w| w.dtype() == x.dtype()) {
+                // Candle's CUDA half-precision kernels convert both operands to FP32,
                 // with the same reduction and affine multiplication as its FP32 kernel.
-                // Only the final store rounds to FP16; avoid the three explicit casts.
+                // Only the final store rounds to the output dtype; avoid the three explicit casts.
                 // For non-affine V normalization this replaces mean/pow with RMSNorm's
                 // reduction/rsqrt, a numerical change evaluated against upstream FP32.
                 return Ok(candle_nn::ops::rms_norm(&x.contiguous()?, w, eps as f32)?);
@@ -646,11 +648,11 @@ impl GemmaBackend {
     }
 
     fn fused_gelu(&self) -> bool {
-        self.optimized && self.two_way.is_none() && !self.cfg.text_only
+        self.optimized && (self.precision == Precision::Bf16 || (self.two_way.is_none() && !self.cfg.text_only))
     }
 
-    /// A table accelerates shared GEMMs only for covered shapes with an invariant reduction.
-    /// All other shapes keep one fixed GEMM per prompt.
+    /// An invariant table takes precedence. The adaptive two-way CUDA profile also
+    /// shares uncovered projections across rows and may round differently by batch.
     fn linear(&self, x: &Tensor, w: &Tensor) -> Result<Tensor> {
         let (batch, _, _) = x.dims3()?;
         #[cfg(feature = "cuda")]
@@ -662,6 +664,9 @@ impl GemmaBackend {
                 return Ok(crate::cublaslt::matmul_nt(lt, &x.contiguous()?.reshape((batch * n, k))?, &w)?
                     .reshape((batch, n, out))?);
             }
+        }
+        if self.optimized && self.two_way.is_some() && self.precision == Precision::Bf16 {
+            return linear(x, w);
         }
         let rows: Vec<Tensor> =
             (0..batch).map(|i| Ok(linear(&x.narrow(0, i, 1)?.squeeze(0)?, w)?.unsqueeze(0)?)).collect::<Result<_>>()?;
@@ -796,7 +801,7 @@ impl GemmaBackend {
         };
         let r = &cache[index];
         #[cfg(feature = "cuda")]
-        if self.optimized && x.dtype() == DType::F16 {
+        if self.optimized && matches!(x.dtype(), DType::F16 | DType::BF16) {
             return Ok(crate::gemma_ops::rope(x, &r.cos, &r.sin)?);
         }
         let rotated = Tensor::cat(&[&x.narrow(3, half, half)?.neg()?, &x.narrow(3, 0, half)?], 3)?;
@@ -842,8 +847,14 @@ impl GemmaBackend {
         mask: &AttentionMask<'_>,
         start: usize,
     ) -> Result<Tensor> {
-        // Whole two-way prompts have no padding or cached keys. Only global attention sees future text.
+        // Only global attention sees future text. Right padding is already
+        // invisible to all live queries in causal sliding-window layers.
         if mask.two_way && !c.sliding {
+            if let Some(padding) = mask.padding {
+                let (_, queries, keys) = scores.dims3()?;
+                let rows = scores.reshape(((), c.heads, queries, keys))?.broadcast_add(padding)?;
+                return Ok(candle_nn::ops::softmax_last_dim(&rows.reshape(scores.shape())?)?);
+            }
             return Ok(candle_nn::ops::softmax_last_dim(scores)?);
         }
         #[cfg(feature = "cuda")]
@@ -949,7 +960,7 @@ impl GemmaBackend {
     ) -> Result<Tensor> {
         let attention_dtype = self.attention_dtype;
         let (batch, n, _, _) = q.dims4()?;
-        if batch > 1 && !self.optimized {
+        if batch > 1 && !self.optimized && !mask.two_way {
             let mut parts = Vec::with_capacity(batch);
             for i in 0..batch {
                 let kv = Kv { k: kv.k.narrow(0, i, 1)?, v: kv.v.narrow(0, i, 1)?, start: kv.start };
@@ -1000,7 +1011,12 @@ impl GemmaBackend {
         let n = ids.len() / batch;
         ensure!(readouts.iter().all(|pos| *pos < n), "Gemma batch readout bounds");
         if prompt.two_way || self.cfg.text_only {
-            ensure!(offset == 0 && !cache_next && readouts == [n - 1], "expected one whole, unpadded Gemma prompt");
+            ensure!(offset == 0 && !cache_next, "Gemma two-way and recurrent prompts cannot be continued");
+            if self.cfg.text_only {
+                ensure!(readouts == [n - 1], "expected one whole, unpadded Gemma prompt");
+            } else if prompt.padding.is_none() {
+                ensure!(readouts.iter().all(|pos| *pos == n - 1), "expected unpadded Gemma prompts");
+            }
             // Candle's CUDA RMSNorm uses signed 32-bit offsets.
             let mut width = (2 * self.cfg.hidden).max(self.cfg.layers.len() * self.cfg.per_layer_input);
             for layer in &self.cfg.layers {
@@ -1153,6 +1169,7 @@ impl GemmaBackend {
         };
         let mask = AttentionMask {
             two_way: prompt.two_way,
+            padding: prompt.padding,
             positions: None,
             groups: media.map_or(&[], |m| m.groups.as_slice()),
             #[cfg(feature = "cuda")]
@@ -1247,7 +1264,7 @@ impl GemmaBackend {
                 x = (x + self.decoder_norm(&self.linear(&signal, proj)?, Some(w), self.cfg.rms_eps)?)?;
             }
             x = self.layer_scale(&x, &l.scalar)?;
-            if !c.shared_kv && !prompt.two_way && (!discard_kv || cache_next) {
+            if !c.shared_kv && cache_next {
                 let keep =
                     if c.sliding { kv.k.dim(1)?.min(self.cfg.sliding_window.saturating_sub(1)) } else { kv.k.dim(1)? };
                 let skip = kv.k.dim(1)? - keep;
@@ -1256,7 +1273,7 @@ impl GemmaBackend {
                     v: kv.v.narrow(1, skip, keep)?.contiguous()?,
                     start: kv.start + skip,
                 });
-            } else if discard_kv {
+            } else {
                 cache[i] = None;
             }
             if !discard_kv && self.cfg.layers.iter().any(|other| other.shared_kv && other.kv_source == i) {
@@ -1306,7 +1323,7 @@ impl GemmaBackend {
                 &ids[offset..end],
                 offset,
                 &mut cache,
-                Prompt { media, two_way, codes },
+                Prompt { media, two_way, codes, padding: None },
                 &[end - offset - 1],
                 end < ids.len(),
                 gates,
@@ -1360,16 +1377,29 @@ impl GemmaBackend {
         Ok(ids)
     }
 
-    fn read_batch(&self, prompts: &[(&[u32], &[u32])], gates: &mut StageGates<'_>) -> Result<Vec<Vec<f32>>> {
+    fn read_batch(
+        &self,
+        prompts: &[(&[u32], &[u32])],
+        two_way: bool,
+        gates: &mut StageGates<'_>,
+    ) -> Result<Vec<Vec<f32>>> {
         ensure!(!prompts.is_empty() && prompts.len() <= 32, "Gemma batch size");
-        let alignment = if self.optimized { 8 } else { 32 };
+        let alignment = if two_way {
+            1
+        } else if self.optimized {
+            8
+        } else {
+            32
+        };
         let n = prompts.iter().map(|(ids, _)| ids.len()).max().context("empty Gemma batch")?.div_ceil(alignment)
             * alignment;
         ensure!(
             n > 0
                 && n <= 512
+                && n <= self.cfg.max_positions
                 && prompts.len() * n <= 8192
                 && prompts.iter().all(|(ids, codes)| !ids.is_empty()
+                    && !codes.is_empty()
                     && ids.iter().chain(*codes).all(|id| (*id as usize) < self.cfg.vocab)),
             "Gemma bucket batch bounds"
         );
@@ -1384,7 +1414,17 @@ impl GemmaBackend {
             .stages()
             .map(|s| OnStage::new(&s.dev, true, &self.lineage.health, vec![None; s.range.len()]))
             .collect::<Vec<_>>();
-        let hidden = self.step(&ids, 0, &mut cache, Prompt::default(), &readouts, false, gates)?;
+        let padding = if two_way && readouts.iter().any(|&last| last + 1 < n) {
+            let mut mask = vec![0f32; ids.len()];
+            for (row, &last) in mask.chunks_exact_mut(n).zip(&readouts) {
+                row[last + 1..].fill(f32::NEG_INFINITY);
+            }
+            Some(Tensor::from_vec(mask, (prompts.len(), 1, 1, n), &self.dev)?)
+        } else {
+            None
+        };
+        let prompt = Prompt { two_way, padding: padding.as_ref(), ..Prompt::default() };
+        let hidden = self.step(&ids, 0, &mut cache, prompt, &readouts, false, gates)?;
         prompts
             .iter()
             .enumerate()
@@ -1427,6 +1467,15 @@ impl GemmaBackend {
                 );
             }
             for (code_index, (&last, codes)) in row.last.iter().zip(*codes).enumerate() {
+                if row.two_way && !self.cfg.text_only && row.ids.len() <= 512 && self.optimized {
+                    jobs.push((
+                        row_index,
+                        code_index,
+                        std::borrow::Cow::Borrowed(row.ids.as_slice()),
+                        codes.as_slice(),
+                    ));
+                    continue;
+                }
                 if row.two_way {
                     singles.entry(row.ids.len()).or_default().push((row_index, code_index));
                     continue;
@@ -1437,30 +1486,33 @@ impl GemmaBackend {
                     // one full copy of a potentially large state for every question.
                     singles.entry(ids.len()).or_default().push((row_index, code_index));
                 } else {
-                    jobs.push((row_index, code_index, ids, codes.as_slice()));
+                    jobs.push((row_index, code_index, std::borrow::Cow::Owned(ids), codes.as_slice()));
                 }
             }
         }
-        let mut lengths = std::collections::BTreeMap::<usize, Vec<usize>>::new();
-        for (index, (_, _, ids, _)) in jobs.iter().enumerate() {
-            lengths.entry(ids.len().div_ceil(32) * 32).or_default().push(index);
+        let mut lengths = std::collections::BTreeMap::<(bool, usize), Vec<usize>>::new();
+        for (index, (row, _, ids, _)) in jobs.iter().enumerate() {
+            let both = rows[*row].two_way;
+            let bucket = if both { 64 } else { 32 };
+            lengths.entry((both, ids.len().div_ceil(bucket) * bucket)).or_default().push(index);
         }
-        for (len, indexes) in lengths {
-            for indexes in indexes.chunks(32.min(8192 / len.max(1))) {
+        for ((two_way, len), indexes) in lengths {
+            let budget = if two_way { 2048 } else { 8192 };
+            for indexes in indexes.chunks(32.min(budget / len.max(1))) {
                 let prompts: Vec<(&[u32], &[u32])> = indexes
                     .iter()
                     .map(|index| {
                         let (_, _, ids, codes) = &jobs[*index];
-                        (ids.as_slice(), *codes)
+                        (ids.as_ref(), *codes)
                     })
                     .collect();
-                for (&index, logits) in indexes.iter().zip(self.read_batch(&prompts, gates)?) {
+                for (&index, logits) in indexes.iter().zip(self.read_batch(&prompts, two_way, gates)?) {
                     let (row, code, _, _) = &jobs[index];
                     out[*row][*code] = logits;
                 }
             }
         }
-        // Run long, bidirectional and recurrent prompts individually, in length and input order.
+        // Run long, reference and recurrent prompts individually, in length and input order.
         for indexes in singles.values() {
             for &(row, code) in indexes {
                 let prompt = rows[row];
@@ -1832,7 +1884,13 @@ impl Backend for GemmaBackend {
             "encoder_weights":"BF16", "encoder_compute":if self.precision==Precision::F32 {"F32"} else {"BF16"}});
         if let Some(limits) = self.two_way {
             description["two_way"] = json!({"max_prompt":limits.max_prompt,"max_record":limits.max_record,
-                "global_attention":"whole unpadded prompt", "sliding_attention":"causal text"});
+                "global_attention":"whole prompt excluding padding", "sliding_attention":"causal text",
+                "padding_multiple":1, "batch":if self.optimized && !self.cfg.text_only {
+                    Some(json!({"bucket_tokens":64,"max_tokens":2048,"max_prompt":512,"max_rows":32}))
+                } else {None}});
+        }
+        if self.optimized && self.two_way.is_some() && !self.cfg.text_only {
+            description["gemm"] = json!("invariant table when covered, otherwise batched cuBLAS");
         }
         if let Some(vl) = &self.weights.get().varloop {
             description["architecture"] = json!(if self.cfg.unified { "gemma4_unified_text" } else { "gemma4_text" });

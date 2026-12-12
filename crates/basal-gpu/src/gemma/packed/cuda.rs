@@ -61,26 +61,28 @@ impl Packed {
         ensure!(
             count > 0
                 && count <= u32::MAX as usize
-                && count.checked_mul(2).is_some()
+                && count.checked_mul(self.dtype.size_in_bytes()).is_some()
                 && shape.1.is_multiple_of(32)
                 && self.codes.len() == count / 2
                 && self.scales.len() == count / 16,
             "invalid CUDA U1 matrix shape {shape:?}"
         );
         let name = match self.dtype {
+            DType::F32 => "gemma_u1_f32",
             DType::BF16 => "gemma_u1_bf16",
             DType::F16 => "gemma_u1_f16",
             dtype => bail!("unsupported CUDA U1 output {dtype:?}"),
         };
         let shape = Shape::from(shape);
         let kernel = cu::func(&self.device, name, "basal_fused", cu::ptx)?;
-        // SAFETY: this allocation has count 16-bit elements. The kernel initializes every
+        // SAFETY: this allocation has count elements of the selected output type. The kernel initializes every
         // element on the owning stream before the storage becomes visible to Candle.
         let mut output = unsafe { self.device.alloc_uninit(&shape, self.dtype)? };
         let mut args = kernel.builder();
         let pairs = (count / 2) as u32;
         args.arg(&self.codes).arg(&self.scales);
         match &mut output.slice {
+            CudaStorageSlice::F32(out) => args.arg(out),
             CudaStorageSlice::BF16(out) => args.arg(out),
             CudaStorageSlice::F16(out) => args.arg(out),
             _ => bail!("invalid CUDA U1 output storage"),

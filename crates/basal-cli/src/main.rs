@@ -1469,6 +1469,12 @@ fn run() -> Result<()> {
                 c.models.iter().zip(tables).zip(manifests).zip(thinking).zip(placements).zip(batch_qualifications)
             {
                 let instances = placement.instances();
+                // Replicas must agree even when they receive different neighbours in a batch.
+                // Auto BF16 on two-way Omni can vary the GEMM and softmax reduction length.
+                let isolate = instances.len() > 1
+                    && mc.inference_mode == "auto"
+                    && manifest.two_way.is_some()
+                    && matches!(&manifest.config, basal_core::architecture::Architecture::Gemma4(cfg) if !cfg.text_only);
                 let mut replicas = Vec::with_capacity(instances.len());
                 for devices in instances {
                     let mg = GpuArgs {
@@ -1476,7 +1482,7 @@ fn run() -> Result<()> {
                         media: mc.media || g.media,
                         orders: mc.orders.clone(),
                         dtype: mc.dtype.clone(),
-                        inference_mode: mc.inference_mode.clone(),
+                        inference_mode: if isolate { "accurate".into() } else { mc.inference_mode.clone() },
                         readout: g.readout.clone(),
                         kernels: g.kernels.clone(),
                         quantization: Some(mc.quantization.clone()),
