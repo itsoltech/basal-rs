@@ -512,8 +512,12 @@ fn configuration(r: &mut Report, file: Option<PathBuf>, model_refs: &[String]) -
 
 fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
     let mut download = 0u64;
-    // checkpoint bytes of the models of each device
-    let mut resident = std::collections::BTreeMap::<usize, u64>::new();
+    // Keep checking device availability even when a model's resident size is unknown.
+    let mut resident = std::collections::BTreeMap::<usize, Option<u64>>::new();
+    let mut add_weights = |device, bytes: Option<u64>| {
+        let total = resident.entry(device).or_insert(Some(0));
+        *total = total.and_then(|n| n.checked_add(bytes?));
+    };
     let mut repos = Vec::new();
     // replica groups and layer splits (several devices) whose GPUs are compared below
     let mut groups: Vec<(String, config::Placement)> = Vec::new();
@@ -607,18 +611,27 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             bytes = quantized_bytes(r, m, model_dir.as_deref(), bytes, quantization);
         }
         match placement.split() {
-            // the checkpoint is loaded on every device of the model
             None => {
-                for devices in placement.instances() {
-                    for d in devices {
-                        *resident.entry(d).or_default() += bytes;
-                    }
+                let estimate = if cuda && quantization == basal_gpu::Quantization::None {
+                    cuda_weight_bytes(r, m, model_dir.as_deref(), bytes)
+                        .inspect_err(|e| {
+                            r.info(
+                                "models",
+                                format!("{}: GPU weight estimate unavailable ({e:#})", config::describe(m)),
+                            )
+                        })
+                        .ok()
+                } else {
+                    Some(bytes)
+                };
+                for d in placement.instances().into_iter().flatten() {
+                    add_weights(d, estimate);
                 }
             }
             // each stage holds its part of the weights
             Some(split) => {
                 for (d, b) in split_bytes(r, m, split, model_dir.as_deref(), checkpoint, bytes, quantization) {
-                    *resident.entry(d).or_default() += b;
+                    add_weights(d, Some(b));
                 }
             }
         }
@@ -697,9 +710,8 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
         if g.cap.is_some_and(|c| c < MIN_COMPUTE_CAP) {
             r.fail("models", min_cap_message(&format!("device {device} ({})", g.name)), "give the models a newer GPU");
         }
-        let Some(b) = g.memory else { continue };
-        // f16 weights take about the checkpoint size (bf16) on the GPU, plus activations and caches (q8_0 / q4_k
-        // models: their estimated weight bytes)
+        let (Some(b), Some(resident)) = (g.memory, resident) else { continue };
+        // Allow a rough margin for activations and caches.
         let need = resident as f64 * 1.1;
         if need > b as f64 {
             r.warn(
@@ -739,6 +751,40 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
         let built_in = if gpus.is_empty() { "none".to_string() } else { gpus.join(", ") };
         r.info("models", format!("GEMM tables: {}; built in for: {built_in}", crate::term::P(&gc)));
     }
+}
+
+/// For packed or host-backed models the download size cannot stand in for resident weights.
+fn cuda_weight_bytes(r: &mut Report, m: &config::ModelConfig, dir: Option<&Path>, checkpoint: u64) -> Result<u64> {
+    let host_layers = m.model_options.gemma_host_layers.unwrap_or(0);
+    let Some(dir) = dir else {
+        use crate::models::ModelId::{Cortex10Edge, Cortex10ExpertEdge, Cortex10UltraCompact, Cortex10UltraEdge};
+        let model = m.repo.as_deref().and_then(crate::models::by_repo).map(|k| k.id);
+        let packed =
+            matches!(model, Some(Cortex10Edge | Cortex10ExpertEdge | Cortex10UltraEdge | Cortex10UltraCompact));
+        anyhow::ensure!(host_layers == 0 && !packed && checkpoint > 0, "model metadata not downloaded");
+        return Ok(checkpoint);
+    };
+    if basal_core::manifest::TwoWay::load(dir)?.is_none() {
+        return Ok(checkpoint);
+    }
+    let basal_core::architecture::Architecture::Gemma4(cfg) = architecture(dir)? else {
+        return Ok(checkpoint);
+    };
+    let bytes = crate::benchmark::gemma_decoder_bytes(dir, &cfg, host_layers)?;
+    r.info(
+        "models",
+        format!(
+            "{}: CUDA decoder matrices ~{:.1} GB (excludes host weights, media, VarLoop, norms and temporary buffers)",
+            config::describe(m),
+            bytes as f64 / GB
+        ),
+    );
+    Ok(bytes)
+}
+
+fn architecture(dir: &Path) -> Result<basal_core::architecture::Architecture> {
+    let text = std::fs::read_to_string(dir.join("config.json")).context("reading config.json")?;
+    basal_core::architecture::Architecture::parse(&serde_json::from_str(&text).context("parsing config.json")?)
 }
 
 const QUANTIZATION_FIX: &str =
@@ -829,10 +875,7 @@ fn split_bytes(
             })
             .collect::<Vec<_>>()
     };
-    let cfg = dir.context("not downloaded yet").and_then(|d| {
-        let text = std::fs::read_to_string(d.join("config.json"))?;
-        basal_core::architecture::Architecture::parse(&serde_json::from_str(&text)?)
-    });
+    let cfg = dir.context("not downloaded yet").and_then(architecture);
     let Ok(cfg) = cfg else { return proportional() };
     if let basal_core::architecture::Architecture::Gemma4(gemma) = &cfg {
         if q != basal_gpu::Quantization::None {

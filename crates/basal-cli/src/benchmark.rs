@@ -304,6 +304,64 @@ fn model_files(model: &ModelArgs, g: &GpuArgs, report: &mut Value) -> Result<(Pa
     Ok((dir, checkpoint_bytes, manifest))
 }
 
+/// Lower bound for a single CUDA device. Count only persistent decoder matrices so that an
+/// Edge checkpoint's dense originals and weights kept on the host cannot veto a load.
+pub(crate) fn gemma_decoder_bytes(
+    dir: &Path,
+    cfg: &basal_core::architecture::GemmaConfig,
+    host_layers: usize,
+) -> Result<u64> {
+    #[derive(serde::Deserialize)]
+    struct Gauge {
+        u1_layers: Vec<usize>,
+    }
+
+    ensure!(host_layers <= cfg.layers.len(), "gemma_host_layers exceeds the layer count");
+    // Both Edge and Compact name the packed projections by layer. The tied embedding
+    // is always materialized densely, even when Compact stores it in U1 on disk.
+    let path = dir.join("u1a16_gauge_meta.json");
+    let packed = if cfg.text_only && path.try_exists()? {
+        let file = std::fs::File::open(path)?;
+        ensure!(file.metadata()?.len() <= 1 << 20, "U1 gauge metadata exceeds 1 MiB");
+        let gauge: Gauge = serde_json::from_reader(std::io::BufReader::new(file)).context("U1 gauge metadata")?;
+        gauge.u1_layers
+    } else {
+        Vec::new()
+    };
+
+    // GemmaConfig::validate bounds dimensions (including all 128 layers) well within u64.
+    let h = cfg.hidden as u64;
+    let ple = cfg.per_layer_input as u64 * cfg.layers.len() as u64;
+    let mut bytes = 2 * h * cfg.vocab as u64;
+    // The global PLE projection plus two per layer stay on device. Any offload moves the full PLE table.
+    bytes += 2 * h * ple * 3;
+    if host_layers == 0 {
+        bytes += 2 * ple * cfg.per_layer_vocab as u64;
+    }
+    for (i, layer) in cfg.layers.iter().enumerate() {
+        let mut heads = 2 * layer.heads as u64; // Q and O
+        if !layer.shared_kv {
+            heads += layer.kv_heads as u64 * if layer.key_equals_value { 1 } else { 2 };
+        }
+        // Host layers keep either the ordinary MLP or the routed experts in RAM.
+        // On MoE layers the shared MLP and router always stay on the GPU.
+        let mut projections = h * heads * layer.head_dim as u64;
+        if i >= host_layers || cfg.moe.is_some() {
+            projections += 3 * h * layer.intermediate as u64;
+        }
+        // 32 weights per U1 group: 16 bytes of codes and one FP16 scale.
+        bytes += if packed.contains(&i) { projections / 32 * 18 } else { projections * 2 };
+        if let Some(moe) = &cfg.moe {
+            let experts = moe.experts as u64;
+            bytes += 2 * h * experts;
+            if i >= host_layers {
+                bytes += 2 * h * experts * 3 * moe.intermediate as u64;
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 fn execute(
     model: &ModelArgs,
     g: &GpuArgs,
@@ -388,18 +446,28 @@ fn execute(
     }
     // quantization exists for Llama only: an Omni (Gemma) model is refused before the preflight
     crate::config::check_architecture(&manifest, quantization, g.layer_split.is_some())?;
-    // none: the checkpoint size, as before; q8_0 / q4_k: the same with the projections at the format's block size;
     // Intel (always none): the resident weight buffers from the validated checkpoint header
     #[cfg(all(feature = "intel", not(feature = "cuda"), not(target_os = "macos")))]
     let (weight_bytes, method) = (GpuBackend::estimated_weight_bytes(&dir, &manifest.config)?,
         "Intel: resident FP16 weight buffers estimated from the validated checkpoint header (embedding and lm_head rows are read on demand and excluded), not a measurement");
     #[cfg(not(all(feature = "intel", not(feature = "cuda"), not(target_os = "macos"))))]
-    let (weight_bytes, method) = (match &manifest.config {
-            basal_core::architecture::Architecture::Llama(c) => basal_gpu::estimated_weight_bytes(c, checkpoint_bytes, quantization)?,
-            // dense weights only (checked above)
-            basal_core::architecture::Architecture::Gemma4(_) | basal_core::architecture::Architecture::Qwen35(_) => checkpoint_bytes,
-        },
-        "estimate from format arithmetic (checkpoint size; q8_0 / q4_k: projection matrices at Q8_0 / Q4_K block size with padding), not a measurement");
+    let (weight_bytes, method) = match &manifest.config {
+        basal_core::architecture::Architecture::Gemma4(cfg)
+            if cfg!(feature = "cuda") && manifest.two_way.is_some() && g.layer_split.is_none() => {
+            let host_layers = g.model_options.gemma_host_layers.unwrap_or(0);
+            report["model"]["gemma_host_layers"] = json!(host_layers);
+            let bytes = gemma_decoder_bytes(&dir, cfg, host_layers)?;
+            (bytes, "Lower bound for CUDA decoder matrices with dense embeddings, 16-bit dense and 4.5-bit U1 projections. \
+                Excludes host weights, media, VarLoop, norms and temporary buffers.")
+        }
+        basal_core::architecture::Architecture::Llama(c) => (
+            basal_gpu::estimated_weight_bytes(c, checkpoint_bytes, quantization)?,
+            "estimate from format arithmetic (checkpoint size; q8_0 / q4_k: projection matrices at Q8_0 / Q4_K block size with padding), not a measurement",
+        ),
+        basal_core::architecture::Architecture::Gemma4(_) | basal_core::architecture::Architecture::Qwen35(_) => {
+            (checkpoint_bytes, "checkpoint size estimate")
+        }
+    };
     // The supported pair has identical tensor shapes, file sizes and load precision, with independent weights.
     let weight_bytes = weight_bytes
         .checked_mul(resident_models)
