@@ -8,6 +8,8 @@ use reqwest::{header, Method, Url};
 use serde_json::{json, Value};
 use tokio::sync::OnceCell;
 
+use crate::cascade_json;
+
 use super::cascade::{Catalog, Policy};
 use super::{ClientArgs, Failure, Requests};
 
@@ -65,7 +67,8 @@ impl Remote {
         Ok(Self { client, base, retries: args.retries, model: OnceCell::new(), catalog: OnceCell::new() })
     }
 
-    pub async fn infer(&self, requests: &Requests, mut body: Value) -> Result<Value, Failure> {
+    pub async fn infer(&self, requests: &Requests, input: cascade_json::ParsedInput) -> Result<Value, Failure> {
+        let mut body = input.value;
         // A missing model on /v1/basal selects the server's default, including on multi-model servers.
         let discover = requests.dialect == Dialect::TypeSafe && body.get("model").is_none();
         if discover {
@@ -86,12 +89,15 @@ impl Remote {
         } else {
             None
         };
+        if policy.is_some() && input.duplicate_keys {
+            return Err(Failure::message("input", cascade_json::DUPLICATE_KEY));
+        }
         if policy.is_some() && requests.value {
             return Err(Failure::message("output", "--value would discard cascade automation and abstention flags"));
         }
         let encoded = serde_json::to_vec(&body).map_err(|e| Failure::message("input", e.to_string()))?;
         let expected = policy.map(|p| p.expect_response(body));
-        let response = self.request(Method::POST, self.endpoint(path)?, Some(encoded)).await?;
+        let response = self.request(Method::POST, self.endpoint(path)?, Some(encoded), policy.is_some()).await?;
         super::cascade::verify_response(expected, &response).map_err(protocol)?;
         if !response.get("answers").is_some_and(Value::is_object) {
             return Err(Failure::message("protocol", "server response has no answers object"));
@@ -103,7 +109,7 @@ impl Remote {
         let catalog = self
             .catalog
             .get_or_try_init(|| async {
-                let models = self.request(Method::GET, self.endpoint("/v1/models")?, None).await?;
+                let models = self.request(Method::GET, self.endpoint("/v1/models")?, None, true).await?;
                 serde_json::from_value(models).context("invalid /v1/models response").map_err(protocol)
             })
             .await?;
@@ -115,7 +121,7 @@ impl Remote {
             .get_or_try_init(|| async {
                 let mut url = self.endpoint("/v1/capabilities")?;
                 url.query_pairs_mut().append_pair("model", name);
-                let capabilities = self.request(Method::GET, url, None).await?;
+                let capabilities = self.request(Method::GET, url, None, true).await?;
                 declaration.verify(&capabilities, path).map_err(protocol)
             })
             .await?;
@@ -123,7 +129,7 @@ impl Remote {
     }
 
     async fn discover_model(&self) -> Result<String, Failure> {
-        let response = self.request(Method::GET, self.endpoint("/v1/models")?, None).await?;
+        let response = self.request(Method::GET, self.endpoint("/v1/models")?, None, false).await?;
         let models = response
             .get("models")
             .and_then(Value::as_array)
@@ -146,7 +152,7 @@ impl Remote {
         self.base.join(path.trim_start_matches('/')).map_err(|e| Failure::message("configuration", e.to_string()))
     }
 
-    async fn request(&self, method: Method, url: Url, body: Option<Vec<u8>>) -> Result<Value, Failure> {
+    async fn request(&self, method: Method, url: Url, body: Option<Vec<u8>>, cascade: bool) -> Result<Value, Failure> {
         let mut request = self.client.request(method, url);
         if let Some(body) = body {
             request = request.header(header::CONTENT_TYPE, "application/json").body(body);
@@ -158,7 +164,7 @@ impl Remote {
             let Some(copy) = request.try_clone() else {
                 return Err(Failure::message("http", "request body cannot be repeated"));
             };
-            let (result, retry_after) = self.receive(copy).await;
+            let (result, retry_after) = self.receive(copy, cascade).await;
             let error = match result {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
@@ -181,7 +187,7 @@ impl Remote {
         }
     }
 
-    async fn receive(&self, request: reqwest::Request) -> (Result<Value, Failure>, Option<String>) {
+    async fn receive(&self, request: reqwest::Request, cascade: bool) -> (Result<Value, Failure>, Option<String>) {
         let mut response = match self.client.execute(request).await {
             Ok(response) => response,
             Err(error) => {
@@ -208,15 +214,15 @@ impl Remote {
                 Err(error) => return (Err(Failure::message("transport", describe(error))), retry_after),
             }
         }
-        let parsed = serde_json::from_slice(&bytes);
         let result = if status.is_success() {
-            parsed.map_err(|e| Failure::message("protocol", format!("server returned invalid JSON: {e}")))
+            cascade_json::response(&bytes, cascade)
+                .map_err(|e| Failure::message("protocol", format!("server returned invalid JSON: {e}")))
         } else {
             Err(Failure {
                 kind: "http",
                 message: format!("HTTP {}", status.as_u16()),
                 status: Some(status.as_u16()),
-                detail: parsed.ok(),
+                detail: serde_json::from_slice(&bytes).ok(),
             })
         };
         (result, retry_after)

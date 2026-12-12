@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{ready, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -20,12 +22,14 @@ use rmcp::model::{
 use rmcp::service::{NotificationContext, RequestContext, RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
-use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService, Transport};
+use rmcp::transport::{StdioReader, StreamableHttpServerConfig, StreamableHttpService, Transport};
 use rmcp::{ErrorData, RoleServer, ServerHandler, Service, ServiceExt};
 use serde_json::{json, Map, Value};
+use tokio::io::{AsyncBufRead, AsyncRead, BufReader, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+use crate::cascade_json;
 use crate::client::cascade::{Catalog, Policy};
 
 /// Matches the ordinary native HTTP body limit. Checked by the SDK before JSON parsing.
@@ -221,6 +225,7 @@ impl ServerHandler for Tools {
             return Err(ErrorData::invalid_params(format!("unknown tool: {}", request.name), None));
         };
         let result = async {
+            anyhow::ensure!(context.extensions.get::<DuplicateKeys>().is_none(), cascade_json::DUPLICATE_KEY);
             let mut args = request.arguments.unwrap_or_default();
             if name == "list_models" {
                 anyhow::ensure!(args.is_empty(), "list_models takes no arguments");
@@ -546,12 +551,12 @@ async fn remote_decide(
             retry.map(|v| format!("; Retry-After: {v}")).unwrap_or_default()
         );
     }
-    let response = serde_json::from_slice(&bytes).context("decoding basal response")?;
+    let response = cascade_json::response(&bytes, policy.is_some()).context("decoding basal response")?;
     crate::client::cascade::verify_response(expected, &response)?;
     Ok(response)
 }
 
-async fn discovery(client: &reqwest::Client, url: reqwest::Url) -> Result<Value> {
+async fn discovery(client: &reqwest::Client, url: reqwest::Url, cascade: bool) -> Result<Value> {
     let response = client
         .get(url)
         .timeout(Duration::from_secs(5))
@@ -561,7 +566,7 @@ async fn discovery(client: &reqwest::Client, url: reqwest::Url) -> Result<Value>
         .context("basal model discovery")?;
     anyhow::ensure!(response.status().is_success(), "basal model discovery returned {}", response.status());
     let bytes = response_bytes(response, 64 * 1024).await?;
-    serde_json::from_slice(&bytes).context("decoding basal model discovery")
+    cascade_json::response(&bytes, cascade).context("decoding basal model discovery")
 }
 
 async fn remote_target(
@@ -571,7 +576,7 @@ async fn remote_target(
 ) -> Result<(String, Option<Policy>)> {
     let Some(name) = model else {
         // The name is only a hint for MCP instructions. The server still selects its default.
-        let name = discovery(client, endpoint(base, ["v1", "models"])?)
+        let name = discovery(client, endpoint(base, ["v1", "models"])?, false)
             .await
             .ok()
             .and_then(|v| v["models"][0]["name"].as_str().map(str::to_owned));
@@ -580,21 +585,65 @@ async fn remote_target(
     if !name.starts_with("cascade-") {
         return Ok((name.to_owned(), None));
     }
-    let models = discovery(client, endpoint(base, ["v1", "models"])?).await?;
+    let models = discovery(client, endpoint(base, ["v1", "models"])?, true).await?;
     let catalog: Catalog = serde_json::from_value(models).context("invalid /v1/models response")?;
     let Some(declaration) = catalog.lookup(name)? else {
         return Ok((name.to_owned(), None));
     };
     let mut url = endpoint(base, ["v1", "capabilities"])?;
     url.query_pairs_mut().append_pair("model", name);
-    let policy = declaration.verify(&discovery(client, url).await?, "/v1/basal")?;
+    let policy = declaration.verify(&discovery(client, url, true).await?, "/v1/basal")?;
     Ok((name.to_owned(), Some(policy)))
+}
+
+#[derive(Clone)]
+struct DuplicateKeys;
+
+/// rmcp hands us already decoded maps, including decide_many.questions and decide.options.
+/// Pass through at most one line per read. AsyncRwTransport consumes it before reading another,
+/// so even skipped messages and cancelled reads leave the flag paired with the right call.
+/// Returning an I/O error here would close the entire session.
+enum StdioInput {
+    Plain(StdioReader),
+    Cascade { reader: BufReader<StdioReader>, line: Vec<u8>, duplicate: Arc<AtomicBool> },
+}
+
+impl AsyncRead for StdioInput {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let (reader, line, duplicate) = match self.get_mut() {
+            Self::Plain(reader) => return Pin::new(reader).poll_read(cx, buf),
+            Self::Cascade { reader, line, duplicate } => (reader, line, duplicate),
+        };
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let available = ready!(Pin::new(&mut *reader).poll_fill_buf(cx))?;
+        let chunk = &available[..available.len().min(buf.remaining())];
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let payload = newline.unwrap_or(chunk.len());
+        // Keep only payload bytes. The SDK handles oversized lines and owns the final EOF decision.
+        line.extend_from_slice(&chunk[..payload.min(MAX_BODY - line.len())]);
+        if newline.is_some() || chunk.is_empty() {
+            let json = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+            duplicate.store(basal_core::manifest::validate_unique_keys(json).is_err(), Ordering::Relaxed);
+            line.clear();
+        }
+        let n = payload + usize::from(newline.is_some());
+        buf.put_slice(&chunk[..n]);
+        Pin::new(reader).consume(n);
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// Bound SDK stdio parsing and outstanding requests, including responses blocked on stdout. This adapter uses
 /// SDK messages/codecs unchanged; the small ID map transfers admission permits to terminal write futures.
 struct BoundedStdio {
-    inner: AsyncRwTransport<RoleServer, rmcp::transport::StdioReader, rmcp::transport::StdioWriter>,
+    inner: AsyncRwTransport<RoleServer, StdioInput, rmcp::transport::StdioWriter>,
+    duplicate: Arc<AtomicBool>,
     slots: Arc<Semaphore>,
     pending: PendingStdio,
     decoding: Arc<Semaphore>,
@@ -753,6 +802,9 @@ impl Transport<RoleServer> for BoundedStdio {
                         return None;
                     }
                     request.request.extensions_mut().insert(slot.clone());
+                    if self.duplicate.load(Ordering::Relaxed) {
+                        request.request.extensions_mut().insert(DuplicateKeys);
+                    }
                     pending.insert(request.id.clone(), PendingRequest { _permit: slot, cancellation: None });
                 }
                 JsonRpcMessage::Notification(notification) => {
@@ -826,8 +878,15 @@ pub(crate) fn run(args: Args) -> Result<()> {
             pending: pending.clone(),
         };
         let (read, write) = rmcp::transport::stdio_pipes();
+        let duplicate = Arc::new(AtomicBool::new(false));
+        let read = if tools.tools.is_cascade() {
+            StdioInput::Cascade { reader: BufReader::new(read), line: Vec::new(), duplicate: duplicate.clone() }
+        } else {
+            StdioInput::Plain(read)
+        };
         let transport = BoundedStdio {
             inner: AsyncRwTransport::new(read, write).with_max_line_length(MAX_BODY),
+            duplicate,
             slots: Arc::new(Semaphore::new(STDIO_INFLIGHT)),
             pending,
             decoding: Arc::new(Semaphore::new(1)),

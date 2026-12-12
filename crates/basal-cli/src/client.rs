@@ -391,7 +391,7 @@ async fn run_remote(
             return Ok(u8::from(failed));
         }
         tokio::select! {
-            record = input.next(), if !eof && tasks.len() + ready.len() < args.jobs => {
+            record = input.next(Some(&requests)), if !eof && tasks.len() + ready.len() < args.jobs => {
                 match record? {
                     None => eof = true,
                     Some(Err(error)) => {
@@ -437,13 +437,14 @@ fn run_local(
     let dialect = requests.dialect;
     let mut failed = false;
     let mut index = 0u64;
-    while let Some(record) = runtime.block_on(input.next())? {
+    while let Some(record) = runtime.block_on(input.next(None))? {
         let (original, result) = match record {
             Err(error) => (None, Err(error)),
             Ok(value) => {
                 // Only the envelope keeps the input; otherwise its state moves into the request before model load.
                 let (original, body) = requests.build(value, output.stream);
-                let result = body.and_then(|mut body| {
+                let result = body.and_then(|parsed| {
+                    let mut body = parsed.value;
                     if dialect == Dialect::Upstream {
                         body =
                             crate::native_input::normalize_images(body).map_err(|e| Failure::message("request", e))?;

@@ -1,5 +1,7 @@
 //! Upstream /v1/basal and /v1/systemone. Normalize before admission, hashing and media processing.
 
+use std::sync::Arc;
+
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request};
 use axum::http::{header, HeaderMap, HeaderValue};
@@ -9,9 +11,10 @@ use basal_core::request::{api_usage_error, DecideError, Dialect};
 use base64::Engine;
 use serde_json::Value;
 
+use crate::cascade_json;
 use crate::native_input::{media, normalize_images};
 
-use super::{error_body, App, LargeBodyPermit};
+use super::{cascade::Registry, error_body, App, LargeBodyPermit};
 
 pub(super) fn is_multipart(headers: &HeaderMap) -> bool {
     headers.get(header::CONTENT_TYPE).is_some_and(is_multipart_type)
@@ -26,7 +29,7 @@ fn essence(s: &str) -> &str {
 }
 
 pub(super) async fn decode(
-    app: &App,
+    app: &Arc<App>,
     body: Bytes,
     headers: HeaderMap,
     form: bool,
@@ -37,12 +40,13 @@ pub(super) async fn decode(
         // Even a small multipart request can reach the blocking pool before job admission.
         // The worker retains both permits through parsing and base64 encoding on disconnect.
         let decoding = app.reserve_decoder().map_err(|error| error.response(Dialect::Upstream))?;
+        let app = Arc::clone(app);
         return tokio::task::spawn_blocking(move || {
             let _permits = (decoding, large);
             let value = if form {
-                tokio::runtime::Handle::current().block_on(multipart(body, headers))?
+                tokio::runtime::Handle::current().block_on(multipart(body, headers, app.routing.as_ref()))?
             } else {
-                read_json(&body)?
+                decode_json(&body, app.routing.as_ref())?
             };
             normalize_images(value)
         })
@@ -50,12 +54,16 @@ pub(super) async fn decode(
         .map_err(|e| error_body(Dialect::Upstream, DecideError::Internal(e.into())))?
         .map_err(invalid);
     }
-    read_json(&body).and_then(normalize_images).map_err(invalid)
+    decode_json(&body, app.routing.as_ref()).and_then(normalize_images).map_err(invalid)
+}
+
+pub(super) fn read_json(bytes: &[u8]) -> Result<Value, String> {
+    decode_json(bytes, None)
 }
 
 /// Upstream request.check_values: bound container-heavy JSON before allocating its tree. A media
 /// payload can be large but has few structural delimiters. Ignore all punctuation inside strings.
-pub(super) fn read_json(bytes: &[u8]) -> Result<Value, String> {
+fn decode_json(bytes: &[u8], routing: Option<&Registry>) -> Result<Value, String> {
     let cap = (bytes.len() / 8).max(1024 * 1024);
     if bytes.len() > cap && bytes.iter().filter(|&&b| matches!(b, b',' | b'[' | b'{')).count() > cap {
         let mut quoted = false;
@@ -77,7 +85,13 @@ pub(super) fn read_json(bytes: &[u8]) -> Result<Value, String> {
             }
         }
     }
-    serde_json::from_slice(bytes).map_err(|e| format!("the request body is not valid JSON: {e}"))
+    let invalid = |e| format!("the request body is not valid JSON: {e}");
+    let Some(routing) = routing else { return serde_json::from_slice(bytes).map_err(invalid) };
+    let input = cascade_json::ParsedInput::request(bytes, |name| routing.get(name).is_some()).map_err(invalid)?;
+    if input.duplicate_keys {
+        return Err(cascade_json::DUPLICATE_KEY.into());
+    }
+    Ok(input.value)
 }
 
 /// A field usually arrives in one slice of the buffered request. Only join chunks if split.
@@ -94,7 +108,7 @@ pub(super) async fn part_bytes(mut field: axum::extract::multipart::Field<'_>) -
     Ok(bytes.into())
 }
 
-async fn multipart(bytes: Bytes, headers: HeaderMap) -> Result<Value, String> {
+async fn multipart(bytes: Bytes, headers: HeaderMap, routing: Option<&Registry>) -> Result<Value, String> {
     // Reuse the transport's already bounded body without the extractor's separate 2 MiB default.
     let limit = bytes.len();
     let mut request = Request::new(Body::from(bytes));
@@ -133,7 +147,7 @@ async fn multipart(bytes: Bytes, headers: HeaderMap) -> Result<Value, String> {
                 {
                     return Err(r#"the "request" part is the request as JSON (Content-Type application/json)"#.into());
                 }
-                let value = read_json(&part_bytes(field).await?)?;
+                let value = decode_json(&part_bytes(field).await?, routing)?;
                 if !value.is_object() {
                     return Err(r#"the "request" part must be a JSON object"#.into());
                 }

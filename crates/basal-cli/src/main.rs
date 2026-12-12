@@ -19,6 +19,7 @@ mod batches;
 mod bench;
 mod benchmark;
 mod cascade_answer;
+mod cascade_json;
 mod choice_set;
 mod client;
 mod compare;

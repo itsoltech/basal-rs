@@ -4,11 +4,13 @@ use anyhow::{bail, ensure, Context, Result};
 use basal_core::request::Dialect;
 use serde_json::{json, Map, Value};
 
+use crate::cascade_json::ParsedInput;
+
 use super::{ClientArgs, Failure};
 
 pub(super) struct Requests {
     pub(super) dialect: Dialect,
-    template: Option<Value>,
+    template: Option<ParsedInput>,
     model: Option<String>,
     state_pointer: Option<String>,
     pub(super) value: bool,
@@ -32,6 +34,13 @@ fn criteria(values: &[String]) -> Result<Map<String, Value>> {
     Ok(map)
 }
 
+fn request_json(bytes: &[u8], model: Option<&str>) -> serde_json::Result<ParsedInput> {
+    match model {
+        Some(name) => ParsedInput::parse(bytes, name.starts_with("cascade-")),
+        None => ParsedInput::request(bytes, |name| name.starts_with("cascade-")),
+    }
+}
+
 impl Requests {
     pub fn new(args: &ClientArgs) -> Result<Self> {
         let model = match &args.model {
@@ -48,7 +57,9 @@ impl Requests {
             std::io::Read::read_to_end(&mut std::io::Read::take(file, args.max_input_bytes as u64 + 1), &mut bytes)
                 .with_context(|| format!("reading template {}", path.display()))?;
             ensure!(bytes.len() <= args.max_input_bytes, "template exceeds --max-input-bytes");
-            Some(serde_json::from_slice::<Value>(&bytes).context("parsing request template")?)
+            let template =
+                if args.local { ParsedInput::parse(&bytes, false) } else { request_json(&bytes, model.as_deref()) };
+            Some(template.context("parsing request template")?)
         } else if let Some(ask) = &args.ask {
             ensure!(!ask.trim().is_empty(), "--ask cannot be empty");
             let question = if !args.choice.is_empty() {
@@ -60,13 +71,14 @@ impl Requests {
             } else {
                 json!({"type":"noul", "instructions":ask})
             };
-            Some(json!({"questions":{"result":question}}))
+            Some(json!({"questions":{"result":question}}).into())
         } else {
             None
         };
         let dialect = if args.upstream { Dialect::Upstream } else { Dialect::TypeSafe };
         let requests = Self { dialect, template, model, state_pointer: args.state_pointer.clone(), value: args.value };
         if let Some(template) = &requests.template {
+            let template = &template.value;
             ensure!(template.is_object(), "template must be a request object containing questions");
             let mut probe = template.clone();
             probe["state"] = json!("");
@@ -84,14 +96,26 @@ impl Requests {
 
     /// The request/template name is a fallback; an explicit CLI/environment override wins.
     pub fn configured_model(&self) -> Option<&str> {
-        self.model.as_deref().or_else(|| self.template.as_ref()?.get("model")?.as_str())
+        self.model.as_deref().or_else(|| self.template.as_ref()?.value.get("model")?.as_str())
+    }
+
+    pub fn decode_json(&self, bytes: &[u8]) -> serde_json::Result<ParsedInput> {
+        if self.template.is_some() {
+            // A JSON state can contain a field named "model" unrelated to the request target.
+            ParsedInput::parse(bytes, self.configured_model().is_some_and(|name| name.starts_with("cascade-")))
+        } else {
+            request_json(bytes, self.model.as_deref())
+        }
     }
 
     /// Builds the request for one input record. With `echo` the input is returned unchanged for the output envelope
     /// and the request gets a copy; without it the input is consumed and its state moves into the request.
-    pub fn build(&self, mut input: Value, echo: bool) -> (Option<Value>, Result<Value, Failure>) {
-        let body = self.body(&mut input, echo);
-        (echo.then_some(input), body)
+    pub fn build(&self, mut input: ParsedInput, echo: bool) -> (Option<Value>, Result<ParsedInput, Failure>) {
+        let body = self.body(&mut input.value, echo).map(|value| ParsedInput {
+            value,
+            duplicate_keys: input.duplicate_keys || self.template.as_ref().is_some_and(|t| t.duplicate_keys),
+        });
+        (echo.then_some(input.value), body)
     }
 
     fn body(&self, input: &mut Value, echo: bool) -> Result<Value, Failure> {
@@ -104,7 +128,7 @@ impl Requests {
                         .ok_or_else(|| Failure::message("input", format!("missing state at {pointer:?}")))?,
                     None => input,
                 };
-                let mut body = template.clone();
+                let mut body = template.value.clone();
                 body["state"] = extract(state);
                 body
             }

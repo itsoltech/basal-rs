@@ -4,7 +4,9 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
-use super::{Failure, InputFormat, RETAINED_BUFFER};
+use crate::cascade_json::ParsedInput;
+
+use super::{Failure, InputFormat, Requests, RETAINED_BUFFER};
 
 /// Each `fill_buf` on stdin or a file is a round trip to Tokio's blocking pool; 64 KiB keeps large records to few trips.
 const READ_BUFFER: usize = 64 * 1024;
@@ -37,7 +39,7 @@ impl Input {
     }
 
     /// Only `fill_buf` awaits; the state is updated synchronously after it, so cancelling this future loses no data.
-    pub async fn next(&mut self) -> Result<Option<Result<Value, Failure>>> {
+    pub async fn next(&mut self, remote: Option<&Requests>) -> Result<Option<Result<ParsedInput, Failure>>> {
         while !self.finished {
             let available = self.reader.fill_buf().await.context("reading client input")?;
             let eof = available.is_empty();
@@ -54,10 +56,10 @@ impl Input {
                 None
             } else if complete && self.buffer.is_empty() {
                 // The whole record is in the reader buffer: decode it in place, without an intermediate copy.
-                decode(self.format, &available[..payload])
+                decode(self.format, &available[..payload], remote)
             } else {
                 self.buffer.extend_from_slice(&available[..payload]);
-                complete.then(|| decode(self.format, &self.buffer)).flatten()
+                complete.then(|| decode(self.format, &self.buffer, remote)).flatten()
             };
             self.reader.consume(count);
             self.finished = eof;
@@ -81,7 +83,7 @@ impl Input {
 }
 
 /// `None` is a blank stream line, which is skipped.
-fn decode(format: InputFormat, bytes: &[u8]) -> Option<Result<Value, Failure>> {
+fn decode(format: InputFormat, bytes: &[u8], remote: Option<&Requests>) -> Option<Result<ParsedInput, Failure>> {
     if format.stream() && bytes.iter().all(u8::is_ascii_whitespace) {
         return None;
     }
@@ -89,11 +91,13 @@ fn decode(format: InputFormat, bytes: &[u8]) -> Option<Result<Value, Failure>> {
         InputFormat::Text | InputFormat::Lines => {
             let bytes = if format == InputFormat::Lines { bytes.strip_suffix(b"\r").unwrap_or(bytes) } else { bytes };
             std::str::from_utf8(bytes)
-                .map(|s| Value::String(s.to_owned()))
+                .map(|s| Value::String(s.to_owned()).into())
                 .map_err(|e| Failure::message("input", e.to_string()))
         }
-        InputFormat::Json | InputFormat::Jsonl => {
-            serde_json::from_slice(bytes).map_err(|e| Failure::message("input", e.to_string()))
+        InputFormat::Json | InputFormat::Jsonl => match remote {
+            Some(requests) => requests.decode_json(bytes),
+            None => ParsedInput::parse(bytes, false),
         }
+        .map_err(|e| Failure::message("input", e.to_string())),
     })
 }

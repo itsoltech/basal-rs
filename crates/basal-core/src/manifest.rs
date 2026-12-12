@@ -144,6 +144,13 @@ pub(crate) fn read_json(path: &Path) -> Result<Value> {
 /// serde_json::Value overwrites repeated object keys. Check them before interpreting calibration and rules
 /// files, including arbitrary metadata nested in arrays. Leave decoding of arbitrary-precision numbers to Value.
 pub(crate) fn read_distinct(bytes: &[u8]) -> Result<Value> {
+    validate_unique_keys(bytes)?;
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+/// Check the original JSON for repeated object keys at any depth, without building a value tree.
+/// The error includes the repeated key, which may contain private data in an external request.
+pub fn validate_unique_keys(bytes: &[u8]) -> serde_json::Result<()> {
     use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 
     struct Distinct;
@@ -194,8 +201,7 @@ pub(crate) fn read_distinct(bytes: &[u8]) -> Result<Value> {
         }
     }
 
-    serde_json::from_slice::<Distinct>(bytes)?;
-    Ok(serde_json::from_slice(bytes)?)
+    serde_json::from_slice::<Distinct>(bytes).map(|_| ())
 }
 
 fn usize_of(cfg: &Value, key: &str) -> Result<usize> {
