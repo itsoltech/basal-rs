@@ -158,8 +158,7 @@ type Reply = (std::result::Result<Value, DecideError>, Option<Timing>);
 
 /// Keep queued or running work and its allocations bounded even after a client disconnects.
 struct JobPermits {
-    #[expect(dead_code, reason = "The job slot is held until the last worker drops these permits")]
-    job: OwnedSemaphorePermit,
+    _job: OwnedSemaphorePermit,
     media: Option<OwnedSemaphorePermit>,
     large: Option<LargeBodyPermit>,
 }
@@ -946,7 +945,7 @@ impl BodyLimits {
         } else {
             None
         };
-        Ok(JobPermits { job, media, large })
+        Ok(JobPermits { _job: job, media, large })
     }
 }
 

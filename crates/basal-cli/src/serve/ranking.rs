@@ -77,7 +77,8 @@ pub(super) async fn execute(
     let window = (app.max_inflight / 2).clamp(1, 16);
     let mut pending = FuturesUnordered::new();
     let mut bytes = 0;
-    loop {
+    // A completed session must not wait for another rank slot while retaining the large-body permit.
+    while !session.is_finished() {
         while pending.len() < window && bytes < 4 * 1024 * 1024 {
             // work() copies the state. Reserve first, but never wait with unpolled submissions
             // holding the permits that other sessions (or this one) need to make progress.
@@ -96,7 +97,7 @@ pub(super) async fn execute(
             let Some((part, body, size)) = work else { break };
             bytes += size;
             let child = JobPermits {
-                job,
+                _job: job,
                 large: permits.large.clone(),
                 media: if matches!(part, Part::Ordinary) { permits.media.take() } else { None },
             };

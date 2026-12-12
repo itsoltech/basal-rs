@@ -407,8 +407,13 @@ impl Session {
         self.failed = false;
     }
 
+    /// True once every subrequest has settled and no further submission is needed.
+    pub fn is_finished(&self) -> bool {
+        self.pending == 0 && self.ranks.is_empty() && self.other.is_none()
+    }
+
     pub fn finish(mut self) -> Result<Value, DecideError> {
-        if self.pending != 0 || !self.ranks.is_empty() || self.other.is_some() {
+        if !self.is_finished() {
             return Err(anyhow::anyhow!("rank session is incomplete").into());
         }
         let mut ordered = Map::with_capacity(self.order.len());
