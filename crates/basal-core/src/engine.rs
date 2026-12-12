@@ -598,13 +598,7 @@ impl<B: Backend> Engine<B> {
                     }
                     idx.sort_by_key(|&i| first[prepared[i].item.state.as_str()]);
                     (!idx.is_empty()).then(|| {
-                        let rows: Vec<(Vec<usize>, Packed)> = tree_rows(
-                            &idx.iter().map(|&i| prepared[i].clone()).collect::<Vec<_>>(),
-                            self.tree_max_tokens,
-                        )
-                        .into_iter()
-                        .map(|(r, p)| (r.into_iter().map(|j| idx[j]).collect(), p))
-                        .collect();
+                        let rows = tree_rows(prepared, &idx, self.tree_max_tokens);
                         // consecutive rows up to `forward_max_tokens` per forward
                         let mut calls: Vec<Vec<(Vec<usize>, Packed)>> = vec![];
                         let mut used = 0;
@@ -1058,11 +1052,17 @@ impl<B: Backend> Engine<B> {
             return Ok(results);
         }
         let mut offs = Vec::with_capacity(plans.len());
-        let mut all = Vec::new();
-        for p in plans {
-            offs.push(all.len());
-            all.extend(p.prepared.iter().cloned());
-        }
+        let all = if let [plan] = plans {
+            offs.push(0);
+            std::borrow::Cow::Borrowed(plan.prepared.as_slice())
+        } else {
+            let mut items = Vec::new();
+            for p in plans {
+                offs.push(items.len());
+                items.extend(p.prepared.iter().cloned());
+            }
+            std::borrow::Cow::Owned(items)
+        };
         let policy = plans.first().and_then(|p| p.early_exit.as_deref());
         // Empty plans can share an offset. Only the identity of the owning request matters for two-way reading.
         let request_of = |i| offs.partition_point(|&off| off <= i);
@@ -1640,9 +1640,9 @@ impl<B: Backend> Engine<B> {
     }
 }
 
-/// Greedy shared-prefix rows in question order, each about `max_tokens` long at most (a single longer question gets
+/// Greedy shared-prefix rows in the given `order`, each about `max_tokens` long at most (a single longer question gets
 /// its own row; [`TrieSize`] ignores the trie depth limit).
-fn tree_rows(prepared: &[Prepared], max_tokens: usize) -> Vec<(Vec<usize>, Packed)> {
+fn tree_rows(prepared: &[Prepared], order: &[usize], max_tokens: usize) -> Vec<(Vec<usize>, Packed)> {
     let row = |idx: &[usize]| -> Packed {
         let prompts: Vec<_> = idx.iter().flat_map(|&i| &prepared[i].orders).map(|o| o.input_ids.as_slice()).collect();
         let mut p = pack_slices(&prompts);
@@ -1652,8 +1652,8 @@ fn tree_rows(prepared: &[Prepared], max_tokens: usize) -> Vec<(Vec<usize>, Packe
     let mut rows = Vec::new();
     let mut cur: Vec<usize> = Vec::new();
     let mut size = TrieSize::default();
-    for (i, q) in prepared.iter().enumerate() {
-        let prompts = q.prompts();
+    for &i in order {
+        let prompts = prepared[i].prompts();
         if !cur.is_empty() && size.tokens + size.growth(&prompts) > max_tokens {
             let r = row(&cur);
             rows.push((std::mem::take(&mut cur), r));

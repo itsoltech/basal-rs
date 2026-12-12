@@ -177,13 +177,25 @@ pub fn two_way_rows(prompts: &[&[u32]], limits: &TwoWay) -> Vec<bool> {
 }
 
 impl TrieSize {
-    /// Tokens that `prompts` (in this order) would add.
+    /// Number of new trie edges, independent of insertion order.
     pub fn growth(&self, prompts: &[&[u32]]) -> usize {
+        // In lexicographic order the predecessor has the longest shared prefix among
+        // earlier prompts. For small groups a direct scan avoids sorting and allocating.
+        let use_neighbors = prompts.len() >= 8;
+        let mut sorted;
+        let prompts = if use_neighbors {
+            sorted = prompts.to_vec();
+            sorted.sort_unstable();
+            sorted.as_slice()
+        } else {
+            prompts
+        };
         let mut n = 0;
         for (i, &p) in prompts.iter().enumerate() {
             let below = self.set.range::<[u32], _>((Unbounded, Excluded(p))).next_back().map_or(0, |s| common(s, p));
             let above = self.set.range::<[u32], _>((Included(p), Unbounded)).next().map_or(0, |s| common(s, p));
-            let earlier = prompts[..i].iter().map(|s| common(s, p)).max().unwrap_or(0);
+            let start = if use_neighbors { i.saturating_sub(1) } else { 0 };
+            let earlier = prompts[start..i].iter().map(|s| common(s, p)).max().unwrap_or(0);
             n += p.len() - below.max(above).max(earlier);
         }
         n

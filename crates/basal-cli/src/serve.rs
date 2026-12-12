@@ -163,7 +163,14 @@ struct JobPermits {
     large: Option<LargeBodyPermit>,
 }
 
+enum Submission {
+    Direct(Queued),
+    Rank { small: bool },
+}
+
 struct Job {
+    /// A bounded screening or choice step eligible for one more FIFO pickup.
+    small_rank: bool,
     body: Value,
     dialect: Dialect,
     arrived: Instant,
@@ -293,10 +300,24 @@ impl Route {
         dialect: Dialect,
         arrived: Instant,
         permits: JobPermits,
-        queued: Option<Queued>,
+        source: Submission,
     ) -> Result<Reply, DispatchError> {
+        let (queued, small_rank) = match source {
+            Submission::Direct(slot) => (Some(slot), false),
+            Submission::Rank { small } => (None, small),
+        };
         let (reply, rx) = oneshot::channel();
-        let job = Job { body, dialect, arrived, reply, load: None, online_demand: None, queued, _permits: permits };
+        let job = Job {
+            small_rank,
+            body,
+            dialect,
+            arrived,
+            reply,
+            load: None,
+            online_demand: None,
+            queued,
+            _permits: permits,
+        };
         if !self.send(job) {
             return Err(DispatchError::Stopped);
         }
@@ -427,10 +448,11 @@ pub enum Schedule {
     Hrrn,
 }
 
-/// A planned waiting request: its prompts' packed tokens (the estimate of its compute).
+/// A planned request awaiting batch admission.
 struct Waiting {
     job: Job,
     plan: RequestPlan,
+    /// Standalone packed tokens, unused (zero) for FIFO without a long lane.
     tokens: usize,
 }
 
@@ -569,11 +591,14 @@ fn scheduler<B: Backend>(
         crate::models::SchedulingPolicy::Immediate => None,
     };
     let mut last_batch = 1;
+    let mut deferred = None;
     loop {
         let mut arrived: Vec<Job> = Vec::new();
         let wait_start = Instant::now();
         let had_backlog = !lane.waiting.is_empty();
-        if lane.waiting.is_empty() {
+        if let Some(job) = deferred.take() {
+            arrived.push(job);
+        } else if lane.waiting.is_empty() {
             match rx.blocking_recv() {
                 Some(j) => arrived.push(j),
                 None => return,
@@ -598,7 +623,24 @@ fn scheduler<B: Backend>(
                 }
             }
         }
-        for job in arrived {
+        // Poll lazily after planning the initial jobs. More small rank steps may now be
+        // ready, even from other sessions. Never wait or pass an unrelated FIFO request.
+        const RANK_EXTRA_JOBS: usize = 8;
+        let extend_rank = !had_backlog
+            && lane.schedule == Schedule::Fifo
+            && coalesce.is_none()
+            && arrived.iter().all(|job| job.small_rank);
+        let limit = if extend_rank { RANK_EXTRA_JOBS } else { 0 };
+        let extra = (0..limit).map_while(|_| {
+            let job = rx.try_recv().ok()?;
+            if job.small_rank {
+                Some(job)
+            } else {
+                deferred = Some(job);
+                None
+            }
+        });
+        for job in arrived.into_iter().chain(extra) {
             if job.reply.is_closed() {
                 continue;
             }
@@ -613,7 +655,13 @@ fn scheduler<B: Backend>(
             }
             match planned {
                 Ok(plan) => {
-                    let tokens = TrieSize::default().plan_growth(&plan).max(1);
+                    // FIFO admission counts shared tokens in Lane::take. Only HRRN and
+                    // the long-lane cutoff need a standalone size for this request.
+                    let tokens = if lane.schedule == Schedule::Hrrn || long.is_some() {
+                        TrieSize::default().plan_growth(&plan).max(1)
+                    } else {
+                        0
+                    };
                     let w = Waiting { job, plan, tokens };
                     match &long {
                         Some((tx, limit)) if w.tokens > *limit => {
@@ -1012,7 +1060,7 @@ async fn dispatch(
         drop(queued);
         (ranking::execute(&app, route, body, settings, permits, request_sha256.as_ref()).await?, None)
     } else {
-        route.request(body, dialect, arrived, permits, Some(queued)).await?
+        route.request(body, dialect, arrived, permits, Submission::Direct(queued)).await?
     };
     // Rank records its individual readings under the original sampling decision.
     let result = match (result, &app.decisions, request_sha256) {
