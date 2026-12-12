@@ -5,10 +5,10 @@
 //! One thread owns the GPU engine; HTTP handlers (tokio) send jobs to it over a channel. The scheduler plans arriving
 //! requests (validation errors are answered at once), orders the waiting ones (`--schedule`: highest response ratio
 //! next by default, or arrival order) and admits the first one and every other waiting request that fits
-//! `max_batch_tokens` packed tokens. Idle requests start immediately; after a concurrent validated Omni Max batch a bounded
-//! 10 ms collection window coalesces returning clients. They run
-//! together with `Engine::run_plans`: the questions of all admitted requests share the forwards of each round (the
-//! budget counts a state shared by several requests once). A request larger than the budget runs alone; requests
+//! `max_batch_tokens` packed tokens. Idle requests start immediately. Selected Omni profiles briefly collect
+//! returning clients after concurrent batches. `Engine::run_plans` executes the admitted requests together in
+//! each round. The budget counts shared prefixes once on causal models and full prompt lengths on two-way models.
+//! A request larger than the budget runs alone. Requests
 //! whose client disconnected while waiting are dropped. More than `max_inflight` waiting or running requests are
 //! refused with 529 and `Retry-After: 1` (the TypeSafe API's status when it is overloaded).
 //!

@@ -386,7 +386,7 @@ static GEMMA_TWO_WAY: Profile = gemma(
     DispatchRule::GemmaTwoWayV1,
     GEMM_ANY_V1,
     SchedulingPolicy::CoalesceReturning {
-        window: Duration::from_millis(1),
+        window: Duration::from_millis(3),
         idle: Duration::from_millis(50),
         requires: PlanFeature::BatchedGemma,
     },
