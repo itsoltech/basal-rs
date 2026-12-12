@@ -22,7 +22,9 @@ Mini i sprawdzenie interfejsów wykonaliśmy na RTX 4060.
 | Remek/basal-2.0-mini | `cb81b32ce89b0b87e62fcdad28f0435e25c953f3` |
 
 W archiwum `cortex/binaries.sha256` identyfikuje pięć lokalnych binariów.
-Zmiany GPU nie są częścią PR z routingiem.
+Rewizje eksperymentalne pozostają lokalne. Archiwum pozwala sprawdzić
+wyniki, lecz nie zawiera kodu ani binariów tych wariantów. Samo publiczne
+repozytorium nie wystarcza do ponownego zbudowania eksperymentów.
 
 | Nazwa | Rewizja Rust | Zmiana |
 |---|---|---|
@@ -327,7 +329,10 @@ potwierdzono sumę archiwum oraz 79/79 sum w każdej kopii.
 
 W katalogu głównym repozytorium z `basal` w PATH wykonaj poniższe polecenia.
 Pobierają dane do nowego katalogu. Kopia anonimowa pozwoliła odtworzyć
-bajtowo trzy wyniki doboru progów i wynik losowania grup.
+bajtowo trzy wyniki doboru progów i wynik losowania grup. Do porównania
+bajtowego użyj CPythona 3.14.8, jak w pomiarze. Inne wersje mogą różnić
+się ostatnimi cyframi sum w `paired.json`, zwłaszcza przed zmianą algorytmu
+`sum()` w CPythonie 3.12.
 
 ```bash
 set -eu
