@@ -4,6 +4,7 @@ import type {
   ScoreAnswer, SelectionResult, ToolAnswer, ToolDefinition,
 } from './index.js';
 import { rankFields, validateRank, type RankAnswer, type RankCandidates, type RankOptions } from './rank.js';
+import { requiresRawDecision } from './routing.js';
 
 /** Required result metadata on the typed path; missing spans become an empty array. */
 export type TypedChoiceAnswer<K extends string = string> = ChoiceAnswer<K> & {evidence: EvidenceSpan[]};
@@ -132,10 +133,15 @@ export abstract class QuestionSpec<A extends Answer = Answer, G extends Gate = G
     this.wire = structuredClone({...fields, ...conditions(options), type:kind, instructions:text(instructions,'instructions')});
   }
   toJSON(): Question { return structuredClone(this.wire); }
-  /** Validate and retrieve an answer, or null if ask_if skipped it. */
+  /** Validate and retrieve a physical model or Python router answer, or null if ask_if skipped it. */
   // NoInfer keeps the surrounding QuestionSet from widening an unconditional answer to include null.
   read(response: DecisionResponse, id: string): MaybeSkipped<A, NoInfer<G>> {
     const answer = response.answers?.[id];
+    // A physical model with the same prefix can report abstain for max_error.
+    if (requiresRawDecision(response, id) || (answer && Object.hasOwn(answer, 'abstain')
+        && this.wire.max_error === undefined && response.model?.startsWith('cascade-'))) {
+      throw new TypeError('Native or unknown cascade results require raw decision access');
+    }
     if (answer === null && this.wire.ask_if !== undefined) return null as MaybeSkipped<A, G>;
     if (!answer || answer.type === undefined || answer.type !== this.wire.type) {
       throw new TypeError('Basal returned a missing or mismatched answer');

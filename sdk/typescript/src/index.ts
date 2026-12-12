@@ -8,6 +8,7 @@ import {
 import { Batches, Files } from "./resources.js";
 import type { RankAnswer, RankCandidates, RankOptions } from "./rank.js";
 import { mediaForm } from "./media.js";
+import { requiresRawDecision } from "./routing.js";
 
 export * from "./questions.js";
 export { image, audio } from "./media.js";
@@ -93,6 +94,8 @@ export interface QuestionTrace {
   probabilities?: Record<string, number> | null;
   chosen?: JsonScalar | JsonScalar[];
   threshold?: number | null;
+  /** Threshold applied by the answering level of a native review cascade. */
+  routing_threshold?: number;
 }
 export interface QuestionError {
   type?: never;
@@ -118,6 +121,10 @@ export interface AnswerAdditions {
   meta?: Record<string, JsonValue>;
   review?: boolean;
   trace?: QuestionTrace;
+  /** Routing origin. The Python router can also use an LLM fallback. */
+  answered_by?: "first" | "escalated" | "fallback";
+  model?: string;
+  level?: number;
 }
 // JSON object keys are strings even when list criteria contain numbers, booleans or null.
 type NumberMap<K extends JsonScalar> = Record<K extends string ? K : string, number>;
@@ -128,6 +135,9 @@ interface PlainAnswer<K extends JsonScalar = string> extends BaseAnswer<K> {
   answer_set?: K[];
   coverage_note?: string;
   abstain?: boolean;
+  /** Only true together with abstain === false permits automation after checking the cascade. */
+  automated?: boolean;
+  routing_reason?: string;
   /** Explanation when no certificate applies. */
   max_error?: string;
 }
@@ -165,7 +175,13 @@ export interface ActAnswer<K extends JsonScalar = JsonScalar, A extends JsonScal
   max_error?: string;
   deferred?: boolean;
 }
-export type Answer = ChoiceAnswer | NoulAnswer | ScoreAnswer | MultiAnswer | ActAnswer | ToolAnswer | RankAnswer;
+/** Python router fallback when the external model supplies no log probabilities. */
+export interface UnscoredFallback extends Omit<ChoiceAnswer, "probabilities" | "confidence"> {
+  answered_by: "fallback";
+  probabilities: null;
+  confidence: null;
+}
+export type Answer = ChoiceAnswer | UnscoredFallback | NoulAnswer | ScoreAnswer | MultiAnswer | ActAnswer | ToolAnswer | RankAnswer;
 export type QuestionResult = Answer | QuestionError | null;
 export interface Usage {
   input_tokens: number;
@@ -181,17 +197,48 @@ export interface Usage {
   think_questions?: number;
   reasoning_tokens?: number;
   requests?: number;
+  cascade_calls?: number;
   errors?: string[];
   skipped?: string[];
 }
+/** Python router 3.0.5. A single escalation threshold is a number. */
+export interface UpstreamCascade {
+  version?: never;
+  below: number | number[];
+  escalated: string[];
+}
+/** Native v1 review policy. Check the version and signature before using any answer. */
+export interface ReviewCascade {
+  version: 1;
+  policy: "review";
+  signature_sha256: string;
+  below: number[];
+  review_below: number;
+  escalated: string[];
+  human: string[];
+  steps?: Record<string, JsonValue>[];
+}
+export type Cascade = UpstreamCascade | ReviewCascade;
 export interface DecisionResponse {
+  /** Physical model name or the selected cascade alias. */
   model: string;
   answers: Record<string, QuestionResult>;
   usage: Usage;
   trace?: Record<string, QuestionTrace>;
+  cascade?: Cascade;
+}
+export interface CascadeRouter extends Record<string, JsonValue> {
+  version: 1;
+  policy: "review";
+  levels: number;
+  available: boolean;
+  signature_sha256: string;
+  deadline_ms: number;
+  max_questions: 64;
 }
 export interface Capabilities {
   version: string;
+  engine_version?: string;
   model: string;
   mode: string;
   endpoints: string[];
@@ -226,9 +273,22 @@ export interface Capabilities {
     [field: string]: unknown;
   };
   state_cache?: { budget_bytes: number; disk: { budget_bytes: number } | null } | null;
+  /** Use isCascadeRouter for native v1 review capabilities in mode "cascade". */
   router?: Record<string, JsonValue>;
   [field: string]: unknown;
 }
+
+/** Check the v1 router fields. The caller must still check the alias, mode, availability and pinned signature. */
+export function isCascadeRouter(router: Capabilities["router"]): router is CascadeRouter {
+  if (!router || typeof router !== "object" || Array.isArray(router)) return false;
+  const { levels, deadline_ms, signature_sha256 } = router;
+  return router.version === 1 && router.policy === "review" && router.max_questions === 64
+    && typeof router.available === "boolean"
+    && typeof levels === "number" && Number.isInteger(levels) && levels >= 2 && levels <= 4
+    && typeof deadline_ms === "number" && Number.isInteger(deadline_ms) && deadline_ms >= 1 && deadline_ms <= 600_000
+    && typeof signature_sha256 === "string" && /^[0-9a-f]{64}$/i.test(signature_sha256);
+}
+
 export interface ModelMetadata {
   name: string;
   description?: string;
@@ -255,7 +315,13 @@ export interface ModelMetadata {
   varloop_contrast_omega?: number | null;
   varloop_options?: Record<string, JsonValue> | null;
 }
-export interface ModelsResponse { models: ModelMetadata[] }
+export interface CascadeMetadata {
+  name: string;
+  routes: string[];
+  available: boolean;
+  signature_sha256: string;
+}
+export interface ModelsResponse { models: ModelMetadata[]; cascades?: CascadeMetadata[] }
 
 /** Web Fetch input accepted by browsers and server runtimes. */
 export type RequestInput = string | URL | Request;
@@ -473,7 +539,9 @@ export class BasalClient {
     }
   }
 
+  /** Raw response. For an alias, verify the cascade identity and automation flags before using any value. */
   decide(request: OnlineDecisionRequest, signal?: AbortSignal): Promise<DecisionResponse>;
+  /** Typed reads support physical models and the Python router. Use decide(request) for native aliases. */
   decide<const Q extends QuestionSet, E extends ErrorMode = "request">(
     state: JsonValue, questions: Q, options?: DecisionOptions<E>,
   ): Promise<TypedDecisionResponse<Q, E>>;
@@ -488,7 +556,19 @@ export class BasalClient {
     const questions = {...questionsOrSignal as QuestionSet};
     const { files, ...fields } = options;
     const request = buildRequest(state as JsonValue, questions, fields);
+    // Older servers can ignore the model. A physical model can also share the alias prefix.
+    const possibleAlias = request.model?.startsWith("cascade-");
+    if (possibleAlias) {
+      const { models, cascades } = await this.models(fields.signal);
+      const physical = Array.isArray(models) && models.some(model => model?.name === request.model);
+      const absentFromAliases = cascades === undefined || (Array.isArray(cascades)
+        && cascades.every(alias => typeof alias?.name === "string" && alias.name !== request.model));
+      if (!physical || !absentFromAliases) {
+        throw new TypeError("Typed calls require a physical model, use decide(request) for cascades");
+      }
+    }
     const response = await this.sendDecision(request, fields.signal, files);
+    if (possibleAlias && response.model !== request.model) throw new BasalProtocolError("Unexpected physical model");
     const parsed = new Map<string, QuestionResult>();
     try {
       if (typeof response.model !== "string" || !response.model || !response.usage || Array.isArray(response.usage)
@@ -501,6 +581,7 @@ export class BasalClient {
         }
       }
       if (response.trace !== undefined) validateTrace(response.trace);
+      if (requiresRawDecision(response)) throw new TypeError("Native or unknown cascade results require raw decision access");
       for (const [id, question] of Object.entries(questions)) {
         const raw = response.answers[id];
         const result = request.errors === "per_question" && isQuestionError(raw) ? raw : question.read(response, id);

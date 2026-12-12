@@ -26,6 +26,8 @@ use serde_json::{json, Map, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+use crate::client::cascade::{Catalog, Policy};
+
 /// Matches the ordinary native HTTP body limit. Checked by the SDK before JSON parsing.
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const STDIO_INFLIGHT: usize = 4;
@@ -40,7 +42,7 @@ pub(crate) enum Switch {
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// Running basal server; /v1/basal and /v1/models are appended to its path. No query or fragment
+    /// Running basal server; API endpoints are appended to its path. No query or fragment
     #[arg(long, default_value = "http://127.0.0.1:8000")]
     url: String,
     /// Finite positive seconds per HTTP decision request
@@ -52,7 +54,7 @@ pub(crate) struct Args {
     /// Explicit API key (prefer the environment to keep it out of process arguments)
     #[arg(long)]
     api_key: Option<String>,
-    /// Model id to use on a server with several models
+    /// Model id or review cascade alias (cascades cannot be used with --tree)
     #[arg(long)]
     model: Option<String>,
     /// Expose navigate and read_page over this local basal navigate tree
@@ -78,7 +80,7 @@ fn positive_timeout(value: &str) -> std::result::Result<Duration, String> {
 #[derive(Clone)]
 enum Backend {
     Embedded(crate::serve::McpDispatch),
-    Remote { client: reqwest::Client, url: reqwest::Url },
+    Remote { client: reqwest::Client, url: reqwest::Url, policy: Option<Policy> },
 }
 
 #[derive(Clone)]
@@ -105,12 +107,16 @@ impl Decision<'_> {
         }
         match self.backend {
             Backend::Embedded(dispatch) => dispatch.decide(body, self.context).await,
-            Backend::Remote { client, url } => remote_decide(client, url, body).await,
+            Backend::Remote { client, url, policy } => remote_decide(client, url, body, policy.as_ref()).await,
         }
     }
 }
 
 impl Tools {
+    fn is_cascade(&self) -> bool {
+        matches!(&self.backend, Backend::Remote { policy: Some(_), .. })
+    }
+
     fn names(&self) -> impl Iterator<Item = &'static str> {
         ["decide", "decide_many"]
             .into_iter()
@@ -121,9 +127,17 @@ impl Tools {
 
 impl ServerHandler for Tools {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("basal", env!("CARGO_PKG_VERSION")))
-            .with_instructions(format!(
+        let config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("basal", env!("CARGO_PKG_VERSION")));
+        if self.is_cascade() {
+            return config.with_instructions(format!(
+                "basal ({}) is a review cascade for independent choice, noul and score questions. \
+                 Act only on successful answers with automated=true and abstain=false. \
+                 An abstention is a proposal for a human reviewer. No review task has been created.",
+                self.model_name
+            ));
+        }
+        config.with_instructions(format!(
                 "basal ({}) answers typed questions about a state, returning calibrated \
                  probabilities. With native thinking enabled it may generate bounded reasoning before a second \
                  decision readout; thinking is off by default. Use it for routing, yes/no checks, scores and label sets. \
@@ -194,7 +208,7 @@ impl ServerHandler for Tools {
                 &[],
                 multi,
             ),
-            _ => decision_tool(name == "decide_many", multi),
+            _ => decision_tool(name == "decide_many", multi, self.is_cascade()),
         })
     }
 
@@ -243,6 +257,11 @@ impl ServerHandler for Tools {
             };
             let mut result = Map::new();
             result.insert("model".into(), model);
+            if self.is_cascade() {
+                let physical = answer.remove("model").context("missing cascade answer model")?;
+                answer.insert("answered_model".into(), physical);
+                answer.insert("cascade".into(), response.remove("cascade").context("missing cascade summary")?);
+            }
             result.append(&mut answer);
             Ok::<_, anyhow::Error>(Value::Object(result))
         };
@@ -260,7 +279,7 @@ impl ServerHandler for Tools {
     }
 }
 
-fn decision_tool(many: bool, multi: bool) -> Tool {
+fn decision_tool(many: bool, multi: bool, cascade: bool) -> Tool {
     let mut properties = Map::new();
     properties.insert(
         "state".into(),
@@ -330,6 +349,25 @@ fn decision_tool(many: bool, multi: bool) -> Tool {
             "description": "Prompt language; default Polish if state/question has Polish diacritics, otherwise English."
         }),
     );
+    if cascade {
+        let description = if many {
+            properties.remove("media");
+            properties.remove("detail");
+            properties["questions"]["description"] =
+                "Independent choice, noul or score questions. No gates, evidence, decision rules or risk limits."
+                    .into();
+            properties["questions"]["maxProperties"] = 64.into();
+            "Return the full review cascade response. Check each answer's automated and abstain flags."
+        } else {
+            properties["type"]["enum"] = json!(["choice", "noul", "score"]);
+            properties["type"]["description"] = "One option, probability of yes, or ordered level.".into();
+            properties["options"]["description"] =
+                "Choice keys or descriptions, score levels in order, or optional true and false meanings for noul."
+                    .into();
+            "Return a decision with model (alias), answered_model, cascade, automated and abstain."
+        };
+        return tool(name, description, Value::Object(properties), &required, multi);
+    }
     properties.insert(
         "think".into(),
         json!({"enum":["off","auto","force"],
@@ -475,9 +513,14 @@ fn endpoint(base: &reqwest::Url, path: [&str; 2]) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-async fn remote_decide(client: &reqwest::Client, url: &reqwest::Url, body: Value) -> Result<Value> {
+async fn remote_decide(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    body: Value,
+    policy: Option<&Policy>,
+) -> Result<Value> {
     let bytes = serde_json::to_vec(&body)?;
-    drop(body);
+    let expected = policy.map(|p| p.expect_response(body));
     let response = client
         .post(url.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -503,14 +546,49 @@ async fn remote_decide(client: &reqwest::Client, url: &reqwest::Url, body: Value
             retry.map(|v| format!("; Retry-After: {v}")).unwrap_or_default()
         );
     }
-    serde_json::from_slice(&bytes).context("decoding basal response")
+    let response = serde_json::from_slice(&bytes).context("decoding basal response")?;
+    crate::client::cascade::verify_response(expected, &response)?;
+    Ok(response)
 }
 
-async fn model_name(client: &reqwest::Client, url: &reqwest::Url) -> Option<String> {
-    let response = client.get(url.clone()).timeout(Duration::from_secs(5)).send().await.ok()?;
-    let bytes = response_bytes(response.error_for_status().ok()?, 64 * 1024).await.ok()?;
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
-    value["models"][0]["name"].as_str().map(str::to_owned)
+async fn discovery(client: &reqwest::Client, url: reqwest::Url) -> Result<Value> {
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("basal model discovery")?;
+    anyhow::ensure!(response.status().is_success(), "basal model discovery returned {}", response.status());
+    let bytes = response_bytes(response, 64 * 1024).await?;
+    serde_json::from_slice(&bytes).context("decoding basal model discovery")
+}
+
+async fn remote_target(
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    model: Option<&str>,
+) -> Result<(String, Option<Policy>)> {
+    let Some(name) = model else {
+        // The name is only a hint for MCP instructions. The server still selects its default.
+        let name = discovery(client, endpoint(base, ["v1", "models"])?)
+            .await
+            .ok()
+            .and_then(|v| v["models"][0]["name"].as_str().map(str::to_owned));
+        return Ok((name.unwrap_or_else(|| "basal".into()), None));
+    };
+    if !name.starts_with("cascade-") {
+        return Ok((name.to_owned(), None));
+    }
+    let models = discovery(client, endpoint(base, ["v1", "models"])?).await?;
+    let catalog: Catalog = serde_json::from_value(models).context("invalid /v1/models response")?;
+    let Some(declaration) = catalog.lookup(name)? else {
+        return Ok((name.to_owned(), None));
+    };
+    let mut url = endpoint(base, ["v1", "capabilities"])?;
+    url.query_pairs_mut().append_pair("model", name);
+    let policy = declaration.verify(&discovery(client, url).await?, "/v1/basal")?;
+    Ok((name.to_owned(), Some(policy)))
 }
 
 /// Bound SDK stdio parsing and outstanding requests, including responses blocked on stdout. This adapter uses
@@ -710,7 +788,6 @@ pub(crate) fn run(args: Args) -> Result<()> {
     }
     let navigation = NavigationArgs { mcp_tree: args.tree, mcp_navigate: args.navigate }.load()?;
     let decide = endpoint(&url, ["v1", "basal"])?;
-    let models = endpoint(&url, ["v1", "models"])?;
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let result = runtime.block_on(async move {
         let stop = CancellationToken::new();
@@ -732,18 +809,15 @@ pub(crate) fn run(args: Args) -> Result<()> {
             .timeout(args.timeout)
             .build()
             .context("basal HTTP client")?;
-        let name = if let Some(model) = &args.model {
-            model.clone()
-        } else {
-            tokio::select! {
-                name = model_name(&client, &models) => name.unwrap_or_else(|| "basal".into()),
-                _ = crate::serve::shutdown_signal() => return Ok(()),
-            }
+        let (name, policy) = tokio::select! {
+            result = remote_target(&client, &url, args.model.as_deref()) => result?,
+            _ = crate::serve::shutdown_signal() => return Ok(()),
         };
+        anyhow::ensure!(policy.is_none() || navigation.is_none(), "a review cascade cannot be used with --tree");
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let tools = StdioTools {
             tools: Tools {
-                backend: Backend::Remote { client, url: decide },
+                backend: Backend::Remote { client, url: decide, policy },
                 model_name: name,
                 models: Arc::from([]),
                 fixed_model: args.model,

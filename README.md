@@ -120,7 +120,7 @@ curl --fail-with-body http://127.0.0.1:8000/v1/basal -H 'Content-Type: applicati
 
 [Cztery SDK](docs/SDK.md#api-305) obsługują natywne decyzje, odczyt możliwości
 modelu, przesyłanie plików oraz Batch/Files API. Wersje źródłowe dla
-[OpenAPI 0.5.0](contracts/basal/openapi.json) to **0.8.0** dla
+[OpenAPI 0.6.0](contracts/basal/openapi.json) to **0.8.0** dla
 [Pythona](sdk/python/README.md), [TypeScriptu/JavaScriptu](sdk/typescript/README.md)
 i [C#](sdk/csharp/README.md) oraz **0.9.0** dla [Rusta](sdk/rust/README.md).
 Wydania w rejestrach mogą pojawić się później.
@@ -983,6 +983,7 @@ payloady własnej aplikacji. Scenariusze, dane i pola JSON:
 - [Instalacja](docs/INSTALL.md): Homebrew, skrypt, `basal doctor` / `setup` / `init` / `update`, ścieżki plików.
 - [Architektura](docs/ARCHITECTURE.md): potok żądania, pakowanie, kernele, harmonogram serwera.
 - [Modele Basal 3.0, Omni 2.0 i Cortex](docs/UPSTREAM_3.0.md) oraz [wejścia multimedialne](docs/OMNI.md).
+- [Routing natywny i kaskady modeli](docs/ROUTING.md) z przekazaniem niepewnych decyzji do oceny człowieka.
 - [Zgodność API](docs/SYSTEM_ONE.md) i [migracja starszych integracji](docs/TASKS.md).
 - [Thinking](docs/THINKING.md) i [early-exit](docs/EARLY_EXIT.md).
 - [OpenAI Decisions API](docs/OPENAI_DECISIONS.md): `POST /v1/decisions` dla SDK OpenAI, mapowanie pytań, obrazy, błędy.

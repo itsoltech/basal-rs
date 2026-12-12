@@ -454,13 +454,14 @@ pub fn parse_request_for_format(
     dialect: Dialect,
     fmt: PromptFormat,
 ) -> Result<ParsedRequest, DecideError> {
-    parse_selected(body, dialect, fmt, &mut Map::new(), false)
+    parse_selected(body, dialect, fmt, fmt.max_options(), &mut Map::new(), false)
 }
 
 pub(crate) fn parse_selected(
     body: &Value,
     dialect: Dialect,
     fmt: PromptFormat,
+    max_options: usize,
     errors: &mut Map<String, Value>,
     per_question: bool,
 ) -> Result<ParsedRequest, DecideError> {
@@ -561,7 +562,7 @@ pub(crate) fn parse_selected(
                 }
                 _ => match dialect {
                     Dialect::TypeSafe => question(name, q, &state, fmt.max_options(), force_lang),
-                    Dialect::Upstream => question_upstream(name, q, &state, fmt.max_options(), force_lang),
+                    Dialect::Upstream => question_upstream(name, q, &state, max_options, force_lang),
                 },
             };
             match built {

@@ -152,6 +152,41 @@ za przekierowaniami. Wysyła natywne żądania do `/v1/basal`, niezależnie od `
 `--mcp on` na zdalnym serwerze. Nie ładuje wag, nie uruchamia serwera i nie
 deleguje wykonania do binarki CUDA ani procesu sidecar.
 
+### Kaskada w stdio
+
+Na serwerze z włączonym routingiem możesz jawnie wybrać alias kaskady.
+
+```sh
+basal mcp --url http://127.0.0.1:8000 --model cascade-zgloszenia-v1
+```
+
+Dla nazw z prefiksem `cascade-` most odróżnia modele fizyczne od aliasów
+na podstawie `/v1/models`. Przy starcie potwierdza alias, tryb, wersję,
+politykę i skrót w `/v1/capabilities?model=…`. Brak potwierdzenia lub
+połączenie aliasu z `--tree` uniemożliwia uruchomienie mostu. Zwykłe
+nazwy podane przez `--model` nie wymagają dodatkowych żądań. Wbudowany
+endpoint HTTP `/mcp` i jego `list_models` obsługują wyłącznie modele fizyczne.
+
+Profil `review` v1 przyjmuje do 64 niezależnych pytań `choice`, `noul`
+lub `score` bez mediów. Oba narzędzia sprawdzają tożsamość kaskady,
+skrót polityki i kompletność wyniku przy każdym wywołaniu. Niespójność daje
+`isError=true`, także po odpowiedzi HTTP 200. W stdio nadal obowiązuje limit
+2 MiB na odpowiedź API. Jeśli wynik go przekroczy, zmniejsz liczbę pytań
+lub wyłącz `trace`.
+
+- `decide_many` zachowuje pełną odpowiedź z aliasem w `model`, obiektem
+  `cascade` i nazwami modeli fizycznych w poszczególnych odpowiedziach.
+- `decide` zwraca alias w `model`, nazwę modelu fizycznego w `answered_model`,
+  obiekt `cascade` i pola odpowiedzi, w tym `level`, `answered_by`, `automated`
+  i `abstain`.
+
+Automatyczne działanie wymaga poprawnej odpowiedzi na pytanie oraz
+`automated: true` i `abstain: false`. Przy `abstain: true` wynik jest
+propozycją do oceny przez człowieka. Aplikacja organizuje tę ocenę.
+Pole `review: true` oznacza losową kontrolę decyzji automatycznej.
+
+### Wybór domyślny i zamykanie
+
 Bez `--model` most próbuje odczytać `/v1/models` z limitem 5 sekund.
 W razie błędu używa nazwy `basal`.
 Pierwsza nazwa modelu służy tylko instrukcjom MCP i nie zmienia żądania ani

@@ -141,7 +141,7 @@ pub enum ThinkMode {
 /// Decision routing/preprocessing options.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DecisionOptions<'a> {
-    /// Exact model name, or server default.
+    /// Exact physical model name or server default. Use [`crate::Client::decide_request`] for cascades.
     pub model: Option<&'a str>,
     /// Handle validation failures at request or question level.
     pub errors: Option<ErrorMode>,
@@ -341,6 +341,7 @@ macro_rules! kind {
         impl AnswerKind for $name {
             type Output<'a> = $view<'a>;
             fn parse($answer: &Answer) -> Result<Self::Output<'_>, Error> {
+                $answer.reject_routed()?;
                 if !matches!($answer.kind, QuestionType::$variant) || $answer.probabilities.is_empty() {
                     return Err(Error::InvalidResponse("mismatched answer type"));
                 }
@@ -896,10 +897,17 @@ impl Questions {
         schema: S,
         errors: Option<ErrorMode>,
     ) -> Result<TypedDecisionResponse<S>, Error> {
+        raw.reject_cascade()?;
         for (id, entry) in &self.entries {
             let outcome = raw.answers.get(id).ok_or(Error::InvalidResponse("missing answer"))?;
             match outcome {
-                AnswerOutcome::Answered(answer) => entry.validate(answer)?,
+                AnswerOutcome::Answered(answer) => {
+                    // A physical model with the same prefix can report abstain for max_error.
+                    if answer.abstain.is_some() && entry.data.max_error.is_none() && raw.model.starts_with("cascade-") {
+                        return Err(Error::InvalidResponse("unexpected cascade abstention flag"));
+                    }
+                    entry.validate(answer)?;
+                }
                 AnswerOutcome::Skipped if entry.data.ask_if.is_some() => (),
                 AnswerOutcome::Error(_) if errors == Some(ErrorMode::PerQuestion) => (),
                 _ => return Err(Error::InvalidResponse("unexpected skipped or failed question")),
@@ -969,6 +977,7 @@ impl AnswerSchema for DynamicSchema {
     type Answers<'a> = IndexMap<&'a str, AnswerResult<'a>>;
 
     fn parse<'a>(&self, raw: &'a DecisionResponse, questions: &'a Questions) -> Result<Self::Answers<'a>, Error> {
+        raw.reject_cascade()?;
         questions
             .entries
             .keys()
@@ -1152,6 +1161,7 @@ macro_rules! questions {
                     raw: &'a $crate::DecisionResponse,
                     _: &'a $crate::Questions,
                 ) -> ::std::result::Result<Self::Answers<'a>, $crate::Error> {
+                    raw.reject_cascade()?;
                     ::std::result::Result::Ok(self::Answers {
                         $($field: {
                             let id = ::std::stringify!($field);

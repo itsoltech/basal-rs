@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Native Basal HTTP API for basal-rs SDKs",
-    "version": "0.5.0",
-    "description": "Canonical native basal-rs HTTP API, aligned with upstream 3.0.5. The /v1/systemone alias applies only in the upstream dialect. Model limits are available from /v1/capabilities. Criterion order matters. Evidence offsets count Unicode code points. The contract, engine and SDK packages are versioned independently.",
+    "version": "0.6.0",
+    "description": "Native basal-rs HTTP API, aligned with upstream 3.0.5. Named review cascades are a basal-rs extension. The /v1/systemone alias applies only in the upstream dialect. Model limits are available from /v1/capabilities. Criterion order matters. Evidence offsets count Unicode code points. The contract, engine and SDK packages are versioned independently.",
     "license": {
       "name": "Apache-2.0"
     }
@@ -18,6 +18,7 @@
       "post": {
         "operationId": "decide",
         "summary": "Evaluate named questions over one shared state",
+        "description": "For an exact alias from GET /v1/models cascades, check capabilities before sending. Apply CascadeRequest to the JSON body and require CascadeResponse on HTTP 200. A physical model name or an omitted model keeps the ordinary decision contract.",
         "requestBody": {
           "required": true,
           "content": {
@@ -39,7 +40,7 @@
                 },
                 "required": ["request"],
                 "additionalProperties": false,
-                "description": "Exactly one JSON request part. Repeat the media part for each file. Files follow inline media in part order, up to 8 items in total. Requires a model with the corresponding media enabled."
+                "description": "Physical models only. Exactly one JSON request part. Repeat the media part for each file. Files follow inline media in part order, up to 8 items in total. Requires a model with the corresponding media enabled."
               },
               "encoding": {
                 "request": {"contentType": "application/json"},
@@ -50,7 +51,7 @@
         },
         "responses": {
           "200": {
-            "description": "Native answers keyed by question name. A skipped answer is null. Per-question errors are returned in this same map.",
+            "description": "Native answers keyed by question name. A skipped answer is null. Per-question errors are returned in this same map. For a cascade, verify the alias, policy version, signature and complete answer set. Only successful answers with automated=true and abstain=false may be automated. A proposal marked abstain=true is for human review by the caller. Single-batch timing headers are omitted for cascades.",
             "content": {
               "application/json": {
                 "schema": {
@@ -59,6 +60,7 @@
               }
             },
             "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
               "x-basal-queue-ms": {
                 "schema": {
                   "type": "string"
@@ -77,7 +79,8 @@
             }
           },
           "422": {
-            "description": "Malformed JSON, validation/usage error, unknown model or unsupported capability.",
+            "description": "Malformed JSON, validation/usage error, unknown model or unsupported capability. Cascade profile violations and exceeding the 8 MiB result budget fail the whole request even in per_question mode. A decision_rule on a cascade returns decision_rules_code=unsupported_routing.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
             "content": {
               "application/json": {
                 "schema": {
@@ -89,24 +92,38 @@
             }
           },
           "503": {
-            "description": "OVERLOADED when the in-flight request limit is reached, OUT_OF_MEMORY on a recognized memory failure.",
+            "description": "OVERLOADED on an admission limit, OUT_OF_MEMORY on a recognized memory failure, ROUTE_UNAVAILABLE if a required cascade level has no available replica before submission or the server is closing admission. No partial decision is returned.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error",
-                  "properties": {"code": {"enum": ["OVERLOADED", "OUT_OF_MEMORY"]}}
+                  "properties": {"code": {"enum": ["OVERLOADED", "OUT_OF_MEMORY", "ROUTE_UNAVAILABLE"]}}
                 }
               }
             },
             "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
               "Retry-After": {
-                "description": "Present on overload. SDKs expose the raw value and do not automatically retry.",
+                "description": "Present on overload. Retrying submits the full request again.",
                 "schema": {"type": "string", "example": "1"}
               }
             }
           },
+          "504": {
+            "description": "A cascade level or the entire cascade exceeded its time budget. No earlier or partial decision is returned.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error",
+                  "properties": {"code": {"const": "ROUTE_TIMEOUT"}}
+                }
+              }
+            }
+          },
           "500": {
-            "description": "Internal execution error or stopped inference worker.",
+            "description": "Internal execution error, stopped inference worker, inconsistent cascade result or decision log failure.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
             "content": {
               "application/json": {
                 "schema": {
@@ -125,10 +142,10 @@
     "/v1/models": {
       "get": {
         "operationId": "models",
-        "summary": "Discover exact served model names",
+        "summary": "Discover physical models and optional cascade aliases",
         "responses": {
           "200": {
-            "description": "Model metadata.",
+            "description": "The models array lists physical models in server order. Configured cascades are listed separately.",
             "content": {
               "application/json": {
                 "schema": {
@@ -144,13 +161,14 @@
       "post": {
         "operationId": "decideUpstream",
         "summary": "Alias of /v1/basal only when systemone_dialect is upstream",
-        "description": "The default TypeSafe dialect has a separate contract and multipart format.",
+        "description": "In the upstream dialect, the same JSON-only CascadeRequest and CascadeResponse profiles apply to configured cascade aliases. The default TypeSafe dialect has a separate contract and multipart format and does not select cascades.",
         "requestBody": {"$ref": "#/paths/~1v1~1basal/post/requestBody"},
         "responses": {
           "200": {"$ref": "#/paths/~1v1~1basal/post/responses/200"},
           "422": {"$ref": "#/paths/~1v1~1basal/post/responses/422"},
           "500": {"$ref": "#/paths/~1v1~1basal/post/responses/500"},
           "503": {"$ref": "#/paths/~1v1~1basal/post/responses/503"},
+          "504": {"$ref": "#/paths/~1v1~1basal/post/responses/504"},
           "413": {"$ref": "#/paths/~1v1~1basal/post/responses/413"}
         }
       }
@@ -158,19 +176,19 @@
     "/v1/capabilities": {
       "get": {
         "operationId": "capabilities",
-        "summary": "Discover supported inputs and limits of a served model",
+        "summary": "Discover supported inputs and limits of a physical model or cascade",
         "parameters": [
           {
             "name": "model",
             "in": "query",
             "required": false,
             "schema": {"type": "string"},
-            "description": "Exact served name from /v1/models. Omit for the default model."
+            "description": "Exact models[].name or cascades[].name from /v1/models. Omit for the default physical model."
           }
         ],
         "responses": {
           "200": {
-            "description": "Capabilities of the selected model and server.",
+            "description": "A cascade reports its alias as model, mode=cascade and router metadata. Check the advertised endpoint, version, policy and expected signature before using an alias. Availability is a snapshot.",
             "content": {
               "application/json": {
                 "schema": {"$ref": "#/components/schemas/Capabilities"}
@@ -195,6 +213,12 @@
     }
   },
   "components": {
+    "headers": {
+      "RequestId": {
+        "description": "Request correlation ID. Reusing an ID does not deduplicate requests.",
+        "schema": {"type": "string"}
+      }
+    },
     "schemas": {
       "JsonScalar": {
         "type": ["string", "number", "boolean", "null"],
@@ -505,7 +529,7 @@
           },
           "model": {
             "type": "string",
-            "description": "basal-rs routing extension. Omitted: server default. The original upstream server ignores this field."
+            "description": "Exact physical model name or configured cascade alias. Omission selects the default physical model. Use discovery to distinguish the two targets, even for names starting with cascade-. The original upstream server ignores this field."
           },
           "think": {
             "type": "string",
@@ -561,6 +585,31 @@
         ],
         "additionalProperties": true,
         "not": {"required": ["facts"]}
+      },
+      "CascadeRequest": {
+        "description": "JSON profile of DecisionRequest for a model listed in /v1/models cascades. Alias membership depends on the deployment. Supply 1 to 64 independent text questions over one shared state, at most 2 MiB of raw JSON. Keep the original question and option order. Unsupported fields reject the entire request, including in per_question mode.",
+        "allOf": [{"$ref": "#/components/schemas/DecisionRequest"}],
+        "type": "object",
+        "propertyNames": {"enum": ["model", "state", "questions", "id", "group", "lang", "trace", "errors"]},
+        "properties": {
+          "model": {"$ref": "#/components/schemas/CascadeName"},
+          "id": {"type": ["string", "integer", "null"], "description": "Request identifier for the decision log."},
+          "group": {"type": ["string", "integer", "null"], "description": "Group of related requests for the decision log."},
+          "state": {"type": ["string", "object", "array"]},
+          "questions": {
+            "type": "object",
+            "maxProperties": 64,
+            "additionalProperties": {
+              "type": "object",
+              "propertyNames": {"enum": ["type", "instructions", "criteria", "levels", "option_keys", "evidence"]},
+              "properties": {
+                "type": {"enum": ["choice", "noul", "score"], "default": "choice"},
+                "evidence": {"const": false}
+              }
+            }
+          }
+        },
+        "required": ["model"]
       },
       "EvidenceSpan": {
         "type": "object",
@@ -640,6 +689,12 @@
             "type": "integer",
             "minimum": 0,
             "description": "Number of internal requests when ranking."
+          },
+          "cascade_calls": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4,
+            "description": "Levels actually called. Token counts and second_order_branches sum work across levels. questions and branches describe the first plan. longest_prompt_tokens is the maximum across levels."
           }
         },
         "required": [
@@ -737,12 +792,61 @@
             "items": {
               "$ref": "#/components/schemas/ModelMetadata"
             }
+          },
+          "cascades": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {"$ref": "#/components/schemas/CascadeName"},
+                "routes": {"$ref": "#/components/schemas/CascadeRoutes"},
+                "available": {"type": "boolean"},
+                "signature_sha256": {"$ref": "#/components/schemas/CascadeSignature"}
+              },
+              "required": ["name", "routes", "available", "signature_sha256"]
+            }
           }
         },
         "required": [
           "models"
         ],
         "additionalProperties": true
+      },
+      "CascadeName": {
+        "type": "string",
+        "pattern": "^cascade-[a-z0-9][a-z0-9_-]{0,54}$",
+        "description": "Select by exact name from /v1/models cascades. The pattern alone cannot identify a deployed alias."
+      },
+      "CascadeRoutes": {
+        "type": "array",
+        "items": {"type": "string", "enum": ["/v1/basal", "/v1/systemone"]},
+        "minItems": 1,
+        "uniqueItems": true,
+        "description": "Native decision paths accepting this alias. /v1/systemone requires the upstream dialect."
+      },
+      "CascadeSignature": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$",
+        "description": "SHA-256 of the deployed policy including ordered models, thresholds and limits. Match against the expected configuration in discovery and in every response. This digest does not certify decision quality."
+      },
+      "CascadeRouter": {
+        "type": "object",
+        "properties": {
+          "version": {"const": 1},
+          "policy": {"const": "review"},
+          "levels": {"type": "integer", "minimum": 2, "maximum": 4},
+          "available": {"type": "boolean", "description": "All required models have an available replica. A request still needs admission."},
+          "signature_sha256": {"$ref": "#/components/schemas/CascadeSignature"},
+          "deadline_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 600000,
+            "description": "Overall processing budget starting after receipt of the body and before JSON decoding."
+          },
+          "max_questions": {"const": 64}
+        },
+        "required": ["version", "policy", "levels", "available", "signature_sha256", "deadline_ms", "max_questions"]
       },
       "Error": {
         "type": "object",
@@ -1226,7 +1330,8 @@
         "type": "object",
         "properties": {
           "model": {
-            "type": "string"
+            "type": "string",
+            "description": "Physical model name for direct requests. For cascades this must equal the requested alias."
           },
           "answers": {
             "type": "object",
@@ -1244,6 +1349,10 @@
           "trace": {
             "type": "object",
             "additionalProperties": {"$ref": "#/components/schemas/QuestionTrace"}
+          },
+          "cascade": {
+            "$ref": "#/components/schemas/CascadeSummary",
+            "description": "Required when the request selected a cascade. Reject a missing, mismatched or incomplete envelope before acting on any answer."
           }
         },
         "required": [
@@ -1251,7 +1360,134 @@
           "answers",
           "usage"
         ],
-        "additionalProperties": true
+        "additionalProperties": true,
+        "dependentSchemas": {
+          "cascade": {
+            "properties": {
+              "model": {"$ref": "#/components/schemas/CascadeName"},
+              "answers": {
+                "minProperties": 1,
+                "maxProperties": 64,
+                "additionalProperties": {
+                  "oneOf": [
+                    {"$ref": "#/components/schemas/CascadeAnswer"},
+                    {
+                      "$ref": "#/components/schemas/QuestionError",
+                      "propertyNames": {"enum": ["error", "code", "detail", "decision_rules_code"]}
+                    }
+                  ]
+                }
+              },
+              "usage": {
+                "required": ["cascade_calls", "questions", "branches", "longest_prompt_tokens", "latency_ms"],
+                "properties": {"lane": false, "requests": false, "skipped": false}
+              }
+            },
+            "if": {"required": ["trace"]},
+            "then": {"properties": {"cascade": {"required": ["steps"]}}}
+          }
+        }
+      },
+      "CascadeResponse": {
+        "description": "Use for an explicitly selected alias. Also verify the requested alias, expected version and signature, all question IDs, and consistency of the escalated and human lists with the answers.",
+        "allOf": [{"$ref": "#/components/schemas/DecisionResponse"}],
+        "type": "object",
+        "required": ["cascade"]
+      },
+      "CascadeAnswer": {
+        "type": "object",
+        "allOf": [{"$ref": "#/components/schemas/Answer"}],
+        "description": "Complete answer from the selected physical model. Only automated=true together with abstain=false permits automated use after verifying the envelope. review=true independently marks an automated answer for audit.",
+        "properties": {
+          "type": {"enum": ["choice", "noul", "score"]},
+          "model": {"type": "string", "description": "Physical model that produced this answer."},
+          "level": {"type": "integer", "minimum": 1, "maximum": 4},
+          "answered_by": {"enum": ["first", "escalated"]},
+          "probabilities": {
+            "type": "object",
+            "minProperties": 2,
+            "maxProperties": 255,
+            "additionalProperties": {"type": "number", "minimum": 0, "maximum": 1}
+          },
+          "automated": {"type": "boolean"},
+          "abstain": {"type": "boolean"},
+          "routing_reason": {
+            "type": "string",
+            "enum": ["below_review_threshold", "model_abstained"],
+            "description": "The last model fell short of the review threshold or refused automation."
+          },
+          "error": false,
+          "code": false
+        },
+        "required": ["model", "level", "answered_by", "automated", "abstain"],
+        "if": {"properties": {"level": {"const": 1}}},
+        "then": {"properties": {"answered_by": {"const": "first"}}},
+        "else": {"properties": {"answered_by": {"const": "escalated"}}},
+        "oneOf": [
+          {"properties": {"automated": {"const": true}, "abstain": {"const": false}, "routing_reason": false}},
+          {
+            "properties": {"automated": {"const": false}, "abstain": {"const": true}, "level": {"minimum": 2}, "review": false},
+            "required": ["routing_reason"]
+          }
+        ]
+      },
+      "CascadeThreshold": {
+        "type": "number",
+        "exclusiveMinimum": 0,
+        "maximum": 1
+      },
+      "CascadeSummary": {
+        "type": "object",
+        "description": "Policy and final disposition. Both ID lists are unique and in request order. They exclude question errors. The caller manages any human review queue.",
+        "properties": {
+          "version": {"const": 1},
+          "policy": {"const": "review"},
+          "signature_sha256": {"$ref": "#/components/schemas/CascadeSignature"},
+          "below": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/CascadeThreshold"},
+            "minItems": 1,
+            "maxItems": 3,
+            "description": "One threshold per non-final level, in order. Escalate when max(probabilities) is strictly below the threshold or the model refuses automation."
+          },
+          "review_below": {
+            "$ref": "#/components/schemas/CascadeThreshold",
+            "description": "The last level abstains when max(probabilities) is strictly below this threshold or the model refuses automation."
+          },
+          "escalated": {
+            "type": "array",
+            "items": {"type": "string"},
+            "uniqueItems": true,
+            "maxItems": 64,
+            "description": "Questions answered after the first level, including proposals for human review."
+          },
+          "human": {
+            "type": "array",
+            "items": {"type": "string"},
+            "uniqueItems": true,
+            "maxItems": 64,
+            "description": "Escalated questions with abstain=true. The answer values are proposals only."
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 4,
+            "description": "With trace=true, one entry per level called. The top-level trace describes only the final answer per question.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "level": {"type": "integer", "minimum": 1, "maximum": 4},
+                "model": {"type": "string"},
+                "questions": {"type": "integer", "minimum": 1, "maximum": 64},
+                "lane": {"type": "string", "enum": ["main", "long"]},
+                "queue_ms": {"type": ["number", "null"], "minimum": 0},
+                "compute_ms": {"type": ["number", "null"], "minimum": 0}
+              },
+              "required": ["level", "model", "questions", "lane", "queue_ms", "compute_ms"]
+            }
+          }
+        },
+        "required": ["version", "policy", "signature_sha256", "below", "review_below", "escalated", "human"]
       },
       "MediaInput": {
         "type": "object",
@@ -1574,7 +1810,11 @@
             "type": ["string", "array", "number", "boolean", "null"],
             "items": {"$ref": "#/components/schemas/JsonScalar"}
           },
-          "threshold": {"type": ["number", "null"]}
+          "threshold": {"type": ["number", "null"]},
+          "routing_threshold": {
+            "$ref": "#/components/schemas/CascadeThreshold",
+            "description": "Threshold of the level producing this cascade answer. The separate threshold field is for a decision rule."
+          }
         },
         "required": ["action", "reason"]
       },
@@ -1582,8 +1822,10 @@
         "type": "object",
         "properties": {
           "version": {"type": "string"},
+          "engine_version": {"type": "string"},
           "model": {"type": "string"},
           "mode": {"type": "string"},
+          "router": {"$ref": "#/components/schemas/CascadeRouter"},
           "endpoints": {
             "type": "array",
             "items": {"type": "string"}
@@ -1668,11 +1910,15 @@
             "properties": {
               "max_branches": {"type": "integer", "minimum": 0},
               "max_body_bytes": {"type": "integer", "minimum": 0},
+              "max_response_bytes": {"type": "integer", "minimum": 0},
               "max_prompt_bytes": {"type": "integer", "minimum": 0},
               "max_requests": {"type": "integer", "minimum": 0},
               "request_timeout_s": {"type": ["number", "null"]},
               "rank_max_candidates": {"type": "integer", "minimum": 0},
-              "context_tokens": {"type": ["integer", "null"]},
+              "context_tokens": {
+                "type": ["integer", "null"],
+                "description": "For a cascade, the smallest context limit. Each model tokenizes independently."
+              },
               "max_depth": {"type": "integer", "minimum": 0},
               "decisions_max_questions": {"type": "integer", "minimum": 0},
               "response_cache": {
@@ -1707,7 +1953,38 @@
           "options",
           "request",
           "limits"
-        ]
+        ],
+        "if": {"properties": {"mode": {"const": "cascade"}}},
+        "then": {
+          "required": ["router", "engine_version"],
+          "properties": {
+            "model": {"$ref": "#/components/schemas/CascadeName"},
+            "endpoints": {"$ref": "#/components/schemas/CascadeRoutes"},
+            "question_types": {"items": {"enum": ["choice", "noul", "score"]}},
+            "decisions_question_types": {"maxItems": 0},
+            "request": {
+              "properties": {
+                "media": {"maxItems": 0},
+                "detail": {"maxItems": 0},
+                "media_upload": {"maxItems": 0},
+                "think": {"maxItems": 0},
+                "early_exit": {"maxItems": 0},
+                "evidence": {"const": false},
+                "coverage": {"maxItems": 0},
+                "max_error": {"maxItems": 0}
+              }
+            },
+            "limits": {
+              "properties": {
+                "max_body_bytes": {"const": 2097152},
+                "max_response_bytes": {"const": 8388608},
+                "rank_max_candidates": {"const": 0},
+                "response_cache": {"type": "null"}
+              },
+              "required": ["max_body_bytes", "max_response_bytes", "response_cache"]
+            }
+          }
+        }
       }
     }
   }

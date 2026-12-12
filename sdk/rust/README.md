@@ -125,6 +125,90 @@ and an omitted field is `None`. A sampled answer may also have `answer.raw.revie
 Use `response.review(id)` for the same marker by key. The native response exposes
 `trace` separately from `answers`.
 
+### Native review cascades (v1)
+
+Use `client.decide_request` for a cascade alias. `client.models().await?.cascades()`
+lists aliases separately from physical models. Typed calls check `/v1/models` for an
+explicit `cascade-` name and allow it only if it identifies a physical model.
+Typed views reject native review results, including incomplete policies with
+native markers. `AnswerOutcome::required` can only check the answer's own
+markers. Match `AnswerOutcome::Answered` to inspect the raw candidate and
+verify the full response. The routing fields remain in the DTOs' `extra` maps.
+
+The Python 3.0.5 router remains compatible with typed reads when the answer
+satisfies the usual field checks. Its `cascade` contains just `below` (a
+number or an array) and `escalated`. It can also set `answered_by`, `level`
+and `model`. An LLM fallback with `answered_by: "fallback"` and null
+probabilities cannot be decoded into an `Answer`.
+
+An older server can ignore `model`. Check capabilities before sending the state,
+then verify every response against the policy SHA-256 pinned in your deployment.
+This example expects one independent question and an illustrative Mini → Max
+policy with thresholds 0.92 and 0.90. It returns a probability only for an
+automatic decision. On `Ok(None)` the application must arrange human review.
+
+```rust,no_run
+use basal_client::{AnswerOutcome, Client, DecisionRequest, Error, Question, QuestionType};
+use serde_json::json;
+
+async fn refund_probability(client: &Client, state: &str, pinned: &str) -> Result<Option<f64>, Error> {
+    let alias = "cascade-refunds-v1";
+    let invalid = || Error::InvalidResponse("unexpected cascade policy or result");
+    let caps = client.capabilities(Some(alias)).await?;
+    let router = caps.router.as_ref().ok_or_else(invalid)?;
+    if pinned.len() != 64 || !pinned.bytes().all(|b| b.is_ascii_hexdigit())
+        || caps.model != alias || caps.mode.as_deref() != Some("cascade")
+        || router["version"] != 1 || router["policy"] != "review" || router["levels"] != 2
+        || router["available"] != true || router["signature_sha256"] != pinned
+    {
+        return Err(invalid());
+    }
+
+    let mut request = DecisionRequest::new(state);
+    request.model = Some(alias.into());
+    request.insert_question("refund", &Question::new(QuestionType::Noul, "Is a refund requested?"))?;
+    let result = client.decide_request(&request).await?;
+    let c = result.cascade().ok_or_else(invalid)?;
+    if result.model != alias || c["version"] != 1 || c["policy"] != "review"
+        || c["signature_sha256"] != pinned || c["below"] != json!([0.92]) || c["review_below"] != 0.90
+        || result.answers.len() != 1
+        || result.usage.errors.as_ref().is_some_and(|ids| !ids.is_empty())
+        || result.usage.skipped.as_ref().is_some_and(|ids| !ids.is_empty())
+    {
+        return Err(invalid());
+    }
+    let Some(AnswerOutcome::Answered(a)) = result.answers.get("refund") else {
+        return Err(invalid()); // Missing, skipped or failed.
+    };
+    let (model, origin, escalated) = match a.level() {
+        Some(1) => ("basal-3.0-mini", "first", json!([])),
+        Some(2) => ("basal-cortex-1.0-max", "escalated", json!(["refund"])),
+        _ => return Err(invalid()),
+    };
+    if !matches!(a.kind, QuestionType::Noul) || a.extra.contains_key("error")
+        || a.model() != Some(model) || a.answered_by() != Some(origin)
+        || result.usage.cascade_calls() != a.level() || c["escalated"] != escalated
+    {
+        return Err(invalid());
+    }
+    let value = a.noul.filter(|p| (0.0..=1.0).contains(p)).ok_or_else(invalid)?;
+    match (a.automated(), a.abstain) {
+        (Some(true), Some(false))
+            if c["human"] == json!([]) && !a.extra.contains_key("routing_reason") => Ok(Some(value)),
+        (Some(false), Some(true)) if a.level() == Some(2) && c["human"] == json!(["refund"]) => Ok(None),
+        _ => Err(invalid()),
+    }
+}
+```
+
+For several questions, check every requested ID and its membership in `human`
+and `escalated`. `usage.cascade_calls` counts levels for the whole request.
+With tracing enabled, each successful question's `QuestionTrace.extra` includes
+`routing_threshold` for the answering level. The optional `routing_reason()`
+explains abstention. `review: true` marks a sampled automatic answer.
+A proposal with `abstain: true` is for the reviewer only.
+HTTP 503 `ROUTE_UNAVAILABLE` and 504 `ROUTE_TIMEOUT` return `Error::Http`.
+
 ### Multipart media
 
 ```rust,no_run

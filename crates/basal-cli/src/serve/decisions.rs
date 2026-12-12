@@ -26,6 +26,7 @@ use super::{batches::config::hex, response_cache, JobPermits, LargeBodyPermit};
 
 const ANSWER_FIELDS: &[&str] =
     &["type", "choice", "action", "selected", "tool", "tools", "probabilities", "confidence", "error", "code"];
+const CASCADE_ANSWER_FIELDS: &[&str] = &["model", "level", "answered_by", "abstain", "automated", "routing_reason"];
 const QUEUE_RECORDS: usize = 32;
 
 tokio::task_local! {
@@ -168,12 +169,29 @@ fn compact(hash: &mut Sha256, value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn serving(model: &str, signature: &Value) -> Result<Value> {
+fn signature_sha256(signature: &Value) -> Result<String> {
     let mut sorted = signature.clone();
     sorted.sort_all_objects();
     let mut hash = Sha256::new();
     compact(&mut hash, &sorted)?;
-    let mut out = json!({"v": 2, "model": model, "signature_sha256": hex(&hash.finalize())});
+    Ok(hex(&hash.finalize()))
+}
+
+/// Hash the full policy once, before attaching the digest shared by discovery, responses and the log.
+pub(super) fn cascade_signature(mut signature: Value) -> Result<Value> {
+    ensure!(signature["mode"] == "cascade" && signature["version"] == 1, "invalid cascade signature");
+    ensure!(signature.get("signature_sha256").is_none(), "cascade signature already has a digest");
+    signature["signature_sha256"] = signature_sha256(&signature)?.into();
+    Ok(signature)
+}
+
+fn serving(model: &str, signature: &Value) -> Result<Value> {
+    if signature["mode"] == "cascade" {
+        ensure!(signature["model"] == model, "cascade signature does not match alias {model}");
+        let digest = signature["signature_sha256"].as_str().context("missing cascade signature digest")?;
+        return Ok(json!({"v": 2, "model": model, "mode": "cascade", "signature_sha256": digest}));
+    }
+    let mut out = json!({"v": 2, "model": model, "signature_sha256": signature_sha256(signature)?});
     for field in ["revision", "model_content", "adapter", "mode", "layout", "orders", "calibration_sha256"] {
         out[field] = signature[field].clone();
     }
@@ -313,7 +331,7 @@ pub(super) struct Review {
     actions: HashMap<String, String>,
     fields: Value,
     // Limit stored plaintext awaiting its write, even if the request has already left the model queue.
-    _large: Option<LargeBodyPermit>,
+    large: Option<LargeBodyPermit>,
 }
 
 impl Review {
@@ -337,15 +355,17 @@ impl Review {
         if !self.drawn {
             return;
         }
+        let cascade = response["cascade"].is_object();
         if let Some(answers) = response.get_mut("answers").and_then(Value::as_object_mut) {
             for (name, answer) in answers {
-                if !deferred(answer, self.actions.get(name)) {
-                    if let Some(fields) = answer.as_object_mut() {
-                        let decision = fields.shift_remove("decision");
-                        fields.insert("review".into(), true.into());
-                        if let Some(d) = decision {
-                            fields.insert("decision".into(), d);
-                        }
+                if (cascade && answer.get("error").is_some()) || deferred(answer, self.actions.get(name)) {
+                    continue;
+                }
+                if let Some(fields) = answer.as_object_mut() {
+                    let decision = fields.shift_remove("decision");
+                    fields.insert("review".into(), true.into());
+                    if let Some(d) = decision {
+                        fields.insert("decision".into(), d);
                     }
                 }
             }
@@ -354,8 +374,17 @@ impl Review {
 
     fn line(mut self, response: &Value, signatures: &HashMap<String, Value>) -> Result<Bytes> {
         let model = response["model"].as_str().context("missing model in decision response")?;
+        let serving = signatures.get(model).context("missing serving signature")?;
         self.fields["model"] = model.into();
-        self.fields["serving"] = signatures.get(model).context("missing serving signature")?.clone();
+        self.fields["serving"] = serving.clone();
+        let cascade = serving["mode"] == "cascade";
+        if cascade {
+            let summary = &response["cascade"];
+            ensure!(summary["signature_sha256"] == serving["signature_sha256"], "cascade signature mismatch");
+            for field in ["version", "policy", "signature_sha256", "below", "review_below", "escalated", "human"] {
+                self.fields["cascade"][field] = summary[field].clone();
+            }
+        }
         let rate = self.fields["review_sample"]["p"].as_f64().unwrap_or(0.0);
         let answers = response["answers"].as_object().context("decision response has no answers object")?;
         let mut logged = Map::new();
@@ -364,9 +393,13 @@ impl Review {
                 logged.insert(name.clone(), Value::Null);
                 continue;
             };
+            let cascade_error = cascade && answer_fields.contains_key("error");
             let mut fields: Map<_, _> = answer_fields
                 .iter()
-                .filter(|(k, _)| ANSWER_FIELDS.contains(&k.as_str()))
+                .filter(|(k, _)| {
+                    ANSWER_FIELDS.contains(&k.as_str())
+                        || (cascade && !cascade_error && CASCADE_ANSWER_FIELDS.contains(&k.as_str()))
+                })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             // The TypeSafe dialect serves only P(true). Preserve the implied binary propensity in the log.
@@ -376,8 +409,10 @@ impl Review {
                     fields.insert("confidence".into(), json!(p.max(1.0 - p)));
                 }
             }
-            let p = if deferred(answer, self.actions.get(name)) { 1.0 } else { rate };
-            fields.insert("review_p".into(), p.into());
+            if !cascade_error {
+                let p = if deferred(answer, self.actions.get(name)) { 1.0 } else { rate };
+                fields.insert("review_p".into(), p.into());
+            }
             logged.insert(name.clone(), fields.into());
         }
         self.fields["answers"] = logged.into();
@@ -429,7 +464,7 @@ impl DecisionLog {
                 drawn,
                 actions: defer_actions(&body),
                 fields,
-                _large: if keep { permits.large.clone() } else { None },
+                large: if keep { permits.large.clone() } else { None },
             };
             Ok((body, permits, hash))
         })
@@ -444,6 +479,23 @@ impl DecisionLog {
         }
         let (response, line) = self.submit(Event::Decision(Box::new(review), response)).await?;
         response_cache::remember(line);
+        Ok(response)
+    }
+
+    /// Mark a possible late write only once capacity is reserved and immediately before sending.
+    pub(super) async fn record_cascade(
+        &self,
+        review: Review,
+        mut response: Value,
+        on_send: impl FnOnce() -> Result<(), super::cascade::Failure>,
+    ) -> Result<Value, super::cascade::Failure> {
+        review.mark(&mut response);
+        let Some(tx) = &self.tx else { return Ok(response) };
+        let permit = tx.reserve().await.context("decision log writer stopped")?;
+        let (reply, ack) = oneshot::channel();
+        on_send()?;
+        permit.send(Record { event: Event::Decision(Box::new(review), response), reply });
+        let (response, _) = ack.await.context("decision log writer stopped before acknowledging the line")??;
         Ok(response)
     }
 
@@ -578,13 +630,15 @@ fn open_log(path: &Path) -> std::io::Result<File> {
 /// Keep exactly the serialized invariant fields for cache replay. The per-call prefix always comes from a
 /// validated request ID and the current clock. No second parse or duplication of large log lines on a hit.
 fn write_record(writer: &mut impl Write, event: Event, signatures: &HashMap<String, Value>) -> Result<(Value, Bytes)> {
-    let (id, response, line, hit) = match event {
+    let (id, response, line, hit, _large) = match event {
         Event::Decision(mut review, response) => {
             let id = std::mem::take(&mut review.id);
+            // A cascade can time out while the writer still owns the request. Hold its permit through flush.
+            let large = if response["cascade"].is_object() { review.large.take() } else { None };
             let line = review.line(&response, signatures)?;
-            (id, response, line, false)
+            (id, response, line, false, large)
         }
-        Event::Replay(id, line) => (id, Value::Null, line, true),
+        Event::Replay(id, line) => (id, Value::Null, line, true, None),
     };
     let fields = line.strip_prefix(b"{").context("decision record must be an object")?;
     let time = SystemTime::now().duration_since(UNIX_EPOCH).context("system clock is before Unix epoch")?;

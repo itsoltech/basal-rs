@@ -198,6 +198,7 @@ impl sealed::Sealed for RankKind {}
 impl AnswerKind for RankKind {
     type Output<'a> = RankAnswer<'a>;
     fn parse(answer: &Answer) -> Result<RankAnswer<'_>, Error> {
+        answer.reject_routed()?;
         let (QuestionType::Rank, Some(Ranking::Candidates(ranking))) = (answer.kind, &answer.ranking) else {
             return Err(Error::InvalidResponse("invalid candidate ranking"));
         };

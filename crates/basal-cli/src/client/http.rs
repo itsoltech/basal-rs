@@ -8,6 +8,7 @@ use reqwest::{header, Method, Url};
 use serde_json::{json, Value};
 use tokio::sync::OnceCell;
 
+use super::cascade::{Catalog, Policy};
 use super::{ClientArgs, Failure, Requests};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -18,11 +19,16 @@ fn describe(error: reqwest::Error) -> String {
     format!("{:#}", anyhow::Error::new(error.without_url()))
 }
 
+fn protocol(error: anyhow::Error) -> Failure {
+    Failure::message("protocol", format!("{error:#}"))
+}
+
 pub(super) struct Remote {
     client: reqwest::Client,
     base: Url,
     retries: u32,
     model: OnceCell<String>,
+    catalog: OnceCell<Catalog>,
 }
 
 impl Remote {
@@ -56,7 +62,7 @@ impl Remote {
             .timeout(Duration::from_secs(args.timeout))
             .build()
             .context("creating HTTP client")?;
-        Ok(Self { client, base, retries: args.retries, model: OnceCell::new() })
+        Ok(Self { client, base, retries: args.retries, model: OnceCell::new(), catalog: OnceCell::new() })
     }
 
     pub async fn infer(&self, requests: &Requests, mut body: Value) -> Result<Value, Failure> {
@@ -67,26 +73,57 @@ impl Remote {
             body["model"] = json!("client-discovery");
         }
         requests.validate(&body)?;
-        if discover {
+        let path = match requests.dialect {
+            Dialect::TypeSafe => "/v1/systemone",
+            Dialect::Upstream => "/v1/basal",
+        };
+        let policy = if discover {
             let name = self.model.get_or_try_init(|| self.discover_model()).await?;
             body["model"] = json!(name);
-        }
-        // Only the encoded bytes wait for the server's answer; the request tree is released before sending.
-        let encoded = serde_json::to_vec(&body).map_err(|e| Failure::message("input", e.to_string()))?;
-        drop(body);
-        let path = match requests.dialect {
-            Dialect::TypeSafe => "v1/systemone",
-            Dialect::Upstream => "v1/basal",
+            None
+        } else if let Some(name) = body["model"].as_str().filter(|name| name.starts_with("cascade-")) {
+            self.cascade(name, path).await?
+        } else {
+            None
         };
-        let response = self.request(Method::POST, path, Some(encoded)).await?;
+        if policy.is_some() && requests.value {
+            return Err(Failure::message("output", "--value would discard cascade automation and abstention flags"));
+        }
+        let encoded = serde_json::to_vec(&body).map_err(|e| Failure::message("input", e.to_string()))?;
+        let expected = policy.map(|p| p.expect_response(body));
+        let response = self.request(Method::POST, self.endpoint(path)?, Some(encoded)).await?;
+        super::cascade::verify_response(expected, &response).map_err(protocol)?;
         if !response.get("answers").is_some_and(Value::is_object) {
             return Err(Failure::message("protocol", "server response has no answers object"));
         }
         Ok(response)
     }
 
+    async fn cascade(&self, name: &str, path: &str) -> Result<Option<&Policy>, Failure> {
+        let catalog = self
+            .catalog
+            .get_or_try_init(|| async {
+                let models = self.request(Method::GET, self.endpoint("/v1/models")?, None).await?;
+                serde_json::from_value(models).context("invalid /v1/models response").map_err(protocol)
+            })
+            .await?;
+        let Some(declaration) = catalog.lookup(name).map_err(protocol)? else {
+            return Ok(None);
+        };
+        let policy = declaration
+            .policy
+            .get_or_try_init(|| async {
+                let mut url = self.endpoint("/v1/capabilities")?;
+                url.query_pairs_mut().append_pair("model", name);
+                let capabilities = self.request(Method::GET, url, None).await?;
+                declaration.verify(&capabilities, path).map_err(protocol)
+            })
+            .await?;
+        Ok(Some(policy))
+    }
+
     async fn discover_model(&self) -> Result<String, Failure> {
-        let response = self.request(Method::GET, "v1/models", None).await?;
+        let response = self.request(Method::GET, self.endpoint("/v1/models")?, None).await?;
         let models = response
             .get("models")
             .and_then(Value::as_array)
@@ -105,8 +142,11 @@ impl Remote {
             .ok_or_else(|| Failure::message("protocol", "server model has no name"))
     }
 
-    async fn request(&self, method: Method, path: &str, body: Option<Vec<u8>>) -> Result<Value, Failure> {
-        let url = self.base.join(path).map_err(|e| Failure::message("configuration", e.to_string()))?;
+    fn endpoint(&self, path: &str) -> Result<Url, Failure> {
+        self.base.join(path.trim_start_matches('/')).map_err(|e| Failure::message("configuration", e.to_string()))
+    }
+
+    async fn request(&self, method: Method, url: Url, body: Option<Vec<u8>>) -> Result<Value, Failure> {
         let mut request = self.client.request(method, url);
         if let Some(body) = body {
             request = request.header(header::CONTENT_TYPE, "application/json").body(body);

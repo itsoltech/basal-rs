@@ -60,6 +60,46 @@ Jeśli skrypt ma uwzględniać `abstain`, `review`, `answer_set` lub wynik
 [Opis API](SYSTEM_ONE.md#v1basal) zawiera też przykłady warunków i reguł.
 Starsze integracje wymagają [migracji](TASKS.md).
 
+## Kaskada z oceną człowieka
+
+Jeśli operator włączył kaskadę, wybierz jej alias przez `--model`, `BASAL_MODEL`
+lub pole `model` w żądaniu bądź szablonie. Obowiązuje ta sama kolejność
+pierwszeństwa co dla modeli fizycznych. Poniższe polecenie zakłada, że serwer
+udostępnia alias `cascade-zgloszenia-v1`.
+
+```bash
+printf '%s' 'Ekran jest pęknięty. Czy mogę odesłać telefon?' |
+  basal client --upstream --model cascade-zgloszenia-v1 \
+    --ask 'Czy klient zgłasza uszkodzenie produktu?'
+```
+
+Wybierz `--upstream` do pracy z kaskadami przez `/v1/basal`. Trasa
+`/v1/systemone` obsługuje je wyłącznie w dialekcie serwera `upstream`.
+Automatyczny wybór modelu i `--local` obejmują tylko modele fizyczne.
+Profil `review` v1 przyjmuje do 64 niezależnych pytań `choice`, `noul` lub
+`score` o tekst, obiekt lub tablicę JSON. Obsługuje `trace` i `errors: "per_question"`.
+Wyklucza m.in. media, zależności, reguły decyzji, `coverage` i `max_error`.
+
+Dla jawnej nazwy zaczynającej się od `cascade-` klient sprawdza dokładną
+nazwę w `models` i deklarację aliasu w `cascades` z `GET /v1/models`.
+Model fizyczny o takim prefiksie zachowuje dotychczasowe działanie.
+Dla aliasu klient potwierdza tryb, wersję, politykę i `signature_sha256`
+w `GET /v1/capabilities?model=…`. Zapamiętuje te dane na czas procesu
+i sprawdza każdą odpowiedź. Brak lub niespójność danych kaskady daje błąd
+protokołu także przy HTTP 200. Zwykłe nazwy nie wymagają dodatkowych zapytań.
+Dobierz `--timeout` w sekundach z zapasem na transport ponad budżet serwera
+podany w milisekundach w `router.deadline_ms`.
+
+Wynik zawiera alias w `model`, skrót polityki w `cascade.signature_sha256`
+i model fizyczny w `answers.result.model` dla powyższego przykładu.
+Przed wykonaniem działania sprawdź oczekiwany skrót wdrożenia i wyklucz błąd
+lub pominięcie pytania. **Automatyzuj wyłącznie odpowiedzi z `automated: true`
+i `abstain: false`.** Gdy `abstain: true`, przekaż propozycję człowiekowi.
+`cascade.human` zawiera identyfikatory takich pytań. Za utworzenie zgłoszenia
+do oceny odpowiada Twoja aplikacja. Pole `review: true` oznacza losowanie do kontroli.
+Kod wyjścia 0 obejmuje też abstencje. Dla kaskady `--value` kończy rekord
+błędem i nie wypisuje wartości, ponieważ zniknęłyby znaczniki automatyzacji.
+
 ## 1. Jedno pytanie bez pliku JSON
 
 Bez opcji odpowiedzi `--ask` tworzy pytanie `noul` i zwraca prawdopodobieństwo odpowiedzi „tak”.

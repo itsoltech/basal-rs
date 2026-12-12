@@ -93,7 +93,7 @@ public sealed class DecisionRequest
     [JsonPropertyName("state")] public required JsonNode State { get; init; }
     /// <summary>Question IDs mapped to native questions.</summary>
     [JsonPropertyName("questions")] public required Dictionary<string, Question> Questions { get; init; }
-    /// <summary>Exact basal-rs model name; omitted uses the server default.</summary>
+    /// <summary>Exact physical model name or cascade alias. Omit to use the server default.</summary>
     [JsonPropertyName("model")] public string? Model { get; init; }
     /// <summary>Fail the request (request) or report individual question errors (per_question).</summary>
     [JsonPropertyName("errors")] public string? Errors { get; init; }
@@ -147,15 +147,26 @@ public sealed class Answer : IJsonOnDeserialized
     [JsonPropertyName("answer_set"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public JsonElement RawAnswerSet { get; init; }
     /// <summary>Text keys in the answer set, or null if absent or any key is non-text.</summary>
-    [JsonIgnore] public IReadOnlyList<string>? AnswerSet
+    [JsonIgnore]
+    public IReadOnlyList<string>? AnswerSet
     {
         get => TextKeys(RawAnswerSet);
         init => RawAnswerSet = JsonSerializer.SerializeToElement(value);
     }
     /// <summary>Explanation when coverage includes every option as a fallback.</summary>
     [JsonPropertyName("coverage_note")] public string? CoverageNote { get; init; }
-    /// <summary>Whether the answer failed the requested error target.</summary>
+    /// <summary>Whether a certified answer or cascade abstained.</summary>
     [JsonPropertyName("abstain")] public bool? Abstain { get; init; }
+    /// <summary>For cascades, require true and Abstain false after verifying the envelope.</summary>
+    [JsonPropertyName("automated"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? Automated { get; init; }
+    /// <summary>"first" or "escalated" in v1. The Python router can also return "fallback".</summary>
+    [JsonPropertyName("answered_by"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? AnsweredBy { get; init; }
+    /// <summary>One-based index of the answering level.</summary>
+    [JsonPropertyName("level"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? Level { get; init; }
+    /// <summary>Physical model that produced this answer.</summary>
+    [JsonPropertyName("model"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Model { get; init; }
+    /// <summary>Reason for a routing decision, when provided.</summary>
+    [JsonPropertyName("routing_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? RoutingReason { get; init; }
     /// <summary>Additional decision made by a noul or score rule.</summary>
     [JsonPropertyName("decision")] public RuleDecision? Decision { get; init; }
     /// <summary>Native probabilities; independent P(yes) values for multi.</summary>
@@ -166,7 +177,8 @@ public sealed class Answer : IJsonOnDeserialized
     [JsonPropertyName("choice"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public JsonElement RawChoice { get; init; }
     /// <summary>Chosen text key, or null for a missing or non-text key.</summary>
-    [JsonIgnore] public string? Choice
+    [JsonIgnore]
+    public string? Choice
     {
         get => TextKey(RawChoice);
         init => RawChoice = JsonSerializer.SerializeToElement(value);
@@ -181,7 +193,8 @@ public sealed class Answer : IJsonOnDeserialized
     [JsonPropertyName("selected"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public JsonElement RawSelected { get; init; }
     /// <summary>Copy of selected text keys, or null if absent or any key is non-text.</summary>
-    [JsonIgnore] public List<string>? Selected
+    [JsonIgnore]
+    public List<string>? Selected
     {
         get => TextKeys(RawSelected);
         init => RawSelected = JsonSerializer.SerializeToElement(value);
@@ -194,7 +207,8 @@ public sealed class Answer : IJsonOnDeserialized
     [JsonPropertyName("action"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public JsonElement RawAction { get; init; }
     /// <summary>Chosen text action, or null for a missing or non-text key.</summary>
-    [JsonIgnore] public string? Action
+    [JsonIgnore]
+    public string? Action
     {
         get => TextKey(RawAction);
         init => RawAction = JsonSerializer.SerializeToElement(value);
@@ -203,7 +217,8 @@ public sealed class Answer : IJsonOnDeserialized
     [JsonPropertyName("answer"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public JsonElement RawOutcome { get; init; }
     /// <summary>Most probable text outcome, or null for a missing or non-text key.</summary>
-    [JsonIgnore] public string? Outcome
+    [JsonIgnore]
+    public string? Outcome
     {
         get => TextKey(RawOutcome);
         init => RawOutcome = JsonSerializer.SerializeToElement(value);
@@ -216,7 +231,8 @@ public sealed class Answer : IJsonOnDeserialized
     [JsonPropertyName("refused"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public JsonElement RawRefused { get; init; }
     /// <summary>Refused text key, or null for a missing or non-text key.</summary>
-    [JsonIgnore] public string? Refused
+    [JsonIgnore]
+    public string? Refused
     {
         get => TextKey(RawRefused);
         init => RawRefused = JsonSerializer.SerializeToElement(value);
@@ -323,6 +339,8 @@ public sealed class Usage
     [JsonPropertyName("skipped")] public IReadOnlyList<string>? Skipped { get; init; }
     /// <summary>Subrequests of a decision including rank questions.</summary>
     [JsonPropertyName("requests")] public long? Requests { get; init; }
+    /// <summary>Number of model levels invoked during a cascade.</summary>
+    [JsonPropertyName("cascade_calls"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? CascadeCalls { get; init; }
     /// <summary>Optional question count.</summary>
     [JsonPropertyName("questions")] public long? Questions { get; init; }
     /// <summary>Optional branch count; not multiplied by option orders.</summary>
@@ -348,8 +366,10 @@ public sealed class Usage
 /// <summary>Native inference result.</summary>
 public sealed class DecisionResponse
 {
-    /// <summary>Model actually used.</summary>
+    /// <summary>Physical model name or cascade alias.</summary>
     [JsonPropertyName("model")] public required string Model { get; init; }
+    /// <summary>Routing metadata from a native cascade alias or the Python router.</summary>
+    [JsonPropertyName("cascade"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public CascadeSummary? Cascade { get; init; }
     /// <summary>Answers or error objects keyed by question ID. Skipped answers are null.</summary>
     [JsonPropertyName("answers")] public required Dictionary<string, Answer?> Answers { get; init; }
     /// <summary>Traces keyed by question ID, including skipped and failed questions.</summary>
@@ -392,6 +412,8 @@ public sealed class ModelsResponse
 {
     /// <summary>Served models.</summary>
     [JsonPropertyName("models")] public required List<ModelMetadata> Models { get; init; }
+    /// <summary>Named cascades, separate from the physical model inventory.</summary>
+    [JsonPropertyName("cascades"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyList<CascadeMetadata>? Cascades { get; init; }
     /// <summary>Future discovery fields.</summary>
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
 }
@@ -432,6 +454,8 @@ public sealed class QuestionTrace
     [JsonPropertyName("chosen")] public JsonElement? Chosen { get; init; }
     /// <summary>Applied confidence or label threshold.</summary>
     [JsonPropertyName("threshold")] public double? Threshold { get; init; }
+    /// <summary>Threshold used by the answering cascade level.</summary>
+    [JsonPropertyName("routing_threshold"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? RoutingThreshold { get; init; }
     /// <summary>answer, abstain, defer, act, select, skip or error.</summary>
     [JsonPropertyName("action")] public string? Action { get; init; }
     /// <summary>Server explanation.</summary>
@@ -445,10 +469,16 @@ public sealed class CapabilitiesResponse
 {
     /// <summary>Server version.</summary>
     [JsonPropertyName("version")] public string? Version { get; init; }
+    /// <summary>Serving engine version, also retained in Extra for existing clients.</summary>
+    [JsonIgnore]
+    public string? EngineVersion => Extra?.TryGetValue("engine_version", out var value) == true &&
+        value.ValueKind == JsonValueKind.String ? value.GetString() : null;
     /// <summary>Selected model.</summary>
     [JsonPropertyName("model")] public string? Model { get; init; }
     /// <summary>Serving mode.</summary>
     [JsonPropertyName("mode")] public string? Mode { get; init; }
+    /// <summary>Routing policy and limits for an alias.</summary>
+    [JsonPropertyName("router"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public RouterCapabilities? Router { get; init; }
     /// <summary>Exposed HTTP routes.</summary>
     [JsonPropertyName("endpoints")] public IReadOnlyList<string>? Endpoints { get; init; }
     /// <summary>Native question types.</summary>

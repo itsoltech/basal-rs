@@ -66,9 +66,14 @@ impl TryFrom<Value> for AnswerOutcome {
 
 impl AnswerOutcome {
     /// Borrow a successful answer, distinguishing a skipped question from a server error.
+    /// This checks only the answer's own review policy markers. For native aliases, match
+    /// [`Self::Answered`] and verify the full response before acting.
     pub fn required(&self) -> Result<&Answer, Error> {
         match self {
-            Self::Answered(answer) => Ok(answer),
+            Self::Answered(answer) => {
+                answer.reject_routed()?;
+                Ok(answer)
+            }
             Self::Skipped => Err(Error::Skipped),
             Self::Error(error) => Err(Error::Question(Box::new(error.clone()))),
         }

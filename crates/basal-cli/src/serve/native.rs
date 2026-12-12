@@ -29,10 +29,10 @@ pub(super) async fn decode(
     app: &App,
     body: Bytes,
     headers: HeaderMap,
+    form: bool,
     large: Option<LargeBodyPermit>,
 ) -> Result<Value, Response> {
     let invalid = |message: String| error_body(Dialect::Upstream, api_usage_error(message));
-    let form = is_multipart(&headers);
     if form || body.len() > 1024 * 1024 {
         // Even a small multipart request can reach the blocking pool before job admission.
         // The worker retains both permits through parsing and base64 encoding on disconnect.

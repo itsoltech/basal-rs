@@ -1,5 +1,6 @@
 //! `basal client`: System One or native Basal requests over HTTP or a single local model session.
 
+pub(crate) mod cascade;
 mod http;
 mod input;
 mod request;
@@ -82,7 +83,7 @@ pub(super) struct ClientArgs {
     #[arg(long)]
     state_pointer: Option<String>,
     /// Print one value: choice/action/tool/rank top as text, noul/score as number, sets as arrays
-    /// (skipped question or deferred tool: null)
+    /// (skipped question or deferred tool: null). Unavailable for cascades
     #[arg(long, conflicts_with = "keep_going")]
     value: bool,
     /// Continue after failed stream records; emit error records and exit 1 after EOF
@@ -94,7 +95,7 @@ pub(super) struct ClientArgs {
     /// Server base URL (BASAL_URL, else http://127.0.0.1:8000)
     #[arg(long, conflicts_with = "local")]
     url: Option<String>,
-    /// Model name (BASAL_MODEL, else template/request model, else automatic selection)
+    /// Model name or HTTP cascade alias (BASAL_MODEL, else template/request model, else automatic selection)
     #[arg(long)]
     model: Option<String>,
     /// Environment variable with the API key (`basal keys`); unset or empty sends no key

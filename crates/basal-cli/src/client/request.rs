@@ -11,7 +11,7 @@ pub(super) struct Requests {
     template: Option<Value>,
     model: Option<String>,
     state_pointer: Option<String>,
-    value: bool,
+    pub(super) value: bool,
 }
 
 pub(super) fn model_name(name: &str) -> String {

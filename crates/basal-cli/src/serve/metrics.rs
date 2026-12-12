@@ -1,5 +1,5 @@
-//! Process-local Prometheus registry. Only configured model names, replica indices and device ordinals, and fixed
-//! endpoint/lane labels are exported.
+//! Process-local Prometheus registry. Labels come from configured models, cascade aliases, levels, replicas and
+//! devices, or fixed endpoint, lane and outcome codes.
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -44,6 +44,27 @@ pub(super) struct Metrics {
     replica_batch_size: HistogramVec,
     model_replicas: IntGaugeVec,
     model_replicas_available: IntGaugeVec,
+    cascade: Option<CascadeMetrics>,
+}
+
+struct CascadeMetrics {
+    inflight: IntGauge,
+    calls: IntCounterVec,
+    duration: HistogramVec,
+    answers: IntCounterVec,
+    unanswered: IntCounterVec,
+    events: IntCounterVec,
+}
+
+/// One-based levels supported by the routing policy. Never use an arbitrary response field as a label.
+fn cascade_level(level: u64) -> Option<&'static str> {
+    match level {
+        1 => Some("1"),
+        2 => Some("2"),
+        3 => Some("3"),
+        4 => Some("4"),
+        _ => None,
+    }
 }
 
 const BATCH_SIZES: &[f64] = &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0];
@@ -51,7 +72,7 @@ const BATCH_SIZES: &[f64] = &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0
 impl Metrics {
     /// Registry of the served models, each with the device ordinals of its replicas (one replica for a single
     /// instance; a layer-split instance lists the ordinals of its stages).
-    pub fn new(models: &[(String, Vec<Vec<usize>>)], max_inflight: usize) -> prometheus::Result<Self> {
+    pub fn new(models: &[(String, Vec<Vec<usize>>)], max_inflight: usize, routing: bool) -> prometheus::Result<Self> {
         let registry = Registry::new();
         let counter = |name, help, labels| {
             let c = IntCounterVec::new(Opts::new(name, help), labels)?;
@@ -71,6 +92,44 @@ impl Metrics {
         let limit = IntGauge::new("basal_max_inflight_requests", "Configured admission limit across all models.")?;
         limit.set(max_inflight as i64);
         registry.register(Box::new(limit))?;
+        let cascade = if routing {
+            let inflight = IntGauge::new(
+                "basal_cascade_inflight_requests",
+                "Occupied cascade slots across all aliases, including work retained after a client disconnects.",
+            )?;
+            registry.register(Box::new(inflight.clone()))?;
+            Some(CascadeMetrics {
+                inflight,
+                calls: counter(
+                    "basal_cascade_calls_total",
+                    "Cascade level calls by result.",
+                    &["cascade", "level", "result"],
+                )?,
+                duration: histogram(
+                    "basal_cascade_level_duration_seconds",
+                    "Time spent waiting for a cascade level, including queueing and planning.",
+                    &["cascade", "level"],
+                    SECONDS,
+                )?,
+                answers: counter(
+                    "basal_cascade_answers_total",
+                    "Final cascade answers by deciding level and outcome (automated or human review).",
+                    &["cascade", "level", "outcome"],
+                )?,
+                unanswered: counter(
+                    "basal_cascade_unanswered_total",
+                    "Final cascade questions with an error or a skipped answer.",
+                    &["cascade", "reason"],
+                )?,
+                events: counter(
+                    "basal_cascade_events_total",
+                    "Cascade request events, including refusals, timeouts and cancellations.",
+                    &["cascade", "event"],
+                )?,
+            })
+        } else {
+            None
+        };
         let m = Self {
             requests: counter(
                 "basal_http_requests_total",
@@ -178,6 +237,7 @@ impl Metrics {
                 "Replicas of each model that take requests; sampled at scrape.",
                 &["model"],
             )?,
+            cascade,
             registry,
         };
         for endpoint in ENDPOINTS {
@@ -225,8 +285,45 @@ impl Metrics {
         self.model_replicas_available.with_label_values(&[model]).set(n as i64);
     }
 
+    /// Keep this guard while the handler awaits a physical model, separately for each cascade level.
     pub fn admitted(&self, model: &str) -> GaugeGuard {
         GaugeGuard::new(self.admitted.with_label_values(&[model]))
+    }
+
+    pub(super) fn cascade_slot(&self) -> Option<GaugeGuard> {
+        self.cascade.as_ref().map(|c| GaugeGuard::new(c.inflight.clone()))
+    }
+
+    /// Record one attempt at a level of a configured alias, including failed and cancelled attempts.
+    pub(super) fn cascade_call(&self, alias: &str, level: usize, result: &'static str, seconds: f64) {
+        let (Some(cascade), Some(level)) = (&self.cascade, cascade_level(level as u64)) else { return };
+        cascade.calls.with_label_values(&[alias, level, result]).inc();
+        cascade.duration.with_label_values(&[alias, level]).observe(seconds);
+    }
+
+    /// Count each question once, after successful finalization. Errors and skips carry no level.
+    pub(super) fn cascade_answers(&self, alias: &str, response: &Value) {
+        let (Some(cascade), Some(answers)) = (&self.cascade, response["answers"].as_object()) else { return };
+        for answer in answers.values() {
+            if answer.is_null() {
+                cascade.unanswered.with_label_values(&[alias, "skipped"]).inc();
+            } else if answer.get("error").is_some() {
+                cascade.unanswered.with_label_values(&[alias, "error"]).inc();
+            } else if let Some(level) = answer["level"].as_u64().and_then(cascade_level) {
+                let outcome = match (answer["automated"].as_bool(), answer["abstain"].as_bool()) {
+                    (Some(true), Some(false)) => "automated",
+                    (Some(false), Some(true)) => "human",
+                    _ => continue,
+                };
+                cascade.answers.with_label_values(&[alias, level, outcome]).inc();
+            }
+        }
+    }
+
+    pub(super) fn cascade_event(&self, alias: &str, event: &'static str) {
+        if let Some(cascade) = &self.cascade {
+            cascade.events.with_label_values(&[alias, event]).inc();
+        }
     }
 
     /// Handles of a lane of replica `replica` of `model`: the model's aggregate series (shared by its replicas) and
@@ -341,9 +438,15 @@ impl Drop for GaugeGuard {
     }
 }
 
-/// Filled after JSON parsing, only with a configured model name. Empty means no model could be resolved.
+/// Filled after JSON parsing, only with a configured model or cascade alias. Empty means no target was resolved.
 #[derive(Clone, Default)]
 pub(super) struct RequestModel(pub Arc<OnceLock<String>>);
+
+impl RequestModel {
+    pub(super) fn set(&self, name: &str) {
+        let _ = self.0.set(name.to_owned());
+    }
+}
 
 /// Records the request when dropped: with its status, or as `cancelled` when the handler future was dropped first.
 struct HttpObservation<'a> {

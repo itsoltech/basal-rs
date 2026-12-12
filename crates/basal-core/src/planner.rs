@@ -619,6 +619,15 @@ impl<'a> PlanContext<'a> {
 
     /// [`PlanContext::plan_request`] for an endpoint dialect (upstream: no model check, 2..10 options only).
     pub fn plan_request_as(&self, body: &Value, dialect: crate::request::Dialect) -> Result<RequestPlan, PlanError> {
+        self.plan_with_limit(body, dialect, self.manifest.prompt_format.max_options())
+    }
+
+    pub(crate) fn plan_with_limit(
+        &self,
+        body: &Value,
+        dialect: crate::request::Dialect,
+        max_options: usize,
+    ) -> Result<RequestPlan, PlanError> {
         self.check_stop()?;
         if self.options.reread.is_some() && self.budget.is_bounded() {
             return Err(UnboundedFeature(crate::reread::UNBOUNDED.into()).into());
@@ -662,7 +671,7 @@ impl<'a> PlanContext<'a> {
         let extras = self.budget.reserve(PlanStage::Items, bound)?;
         let mut plan = loop {
             let before = self.budget.retained();
-            match self.plan_decision_request_as(body, dialect, &mut errors, per_question) {
+            match self.plan_decision_request_as(body, dialect, max_options, &mut errors, per_question) {
                 Ok(plan) => break plan,
                 Err(PlanError::Decide(err)) if per_question && crate::options::isolate(body, &err, &mut errors) => {
                     self.budget.release_attempt(before);
@@ -713,6 +722,7 @@ impl<'a> PlanContext<'a> {
         &self,
         body: &Value,
         dialect: crate::request::Dialect,
+        max_options: usize,
         errors: &mut serde_json::Map<String, Value>,
         per_question: bool,
     ) -> Result<RequestPlan, PlanError> {
@@ -784,7 +794,14 @@ impl<'a> PlanContext<'a> {
             None
         };
         self.check_stop()?;
-        let mut req = crate::request::parse_selected(body, dialect, self.manifest.prompt_format, errors, per_question)?;
+        let mut req = crate::request::parse_selected(
+            body,
+            dialect,
+            self.manifest.prompt_format,
+            max_options,
+            errors,
+            per_question,
+        )?;
         if let Some(assets) = &assets {
             assets.apply(body, &mut req.items, self.manifest.prompt_format)?;
             if let Some(media) = &media {

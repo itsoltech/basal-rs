@@ -542,6 +542,7 @@ impl WeightTotal {
 
 fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
     let mut download = 0u64;
+    let mut manifest_names = Vec::new();
     let mut resident = std::collections::BTreeMap::<usize, WeightTotal>::new();
     let mut host = WeightTotal::default();
     let mut repos = Vec::new();
@@ -589,6 +590,15 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
         let mut bytes = 0u64;
         // q8_0 / q4_k: the weight estimate needs the model's config.json (local or cached)
         let mut model_dir = None;
+        let snapshot = match (&m.path, &m.repo) {
+            (None, Some(repo)) => config::cached_snapshot(repo, m.revision.as_deref()),
+            _ => None,
+        };
+        if let Some(routing) = &c.routing {
+            if let Some(name) = routing_model(r, routing, m, snapshot.as_deref()) {
+                manifest_names.push(name);
+            }
+        }
         match (&m.path, &m.repo) {
             (Some(p), _) => match basal_core::checkpoint::bytes(p) {
                 Ok(md) => {
@@ -605,7 +615,7 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             (None, Some(repo)) => {
                 let size = config::known_size_gb(m).map(|g| (g * GB) as u64);
                 let at = m.revision.as_deref().unwrap_or("main");
-                match config::cached_model_dir(repo, m.revision.as_deref()) {
+                match snapshot.filter(|dir| config::has_model_files(dir)) {
                     Some(dir) => {
                         let b = basal_core::checkpoint::bytes(&dir).unwrap_or(0);
                         bytes += b;
@@ -811,6 +821,82 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
         let built_in = if gpus.is_empty() { "none".to_string() } else { gpus.join(", ") };
         r.info("models", format!("GEMM tables: {}; built in for: {built_in}", crate::term::P(&gc)));
     }
+    check_routing(r, c, &manifest_names);
+}
+
+/// Read only the identity used by the router. Loading the full manifest can hash checkpoint weights.
+fn routing_model(
+    r: &mut Report,
+    routing: &config::Routing,
+    model: &config::ModelConfig,
+    snapshot: Option<&Path>,
+) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        name: String,
+    }
+
+    let dir = model.path.as_deref().or_else(|| snapshot.filter(|d| d.join("basal.json").is_file()))?;
+    let manifest = std::fs::read(dir.join("basal.json"))
+        .context("reading basal.json")
+        .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).context("parsing basal.json"));
+    let name = match manifest {
+        Ok(manifest) => manifest.name,
+        Err(e) => {
+            r.fail(
+                "models",
+                format!("{}: cannot verify routing ({e:#})", config::describe(model)),
+                "provide a valid basal.json with the physical model name",
+            );
+            return None;
+        }
+    };
+    if let Err(e) = routing.validate_model_options(&name, model) {
+        r.fail("models", format!("{e:#}"), "correct this model's options or remove it from the cascade");
+    }
+    Some(name)
+}
+
+fn check_routing(r: &mut Report, c: &ServeConfig, names: &[String]) {
+    let Some(routing) = &c.routing else { return };
+    let fix = "use exact names from basal.json in levels and default_model, keep cascade names distinct";
+    let missing = c.models.len() - names.len();
+    if missing == 0 {
+        match routing.validate_models(names, c.default_model.as_deref(), c.max_inflight) {
+            Ok(()) => r.ok("routing", format!("resolved model names for {} cascade(s)", routing.cascades.len())),
+            Err(e) => r.fail("routing", format!("{e:#}"), fix),
+        }
+        return;
+    }
+    let available = match routing.available_models(names) {
+        Ok(available) => available,
+        Err(e) => {
+            r.fail("routing", format!("{e:#}"), fix);
+            return;
+        }
+    };
+    let unresolved: std::collections::BTreeSet<&str> = routing
+        .cascades
+        .values()
+        .flat_map(|c| &c.levels)
+        .map(|l| l.model.as_str())
+        .chain(c.default_model.as_deref())
+        .filter(|&required| !available.contains(required))
+        .collect();
+    if unresolved.len() > missing {
+        r.fail("routing", format!("too few configured models to resolve {unresolved:?}"), fix);
+        return;
+    }
+    let gap = if unresolved.is_empty() {
+        "cannot exclude additional name conflicts".to_owned()
+    } else {
+        format!("cannot verify name conflicts or the names and options of {unresolved:?}")
+    };
+    r.warn(
+        "routing",
+        format!("{missing} manifest(s) unavailable, {gap}"),
+        "make the missing basal.json files available locally and run `basal doctor` again",
+    );
 }
 
 /// For packed or host-backed models the download size cannot stand in for resident weights.

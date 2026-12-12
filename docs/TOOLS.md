@@ -229,7 +229,15 @@ dotyczy tylko Basal 2.0 4.5B z wagami `think/`.
 
 ## Router i kaskady
 
-`router` kieruje ruch do działających replik HTTP albo uruchamia procesy
+Do kaskady modeli załadowanych w jednym procesie Rust użyj
+[`basal serve` z sekcją `routing`](ROUTING.md). Klient wybiera alias w `model`
+przez `POST /v1/basal` lub `POST /v1/systemone` w dialekcie upstream.
+Polityka `review` wymaga progu także na ostatnim poziomie. Poniżej tego
+progu zwraca propozycję do oceny przez człowieka. Przy awarii wymaganego
+poziomu całe żądanie kończy się błędem.
+
+Poniższe polecenia i reguły dotyczą **routera Python 3.0.5**.
+`basal router` kieruje ruch do działających replik HTTP albo uruchamia procesy
 Python na wskazanych GPU. Po `--` przekaż opcje `serve-upstream`.
 Poniżej każde polecenie uruchamia osobną konfigurację routera.
 
@@ -249,8 +257,9 @@ basal router --replicas http://127.0.0.1:8001 \
   jest poniżej progu danego poziomu. Każde `--escalate` dodaje poziom. Podaj
   jeden próg z przedziału (0, 1] na poziom lub pomiń wszystkie (domyślnie 0,8).
   W przykładzie pytanie przechodzi z portu 8001 na 8002 poniżej 0,8 i dalej
-  na 8003, jeśli druga odpowiedź jest poniżej 0,9. Niedostępny kolejny poziom
-  pozostawia poprzednią odpowiedź. Pytania `multi` i `rank` nie przechodzą dalej.
+  na 8003, jeśli druga odpowiedź jest poniżej 0,9. Router zachowuje ostatnią
+  odpowiedź także przy niskiej pewności. Niedostępny kolejny poziom pozostawia
+  poprzednią odpowiedź. Pytania `multi` i `rank` nie przechodzą dalej.
 - **`--blend`** uśrednia prawdopodobieństwa zwykłych pytań `choice`, `noul`
   i `score`. Pierwsza waga dotyczy `--replicas`, każda następna kolejnego
   `--blend`. Wynik ma `calibrated: false`. Wyklucza `--escalate` i `--fallback`.

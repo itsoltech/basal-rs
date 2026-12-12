@@ -60,6 +60,7 @@ use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 pub(crate) mod api;
 pub(crate) mod auth;
 pub(crate) mod batches;
+mod cascade;
 mod chat;
 mod decisions;
 mod http;
@@ -88,6 +89,7 @@ pub enum SystemOneDialect {
 }
 
 pub struct ServeOptions {
+    pub(crate) routing: Option<crate::config::Routing>,
     pub(crate) api: api::Features,
     pub mcp: crate::mcp::Switch,
     pub systemone_dialect: SystemOneDialect,
@@ -159,6 +161,7 @@ type Reply = (std::result::Result<Value, DecideError>, Option<Timing>);
 /// Keep queued or running work and its allocations bounded even after a client disconnects.
 struct JobPermits {
     _job: OwnedSemaphorePermit,
+    cascade: Option<Box<cascade::Slot>>,
     media: Option<OwnedSemaphorePermit>,
     large: Option<LargeBodyPermit>,
 }
@@ -168,13 +171,27 @@ enum Submission {
     Rank { small: bool },
 }
 
+enum ReplyTo {
+    Direct(oneshot::Sender<Reply>),
+    Level(oneshot::Sender<(Value, JobPermits, Reply)>),
+}
+
+impl ReplyTo {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Direct(tx) => tx.is_closed(),
+            Self::Level(tx) => tx.is_closed(),
+        }
+    }
+}
+
 struct Job {
     /// A bounded screening or choice step eligible for one more FIFO pickup.
     small_rank: bool,
     body: Value,
     dialect: Dialect,
     arrived: Instant,
-    reply: oneshot::Sender<Reply>,
+    reply: ReplyTo,
     _permits: JobPermits,
     /// This job counted on its replica (none for a single instance without metrics), until answered or dropped.
     load: Option<Reservation>,
@@ -192,7 +209,14 @@ impl Job {
         drop(load);
         drop(online_demand);
         drop(queued);
-        let _ = tx.send(reply);
+        match tx {
+            ReplyTo::Direct(tx) => {
+                let _ = tx.send(reply);
+            }
+            ReplyTo::Level(tx) => {
+                let _ = tx.send((self.body, self._permits, reply));
+            }
+        }
     }
 }
 
@@ -312,7 +336,7 @@ impl Route {
             body,
             dialect,
             arrived,
-            reply,
+            reply: ReplyTo::Direct(reply),
             load: None,
             online_demand: None,
             queued,
@@ -372,6 +396,7 @@ fn least_loaded(replicas: &[ReplicaRoute], start: usize) -> Option<&ReplicaRoute
 }
 
 struct App {
+    routing: Option<cascade::Registry>,
     chat: Option<chat::Chat>,
     response_cache: Option<response_cache::ResponseCache>,
     capabilities: HashMap<String, Value>,
@@ -546,6 +571,13 @@ impl Lane {
             Ok(outs) => {
                 for ((job, plan), out) in batch.into_iter().zip(outs) {
                     let mut resp = plan_response(&engine.manifest.name, &plan, &out);
+                    drop((plan, out));
+                    // Input validation is already complete for native review questions.
+                    if matches!(job.reply, ReplyTo::Level(_)) && matches!(resp, Err(DecideError::Validation(_))) {
+                        resp = resp.map_err(|e| {
+                            DecideError::Internal(anyhow::Error::new(e).context("invalid cascade readout"))
+                        });
+                    }
                     if let (Some(lane), Ok(response)) = (self.usage_lane, &mut resp) {
                         response["usage"]["lane"] = lane.into();
                     }
@@ -561,10 +593,11 @@ impl Lane {
                 }
             }
             Err(e) => {
-                let msg = format!("{e:#}");
-                crate::warn!("batch of {n} failed: {msg}");
-                for (job, _) in batch {
-                    job.answer((Err(DecideError::Internal(anyhow::anyhow!(msg.clone()))), None));
+                crate::warn!("batch of {n} failed: {e:#}");
+                let error: Arc<dyn std::error::Error + Send + Sync> = e.into_boxed_dyn_error().into();
+                for (job, plan) in batch {
+                    drop(plan);
+                    job.answer((Err(DecideError::Internal(anyhow::Error::new(error.clone()))), None));
                 }
             }
         }
@@ -645,7 +678,10 @@ fn scheduler<B: Backend>(
                 continue;
             }
             let phase_start = basal_gpu::DiagnosticOverrides::process().phase_timing().then(Instant::now);
-            let planned = engine.plan_request_as(&job.body, job.dialect);
+            let planned = match &job._permits.cascade {
+                Some(slot) => engine.plan_upstream_with_limit(&job.body, slot.max_options),
+                None => engine.plan_request_as(&job.body, job.dialect),
+            };
             if let Some(start) = phase_start {
                 eprintln!(
                     "{}",
@@ -757,8 +793,17 @@ async fn basal(
 ) -> Response {
     let arrived = Instant::now();
     let large = large.map(|Extension(permit)| permit);
-    match native::decode(&app, body, headers, large.clone()).await {
-        Ok(v) => decide(app, v, Dialect::Upstream, arrived, label.map(|Extension(l)| l), large).await,
+    let input = cascade::Input { arrived, bytes: body.len(), multipart: native::is_multipart(&headers) };
+    let label = label.map(|Extension(l)| l);
+    match native::decode(&app, body, headers, input.multipart, large.clone()).await {
+        Ok(v) => {
+            if let Some(routing) = &app.routing {
+                if let Some(policy) = v["model"].as_str().and_then(|name| routing.get(name)) {
+                    return routing.handle(&app, policy, v, input, label, large).await;
+                }
+            }
+            decide(app, v, Dialect::Upstream, arrived, label, large).await
+        }
         Err(response) => response,
     }
 }
@@ -993,7 +1038,7 @@ impl BodyLimits {
         } else {
             None
         };
-        Ok(JobPermits { _job: job, media, large })
+        Ok(JobPermits { _job: job, media, large, cascade: None })
     }
 }
 
@@ -1021,7 +1066,7 @@ async fn dispatch(
     // unknown client-provided names keep the empty label.
     let model = resolve_model(&body, &app.default_model, |name| app.routes.contains_key(name));
     if let (Some(label), Ok(m)) = (label, model) {
-        let _ = label.0.set(m.to_string());
+        label.set(m);
     }
     let (slot, job) = match app.response_cache.as_ref().and_then(|_| response_cache::take_admission()) {
         Some(admission) => admission,
@@ -1166,6 +1211,9 @@ async fn models_list(State(app): State<Arc<App>>) -> Json<Value> {
     if let Some(cache) = &app.response_cache {
         out["response_cache"] = cache.metadata();
     }
+    if let Some(routing) = &app.routing {
+        out["cascades"] = routing.list(&app);
+    }
     Json(out)
 }
 
@@ -1280,11 +1328,17 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     if let Some(chat) = app.chat.as_ref().and_then(chat::Chat::status) {
         body["chat"] = chat;
     }
+    let route_down = app.routing.as_ref().is_some_and(|routing| {
+        let list = routing.list(&app);
+        let down = list.as_array().is_some_and(|routes| routes.iter().any(|r| r["available"] == false));
+        body["cascades"] = list;
+        down
+    });
     let status = if !lost.is_empty() {
         body["status"] = json!("device_lost");
         body["lost_models"] = json!(lost);
         StatusCode::SERVICE_UNAVAILABLE
-    } else if !unavailable.is_empty() {
+    } else if route_down || !unavailable.is_empty() {
         body["status"] = json!("engine_stopped");
         StatusCode::SERVICE_UNAVAILABLE
     } else {
@@ -1471,16 +1525,21 @@ fn serve_inner<B: Backend + Send + 'static>(
             (engine.manifest.name.clone(), api::capabilities_for(engine, entry, &opts, supports_media))
         })
         .collect();
-    let signatures =
+    let mut signatures: HashMap<_, _> =
         names.iter().cloned().zip(model_metadata.iter().map(basal_core::rules::inference_signature)).collect();
     for (i, n) in names.iter().enumerate() {
         anyhow::ensure!(!names[..i].contains(n), "model {n} configured twice");
     }
     let default_model = opts.default_model.clone().unwrap_or_else(|| names[0].clone());
     anyhow::ensure!(names.contains(&default_model), "default model {default_model} is not served ({names:?})");
+    let routing = opts
+        .routing
+        .as_ref()
+        .map(|config| cascade::Registry::new(config, &models, &opts, &capabilities, &mut signatures))
+        .transpose()?;
     let metrics = opts
         .metrics
-        .then(|| Metrics::new(&layout, opts.max_inflight))
+        .then(|| Metrics::new(&layout, opts.max_inflight, routing.is_some()))
         .transpose()
         .context("initializing Prometheus metrics")?;
     // The UI's server view: an admin page, so only with accounts.
@@ -1655,7 +1714,9 @@ fn serve_inner<B: Backend + Send + 'static>(
             routes.insert(name, route);
         }
         let batch_default_model = default_model.clone();
+        let stop_routing = routing.as_ref().map(cascade::Registry::shutdown);
         let app = Arc::new(App {
+            routing,
             systemone_dialect: opts.systemone_dialect,
             decisions: decisions.as_ref().map(decisions::DecisionWriter::log),
             metrics,
@@ -1838,7 +1899,13 @@ fn serve_inner<B: Backend + Send + 'static>(
             }
             let http_grace = batch_service
                 .as_ref()
-                .map(|service| std::time::Duration::from_millis(service.settings().leases.shutdown_grace_ms));
+                .map(|service| std::time::Duration::from_millis(service.settings().leases.shutdown_grace_ms))
+                .into_iter()
+                .chain(stop_routing.as_ref().map(|s| s.grace))
+                .min();
+            if let Some(grace) = http_grace.filter(|_| stop_routing.is_some()) {
+                crate::note!("routing enabled, HTTP shutdown grace {} ms", grace.as_millis());
+            }
             let stop_batches = batch_service.as_ref().map(|service| service.stopping());
             let shutdown = async move {
                 match stop {
@@ -1846,6 +1913,9 @@ fn serve_inner<B: Backend + Send + 'static>(
                         let _ = stop.await;
                     }
                     None => shutdown_signal().await,
+                }
+                if let Some(shutdown) = stop_routing {
+                    shutdown.begin(http_grace);
                 }
                 if let Some(stopping) = stop_batches {
                     stopping.cancel();
