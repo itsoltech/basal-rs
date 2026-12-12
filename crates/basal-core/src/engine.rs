@@ -366,7 +366,7 @@ impl<B: Backend> Engine<B> {
             && manifest.calibration_unvalidated.is_none()
         {
             let execution = backend.describe();
-            if execution["gemma_fp8"] == "row" || execution["u1_gemm"] == "fused" {
+            if !manifest.matches_projection_mode(&execution) {
                 ensure!(
                     !manifest.calibration_provenance.strict,
                     "native FP8/U1 is not certified by the supplied calibration"

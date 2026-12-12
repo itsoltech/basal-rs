@@ -1142,7 +1142,7 @@ async fn large_body_admission(State(app): State<Arc<App>>, mut request: Request,
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
-        .is_none_or(|n| n > if mcp { LARGE_INPUT_BYTES } else { 2 * 1024 * 1024 })
+        .is_none_or(|n| n > if mcp { LARGE_INPUT_BYTES as u64 } else { 2 * 1024 * 1024 })
         || (typesafe && request.headers().get(axum::http::header::CONTENT_ENCODING).is_some_and(|v| v != "identity"));
     let _permit = if large {
         match app.large_bodies.clone().try_acquire_owned() {

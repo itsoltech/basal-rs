@@ -30,12 +30,15 @@ pub struct CalibrationProvenance {
     pub path: Option<PathBuf>,
     /// SHA-256 of the exact file bytes; absent for off or a missing automatic file.
     pub content_sha256: Option<String>,
+    /// Upstream model_files digest of a complete, linked Hub snapshot, independent of calibration.
+    pub model_files: Option<String>,
     pub explicit: bool,
     pub off: bool,
     pub strict: bool,
     pub identity_warning: Option<String>,
     fitted_model: Option<String>,
     fitted_revision: Option<String>,
+    equivalent_revision: Option<String>,
     content_verified: bool,
     model_content: OnceLock<Option<String>>,
 }
@@ -66,8 +69,13 @@ impl CalibrationProvenance {
         if self.off || (self.content_verified && !both_revisions) {
             return Ok(None);
         }
-        let warning =
-            calibration_identity_mismatch(self.fitted_model.as_deref(), self.fitted_revision.as_deref(), served);
+        // A card-only change can move the revision, but never changes the repository we compare.
+        let revision = if both_revisions && served.revision == self.equivalent_revision.as_deref() {
+            served.revision
+        } else {
+            self.fitted_revision.as_deref()
+        };
+        let warning = calibration_identity_mismatch(self.fitted_model.as_deref(), revision, served);
         if self.strict {
             if let Some(why) = &warning {
                 return Err(CalibrationIdentityError(why.clone()));
@@ -195,7 +203,7 @@ fn read(path: &Path) -> Result<(Value, String)> {
     // Basal 1.5 stored a prose description of the split in fitted_on.
     ensure!(fitted.is_null() || fitted.is_object() || fitted.is_string(), "{}: invalid fitted_on", path.display());
     ensure!(data["engine"].is_null() || data["engine"].is_string(), "{}: engine must be a string", path.display());
-    for key in ["model", "revision", "model_content", "model_weights"] {
+    for key in ["model", "revision", "model_files", "model_content", "model_weights"] {
         ensure!(
             fitted[key].is_null() || fitted[key].is_string(),
             "{}: fitted_on.{key} must be a string",
@@ -301,33 +309,62 @@ fn model_files(dir: &Path) -> Result<Option<Vec<String>>> {
     Ok(Some(files))
 }
 
-/// Older calibration files can lack a full content digest. As upstream, only an intact Hub snapshot with
-/// links into its own blob store can then identify the weights. A metadata-only folder has nothing to serve.
+/// Repository and commit of a Hub snapshot. Never expose a local directory name as a revision.
+pub fn snapshot_identity(dir: &Path) -> Option<(String, &str)> {
+    let snapshots = dir.parent().filter(|p| p.ends_with("snapshots"))?;
+    let repo = snapshots.parent()?.file_name()?.to_str()?.strip_prefix("models--")?;
+    let revision = dir.file_name()?.to_str()?;
+    valid_revision(revision).then(|| (repo.replace("--", "/"), revision))
+}
+
+fn valid_revision(revision: &str) -> bool {
+    (40..=64).contains(&revision.len()) && revision.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Upstream model_files_id uses sorted logical paths, file sizes and the names of the linked Hub blobs.
+/// The blob itself may be a symlink. No tensor bytes are read, even for an older cached revision.
+fn snapshot_files_id(dir: &Path) -> Option<String> {
+    snapshot_identity(dir)?;
+    let blobs = dir.parent()?.parent()?.join("blobs").canonicalize().ok()?;
+    let files = model_files(dir).ok()??;
+    if !files.iter().any(|name| name.ends_with(".safetensors")) {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    for name in files {
+        let path = dir.join(&name);
+        let target = path.parent()?.join(path.read_link().ok()?);
+        if target.parent()?.canonicalize().ok()? != blobs {
+            return None;
+        }
+        let blob = target.file_name()?.to_str()?;
+        if name.contains(['\t', '\n']) || blob.contains(['\t', '\n']) {
+            return None;
+        }
+        digest.update(format!("{name}\t{}\t{blob}\n", path.metadata().ok()?.len()));
+    }
+    Some(format!("{:x}", digest.finalize())[..16].to_owned())
+}
+
+/// A pre-2.7 calibration may lack model_files. Compare its cached snapshot only for a plain commit id.
+fn equivalent_revision(dir: &Path, fitted: &Value, served_files: Option<&str>) -> Option<String> {
+    let served = served_files?;
+    let revision = dir.file_name()?.to_str()?;
+    let old = fitted["revision"].as_str()?;
+    if old == revision || !valid_revision(old) {
+        return None;
+    }
+    let same = match fitted["model_files"].as_str().filter(|s| !s.is_empty()) {
+        Some(recorded) => recorded == served,
+        None => snapshot_files_id(&dir.parent()?.join(old))? == served,
+    };
+    same.then(|| revision.to_owned())
+}
+
+/// Without a content digest or an intact Hub snapshot only a metadata-only folder has nothing to serve.
 fn unbound_weights(dir: &Path) -> Result<bool> {
     let Some(files) = model_files(dir)? else { return Ok(true) };
-    if !files.iter().any(|name| name.ends_with(".safetensors")) {
-        return Ok(false);
-    }
-    let Some(snapshot) = dir.parent().filter(|p| p.file_name().is_some_and(|s| s == "snapshots")) else {
-        return Ok(true);
-    };
-    let Some(repo) =
-        snapshot.parent().filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|s| s.starts_with("models--")))
-    else {
-        return Ok(true);
-    };
-    let blobs = repo.join("blobs");
-    if !blobs.is_dir() {
-        return Ok(true);
-    }
-    let blobs = blobs.canonicalize()?;
-    for name in files {
-        let path = dir.join(name);
-        if !path.is_symlink() || path.canonicalize()?.parent() != Some(&blobs) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(files.iter().any(|name| name.ends_with(".safetensors")))
 }
 
 /// Upstream 3.0.5 server.model_content_id and model_weights_id for native checkpoints. Read whole files,
@@ -368,32 +405,63 @@ fn model_content_sha256(dir: &Path) -> Result<Option<String>> {
     Ok(Some(format!("{:x}", digest.finalize())))
 }
 
+/// The operating point recorded in fitted_on and advertised by /v1/models, including during an uncalibrated fit.
+#[derive(Clone, Debug)]
+pub struct VarLoopPoint {
+    pub passes: u64,
+    pub exit_tau: f64,
+    pub options: Value,
+}
+
 /// Published calibration defaults for native checkpoints. Runtime precision is selected by the backend.
 pub(crate) struct Profile<'a> {
     model: &'a str,
     engine: &'static str,
-    gauge: Option<Value>,
+    pub(crate) varloop: Option<VarLoopPoint>,
 }
 
 impl<'a> Profile<'a> {
     pub(crate) fn thinking(model: &'a str) -> Self {
-        Self { model, engine: "think", gauge: None }
+        Self { model, engine: "think", varloop: None }
     }
 
-    pub(crate) fn new(model: &'a str, cfg: &Value, two_way: bool, row_fp8: bool, gauge: Option<Value>) -> Self {
+    pub(crate) fn new(
+        dir: &Path,
+        model: &'a str,
+        cfg: &Value,
+        two_way: bool,
+        options: ModelLoadOptions<'_>,
+        gauge: Option<&Value>,
+    ) -> Result<Self> {
         let engine = if two_way && cfg["model_type"] == "llama" {
             "llamagraph"
-        } else if row_fp8 || gauge.as_ref().is_some_and(|g| g["physical_compact"] != true) {
+        } else if options.row_fp8 || gauge.is_some_and(|g| g["physical_compact"] != true) {
             "fp8"
         } else {
             "bf16"
         };
-        Self { model, engine, gauge }
+        let path = dir.join("varloop.json");
+        let varloop = if path.try_exists()? {
+            let config = read_json(&path)?;
+            let mut point = Self::varloop_options(gauge);
+            // Edge's published FP8 profile is distinct even from our default dequantized projections.
+            if engine == "fp8" || options.fused_u1 {
+                point["basal_rs"] = serde_json::json!({"row_fp8":options.row_fp8, "fused_u1":options.fused_u1});
+            }
+            Some(VarLoopPoint {
+                passes: config["default_passes"].as_u64().context("varloop.json: missing default_passes")?,
+                exit_tau: config["default_exit_tau"].as_f64().context("varloop.json: missing default_exit_tau")?,
+                options: point,
+            })
+        } else {
+            None
+        };
+        Ok(Self { model, engine, varloop })
     }
 
     /// The VarLoop options recorded by the released Edge and Compact checkpoints.
-    fn varloop_options(&self) -> Value {
-        let Some(gauge) = &self.gauge else {
+    fn varloop_options(gauge: Option<&Value>) -> Value {
+        let Some(gauge) = gauge else {
             return Value::Null;
         };
         let workset = gauge["workset"] == true;
@@ -438,10 +506,11 @@ impl<'a> Profile<'a> {
                 return Ok(Some("calibration was fitted on another engine or precision".into()));
             }
         }
-        // The released Edge temperatures are fitted on FP8 projections. Dense
-        // projections and dequantized U1 weights do not reproduce its thresholds.
-        if self.engine == "fp8" {
-            return Ok(Some("native projections do not certify upstream FP8 thresholds".into()));
+        // Only a fit bound to the checkpoint and this native projection mode can certify its thresholds.
+        if self.varloop.as_ref().is_some_and(|v| v.options.get("basal_rs").is_some())
+            && (bindings[0].is_none() || fitted["varloop_options"].get("basal_rs").is_none())
+        {
+            return Ok(Some("native FP8/U1 projections require a calibration fitted on this execution mode".into()));
         }
         if bindings.iter().any(Option::is_some) {
             let content = provenance.model_content_id(dir)?;
@@ -457,6 +526,7 @@ impl<'a> Profile<'a> {
             // and no model_content. Never treat its thresholds as P1 certificates or vice versa.
             let dedicated_think = self.engine == "think" && data["engine"] == "think";
             if !dedicated_think
+                && provenance.model_files.is_none()
                 && ["thresholds", "conformal", "multi"]
                     .iter()
                     .any(|key| data[*key].as_object().is_some_and(|m| !m.is_empty()))
@@ -465,22 +535,20 @@ impl<'a> Profile<'a> {
                 return Ok(Some("calibration has no verified checkpoint content binding".into()));
             }
         }
-        let varloop = dir.join("varloop.json");
-        if !varloop.try_exists()? {
+        let Some(varloop) = &self.varloop else {
             return Ok((!fitted["varloop_passes"].is_null()).then(|| "calibration requires a VarLoop model".into()));
-        }
+        };
         if !["varloop_passes", "varloop_exit_tau", "varloop_contrast_omega", "varloop_options"]
             .iter()
             .any(|k| fitted.get(k).is_some())
         {
             return Ok(provenance.strict.then(|| "calibration records no VarLoop operating point".into()));
         }
-        let config = read_json(&varloop)?;
         let omega = &fitted["varloop_contrast_omega"];
-        let mismatch = fitted["varloop_passes"].as_u64() != config["default_passes"].as_u64()
-            || fitted["varloop_exit_tau"].as_f64() != config["default_exit_tau"].as_f64()
+        let mismatch = fitted["varloop_passes"].as_u64() != Some(varloop.passes)
+            || fitted["varloop_exit_tau"].as_f64() != Some(varloop.exit_tau)
             || !(omega.is_null() || omega.as_f64() == Some(0.0))
-            || fitted.get("varloop_options").is_some_and(|opts| *opts != self.varloop_options());
+            || fitted.get("varloop_options").is_some_and(|opts| *opts != varloop.options);
         Ok(mismatch.then(|| "calibration was fitted at another VarLoop operating point".into()))
     }
 }
@@ -490,13 +558,13 @@ pub(crate) fn load(
     options: ModelLoadOptions<'_>,
     layout: PromptLayout,
     orders: OptionOrders,
-    profile: Option<&Profile<'_>>,
+    profile: &Profile<'_>,
 ) -> Result<(Value, CalibrationProvenance, Option<String>)> {
     let explicit = matches!(options.calibration, CalibrationSource::File(_));
     let off = matches!(options.calibration, CalibrationSource::Off);
     let (mut path, graph_fallback) = match options.calibration {
         CalibrationSource::File(path) => (path.to_path_buf(), false),
-        CalibrationSource::Automatic => automatic_file(dir, layout, profile.map(|p| p.engine))?,
+        CalibrationSource::Automatic => automatic_file(dir, layout, Some(profile.engine))?,
         CalibrationSource::Off => (PathBuf::new(), false),
     };
     let (mut data, mut hash) = if !off && (explicit || path.try_exists()?) {
@@ -538,6 +606,7 @@ pub(crate) fn load(
     if requires_adapter && unvalidated.is_none() {
         unvalidated = Some("calibration was fitted with an adapter, none is active".into());
     }
+    let model_files = snapshot_files_id(dir);
     let mut provenance = CalibrationProvenance {
         path: (!off).then_some(path),
         content_sha256: hash,
@@ -547,10 +616,12 @@ pub(crate) fn load(
         identity_warning: None,
         fitted_model: fitted["model"].as_str().map(str::to_owned),
         fitted_revision: fitted["revision"].as_str().map(str::to_owned),
+        equivalent_revision: equivalent_revision(dir, fitted, model_files.as_deref()),
+        model_files,
         content_verified: false,
         model_content: OnceLock::new(),
     };
-    if let Some(profile) = profile.filter(|_| unvalidated.is_none()) {
+    if unvalidated.is_none() {
         let bindings = ["model_content", "model_weights"].map(|k| fitted.get(k).filter(|v| !v.is_null()));
         unvalidated = profile.mismatch(&data, dir, &provenance, bindings)?;
         provenance.content_verified = unvalidated.is_none() && bindings.iter().any(Option::is_some);

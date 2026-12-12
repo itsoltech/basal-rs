@@ -3,7 +3,7 @@ use super::{
     chat, json, response_cache, App, Arc, Backend, Engine, IntoResponse, Json, Response, ServeOptions, State,
     StatusCode, Value,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -118,19 +118,24 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
     entry["engine_version"] = concat!("basal-rs/", env!("CARGO_PKG_VERSION")).into();
     entry["model_content"] = json!(identifier);
     entry["model_weights"] = identifier.into();
-    entry["revision"] = manifest
-        .dir
-        .parent()
-        .filter(|p| p.ends_with("snapshots"))
-        .and_then(|_| manifest.dir.file_name()?.to_str())
-        .filter(|id| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-        .into();
-    entry["model_files"] = Value::Null;
+    entry["revision"] = basal_core::calibration::snapshot_identity(&manifest.dir).map(|(_, rev)| rev).into();
+    entry["model_files"] = manifest.calibration_provenance.model_files.clone().into();
     entry["calibration_sha256"] = manifest.calibration_provenance.content_sha256.clone().into();
     entry["device"] = config["backend"].clone();
     entry["dtype"] = config.get("precision").unwrap_or(&config["activations"]).clone();
     entry["quant"] = config.get("quantization").unwrap_or(&config["weights"]).clone();
-    entry["attn"] = json!({"kernel":config["attention_kernel"],"gemm":config["gemm"],"ops":config["kernels"],"readout":config["readout"],"fused":config["fused_rope"],"products":config["attention_products"]});
+    // Both fields belong to upstream's signature. A new top-level field would be dropped by the fitter.
+    let plan = manifest.execution_plan_sha256.as_deref().context("missing serving execution plan identity")?;
+    entry["attn"] = json!({
+        "kernel": config["attention_kernel"], "gemm": config["gemm"], "ops": config["kernels"],
+        "readout": config["readout"], "fused": config["fused_rope"], "products": config["attention_products"],
+        "execution_plan_sha256": plan,
+    });
+    if entry.get("think").is_some() {
+        let mut thinking = engine.thinking_profile();
+        let identity = thinking.pointer_mut("/sources/execution_plan").context("missing thinking execution plan")?;
+        entry["think"]["execution_plan_sha256"] = crate::model_options::execution_plan_sha256(identity.take())?.into();
+    }
     entry["tree"] = json!({"tokens":engine.tree_max_tokens,"forward":engine.forward_max_tokens});
     entry["long_lane"] = long_tokens.into();
     entry["template_prefix"] = (cache.template_entries != 0).into();
@@ -152,17 +157,22 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
         })
         .collect();
     entry["temperature_per_bucket"] = Value::Object(buckets);
-    entry["certified"] = manifest.certified_table();
+    if manifest.calibration_unvalidated.is_none() {
+        entry["certified"] = manifest.certified_table();
+    }
     let overflow = engine.context_overflow();
     entry["context"] = json!({"limit":manifest.config.max_positions(),"overflow":overflow.policy().as_str(),"truncate_head":overflow.head_share()});
     entry["reread"] = engine.reread_profile();
     if config["gemma_fp8"] == "row" || config["u1_gemm"] == "fused" {
         entry["quant"] = json!({"weights":entry["quant"],"fp8":config["gemma_fp8"],"u1_gemm":config["u1_gemm"]});
     }
-    if let Some(v) = config.get("varloop") {
-        entry["varloop_passes"] = v["passes"].clone();
-        entry["varloop_exit_tau"] = v["exit_tau"].clone();
-        entry["varloop_options"] = v.clone();
+    if config.get("varloop").is_some() {
+        let point = manifest.varloop.as_ref().context("missing VarLoop operating point")?;
+        ensure!(manifest.matches_projection_mode(&config), "VarLoop projection mode differs from the loaded backend");
+        entry["varloop_passes"] = point.passes.into();
+        entry["varloop_exit_tau"] = point.exit_tau.into();
+        entry["varloop_contrast_omega"] = Value::Null;
+        entry["varloop_options"] = point.options.clone();
     }
     if config["gemma_fp8"] == "row" {
         entry["fp8_scaling"] = "row".into();

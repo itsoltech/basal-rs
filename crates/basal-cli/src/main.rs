@@ -588,10 +588,10 @@ enum Cmd {
         /// Packed tokens of the requests admitted into one batch (a larger request runs alone)
         #[arg(long, default_value_t = 8192)]
         max_batch_tokens: usize,
-        /// Waiting + running requests; more are refused with 529 (Retry-After: 1)
+        /// Waiting + running requests; overload returns 503 (529 for TypeSafe) with Retry-After: 1
         #[arg(long, default_value_t = 1024)]
         max_inflight: usize,
-        /// Large/chunked bodies and expanded input above 128 KiB; more are refused with 529. Increase only with
+        /// Large/chunked bodies and expanded input above 128 KiB; overload returns 503 (529 for TypeSafe). Increase only with
         /// enough host memory for their concurrent preparation and queued inputs
         #[arg(long, default_value_t = serve::DEFAULT_MAX_LARGE_INFLIGHT)]
         max_large_inflight: usize,
@@ -1016,6 +1016,7 @@ fn planned_engine_from_manifest(
         )?;
     }
     let mut engine = Engine::new(manifest, backend)?;
+    model_options::bind_execution_plan(&mut engine.manifest, &plan)?;
     if let Some(t) = thinking {
         engine.set_thinking(t);
     }

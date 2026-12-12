@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{Map, Value};
 
-use crate::calibration::{CalibrationProvenance, CalibrationSource, ServedIdentity};
+use crate::calibration::{CalibrationProvenance, CalibrationSource, ServedIdentity, VarLoopPoint};
 use crate::prompt::{ChatStyle, Lang, OptionOrders, PromptFormat, PromptLayout, CHAT_TEMPLATE, LETTERS, PREFILL};
 use crate::request::QType;
 
@@ -100,6 +100,9 @@ pub struct ModelManifest {
     pub prompt_format: PromptFormat,
     pub layout: PromptLayout,
     pub calibration_provenance: CalibrationProvenance,
+    pub varloop: Option<VarLoopPoint>,
+    /// Identity of the resolved numerical plan, set by the application when loading a backend.
+    pub execution_plan_sha256: Option<String>,
     pub orders: OptionOrders,
     pub temperature_buckets: HashMap<QType, Vec<TemperatureBucket>>,
     /// Calibration fallback rules keyed by upstream label_set_id.
@@ -125,6 +128,8 @@ pub struct ModelLoadOptions<'a> {
     pub strict_calibration: bool,
     /// Select the FP8 temperature file for dense Cortex as well as Edge.
     pub row_fp8: bool,
+    /// Fused U1 projections require thresholds fitted with the same arithmetic.
+    pub fused_u1: bool,
     /// When unavailable here, the application must call `calibration_provenance.check_identity` later.
     pub served_identity: Option<ServedIdentity<'a>>,
 }
@@ -439,16 +444,15 @@ impl ModelManifest {
                 "row FP8 requires Cortex without physical Compact"
             );
         }
-        let profile = if matches!(options.calibration, CalibrationSource::Off) {
-            None
-        } else if thinking {
-            Some(crate::calibration::Profile::thinking(name))
+        ensure!(!options.fused_u1 || (cortex && gauge.is_some()), "fused U1 requires Edge or Compact");
+        let profile = if thinking {
+            crate::calibration::Profile::thinking(name)
         } else {
             let model = options.served_identity.map_or(name, |identity| identity.model);
-            Some(crate::calibration::Profile::new(model, &cfg, two_way.is_some(), options.row_fp8, gauge))
+            crate::calibration::Profile::new(dir, model, &cfg, two_way.is_some(), options, gauge.as_ref())?
         };
         let (mut calibration, calibration_provenance, calibration_unvalidated) =
-            crate::calibration::load(dir, options, layout, orders, profile.as_ref())?;
+            crate::calibration::load(dir, options, layout, orders, &profile)?;
         let calibration_prompt = match calibration.get("prompt") {
             None => prompt_format,
             Some(v) => PromptFormat::parse(v.as_u64().context("CALIBRATION.json: prompt must be an integer")?)?,
@@ -510,12 +514,21 @@ impl ModelManifest {
             prompt_format,
             layout,
             calibration_provenance,
+            varloop: profile.varloop,
+            execution_plan_sha256: None,
             orders,
             temperature_buckets,
             multi_calibration: limits.multi,
             calibration_unvalidated,
             calibration_prompt,
         })
+    }
+
+    /// Compare the projection mode used to validate thresholds with the backend's effective mode.
+    pub fn matches_projection_mode(&self, execution: &Value) -> bool {
+        let native = self.varloop.as_ref().map(|point| &point.options["basal_rs"]);
+        native.is_some_and(|mode| mode["row_fp8"] == true) == (execution["gemma_fp8"] == "row")
+            && native.is_some_and(|mode| mode["fused_u1"] == true) == (execution["u1_gemm"] == "fused")
     }
 
     /// Read and cache the current native checkpoint's identity. Call during startup, before serving requests.

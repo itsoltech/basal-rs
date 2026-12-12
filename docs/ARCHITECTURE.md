@@ -832,7 +832,7 @@ wcześniej zajętym listenerze loopback z portem przydzielonym przez system.
 Własny klient HTTP wykonuje fazę sekwencyjną i profil mieszany przy
 zadanej współbieżności; nie symuluje partii przez bezpośrednie `Engine::run`.
 Domyślne workloady są osadzone w binarce (`include_str!` z
-`crates/basal-cli/benchmark-data/v2`); przed ładowaniem modelu komenda
+`crates/basal-cli/benchmark-data/v3`); przed ładowaniem modelu komenda
 porównuje ich SHA-256 ze stałymi z locka profilu i liczniki z manifestem.
 Payloady planuje `Engine::plan_request` raz na unikalne body, przed fazami.
 Właściciel serwera przekazuje sygnał zamknięcia, anuluje klientów i czeka
