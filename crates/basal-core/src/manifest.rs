@@ -520,6 +520,14 @@ impl ModelManifest {
             .map_or_else(|| self.temperature(t), |b| b.temperature)
     }
 
+    /// A different execution profile can retain temperatures but must not reuse fitted limits.
+    pub fn invalidate_limits(&mut self, reason: &str) {
+        self.thresholds.clear();
+        self.conformal_levels.clear();
+        self.multi_calibration.clear();
+        self.calibration_unvalidated.get_or_insert_with(|| reason.to_owned());
+    }
+
     pub fn has_calibration(&self) -> bool {
         !self.temperatures.is_empty() || !self.temperature_buckets.is_empty()
     }

@@ -511,6 +511,7 @@ fn load_local(args: &ClientArgs, name: &str) -> Result<basal_core::Engine<crate:
         quantization: None,
         no_prefix_cache: false,
         state_cache_mb: 0,
+        state_store: Default::default(),
         tree_max_tokens: basal_core::engine::TREE_MAX_TOKENS,
         gemm_table: table_path,
         resolved_gemm: Some(table),

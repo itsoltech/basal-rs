@@ -412,7 +412,7 @@ impl ModelOptions {
             .and_then(|n| n.strip_prefix("models--"))
             .map(|n| n.replace("--", "/"));
         let revision = snapshot_repo.as_ref().and_then(|_| dir.file_name()).and_then(|n| n.to_str());
-        let manifest = ModelManifest::load_with_options(
+        let mut manifest = ModelManifest::load_with_options(
             dir,
             ModelLoadOptions {
                 orders,
@@ -430,6 +430,23 @@ impl ModelOptions {
         )
         .context("loading model prompt and calibration settings")?;
         self.check_host_layers(&manifest.config, manifest.two_way.is_some())?;
+        if crate::row_fp8() || crate::fused_u1() {
+            ensure!(
+                cfg!(feature = "cuda")
+                    && manifest.two_way.is_some()
+                    && matches!(&manifest.config, basal_core::architecture::Architecture::Gemma4(cfg) if cfg.text_only),
+                "native row FP8 and fused U1 require Cortex on CUDA"
+            );
+            ensure!(
+                !crate::fused_u1() || dir.join("u1a16_gauge_meta.json").is_file(),
+                "fused U1 requires Edge or Compact"
+            );
+            if !manifest.calibration_provenance.off && manifest.calibration_provenance.content_sha256.is_some() {
+                let reason = "native FP8/U1 execution is not certified, only temperatures retained";
+                ensure!(!self.strict_calibration, "{reason}");
+                manifest.invalidate_limits(reason);
+            }
+        }
         // Local log: unlike the metadata, it may name the fitted and served identities.
         let provenance = &manifest.calibration_provenance;
         if let Some(warning) = &manifest.calibration_unvalidated {

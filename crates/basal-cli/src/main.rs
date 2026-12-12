@@ -145,6 +145,45 @@ impl ModelArgs {
 const INFERENCE_MODES: [&str; 3] = ["auto", "accurate", "balanced"];
 
 #[derive(Args, Clone)]
+struct StateStore {
+    /// KV precision in memory, 8 (lossy) or 16. Requires a positive state cache budget for 8
+    #[arg(long, default_value_t = 16)]
+    state_cache_bits: usize,
+    /// Private directory for persistent Llama KV, opt in only for trusted local storage
+    #[arg(long)]
+    state_cache_dir: Option<PathBuf>,
+    /// Maximum persistent KV in GiB (default 20)
+    #[arg(long, requires = "state_cache_dir")]
+    state_cache_disk_gb: Option<f64>,
+}
+
+impl Default for StateStore {
+    fn default() -> Self {
+        Self { state_cache_bits: 16, state_cache_dir: None, state_cache_disk_gb: None }
+    }
+}
+
+impl StateStore {
+    fn enabled(&self) -> bool {
+        self.state_cache_bits != 16 || self.state_cache_dir.is_some()
+    }
+
+    fn disk_bytes(&self) -> Result<u64> {
+        let n = self.state_cache_disk_gb.unwrap_or(20.0) * (1u64 << 30) as f64;
+        anyhow::ensure!((1.0..u64::MAX as f64).contains(&n), "invalid --state-cache-disk-gb budget");
+        Ok(n as u64)
+    }
+}
+
+fn row_fp8() -> bool {
+    std::env::var_os("BASAL_GEMMA_FP8").is_some_and(|s| !s.is_empty())
+}
+
+fn fused_u1() -> bool {
+    std::env::var_os("BASAL_U1_GEMM").is_some()
+}
+
+#[derive(Args, Clone)]
 struct GpuArgs {
     #[command(flatten)]
     model_options: model_options::ModelOptions,
@@ -179,6 +218,8 @@ struct GpuArgs {
     /// forwards, reused on an exact token match. 0 = off (default; benchmarks then measure cold state).
     #[arg(long, default_value_t = 0)]
     state_cache_mb: usize,
+    #[command(flatten)]
+    state_store: StateStore,
     /// Longest shared-prefix (tree) row in tokens
     #[arg(long, default_value_t = basal_core::engine::TREE_MAX_TOKENS)]
     tree_max_tokens: usize,
@@ -780,6 +821,13 @@ fn planned_engine_from_manifest(
     g: &GpuArgs,
 ) -> Result<PlannedEngine> {
     check_thinking_gpu_options(g)?;
+    if g.state_store.enabled() {
+        anyhow::ensure!(
+            g.state_cache_mb > 0 && g.layer_split.is_none() && matches!(g.state_store.state_cache_bits, 8 | 16),
+            "8-bit or persistent KV requires --state-cache-mb > 0, --state-cache-bits 8 or 16 and a single device"
+        );
+        g.state_store.disk_bytes()?;
+    }
     let dir = manifest.dir.as_path();
     anyhow::ensure!(
         manifest.two_way.is_none() || g.state_cache_mb == 0,
@@ -951,6 +999,22 @@ fn planned_engine_from_manifest(
         crate::note!("{n} GEMM classes from {}", gemm_artifact::describe(table));
     }
     backend.set_state_cache_bytes(g.state_cache_mb.checked_mul(1 << 20).context("state cache budget overflow")?)?;
+    if g.state_store.enabled() {
+        let store = &g.state_store;
+        let identity = if store.state_cache_dir.is_some() {
+            json!({"engine":env!("CARGO_PKG_VERSION"),"model":manifest.model_content_id()?.context("persistent state requires a model content identity")?,
+                "plan":plan.identity(),"format":manifest.prompt_format,"layout":manifest.layout,
+                "prefix":!g.no_prefix_cache,"bos":manifest.bos_token}).to_string()
+        } else {
+            String::new()
+        };
+        backend.configure_state_cache(
+            store.state_cache_bits,
+            store.state_cache_dir.as_deref(),
+            store.disk_bytes()?,
+            &identity,
+        )?;
+    }
     let mut engine = Engine::new(manifest, backend)?;
     if let Some(t) = thinking {
         engine.set_thinking(t);
@@ -1356,6 +1420,10 @@ fn run() -> Result<()> {
             c.batches.apply_cli(batches, batch_data_dir);
             let batch_settings =
                 c.batches.validate(&serve::batches::config::ValidateContext { default_data_dir: paths::data_dir() })?;
+            anyhow::ensure!(
+                batch_settings.is_none() || (!g.state_store.enabled() && api.reread.is_none()),
+                "Batch does not support persistent/8-bit state or conditional rereads"
+            );
             // The consumers (Batch API, API keys) use the root database, or without one the local server database. An
             // enabled root database without an enabled consumer is only migrated at start (with auto_migrate), never
             // otherwise connected. API keys never fall back to serving without a database.
@@ -1399,6 +1467,15 @@ fn run() -> Result<()> {
                 })
                 .collect::<Result<_>>()?;
             for (m, placement) in c.models.iter().zip(&placements) {
+                anyhow::ensure!(
+                    !g.state_store.enabled()
+                        || (m.long_tokens == 0 && m.replica_devices.is_none() && m.state_cache_mb > 0),
+                    "8-bit or persistent KV needs --long-tokens 0, --state-cache-mb > 0 and no replicas"
+                );
+                anyhow::ensure!(
+                    !(row_fp8() || fused_u1()) || m.replica_devices.is_none(),
+                    "native FP8/U1 does not support replicas"
+                );
                 if matches!(placement, config::Placement::Replicas(d) if d.len() > 1) {
                     anyhow::ensure!(
                         cfg!(feature = "cuda"),
@@ -1506,6 +1583,7 @@ fn run() -> Result<()> {
                         quantization: Some(mc.quantization.clone()),
                         no_prefix_cache: mc.no_prefix_cache,
                         state_cache_mb: mc.state_cache_mb,
+                        state_store: g.state_store.clone(),
                         tree_max_tokens: mc.tree_max_tokens,
                         gemm_table: None,
                         resolved_gemm: Some(table.clone()),
@@ -1516,6 +1594,7 @@ fn run() -> Result<()> {
                     let scheduling = planned.scheduling();
                     let mut engine = planned.engine;
                     engine.forward_max_tokens = mc.max_batch_tokens;
+                    engine.set_reread(api.reread)?;
                     if let Some(path) = &api.decision_rules {
                         let signature = serve::api::entry(&engine, mc.long_tokens)?;
                         engine.manifest.load_decision_rules(path, &signature)?;

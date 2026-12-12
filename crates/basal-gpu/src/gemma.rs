@@ -1906,6 +1906,10 @@ impl Backend for GemmaBackend {
             description["gemma_fp8"] = json!("row");
             description["gemm"] = json!("native E4M3 MMA for dense row FP8 projections");
         }
+        #[cfg(feature = "cuda")]
+        if self.weights.get().layers.iter().any(|l| matches!(l.gate, packed::Matrix::U1 { fused: Some(_), .. })) {
+            description["u1_gemm"] = json!("fused");
+        }
         if let Some(vl) = &self.weights.get().varloop {
             description["architecture"] = json!(if self.cfg.unified { "gemma4_unified_text" } else { "gemma4_text" });
             description["varloop"] = vl.describe();

@@ -16,6 +16,18 @@ pub(crate) struct Options {
     /// Maximum total candidates across all rank questions in a native request
     #[arg(long,default_value_t=basal_core::rank::MAX_CANDIDATES)]
     rank_max_candidates: usize,
+    /// Reconsider low-confidence format-2 decisions at this threshold
+    #[arg(long)]
+    reread: Option<f64>,
+    /// Combine the two readouts or keep only the second
+    #[arg(long, default_value="mean", value_parser=["mean", "second"])]
+    reread_combine: String,
+    /// Token budget per second prompt
+    #[arg(long, default_value_t = 2048)]
+    reread_max_tokens: usize,
+    /// Image token budget on a second read (requires --media)
+    #[arg(long)]
+    reread_image: Option<usize>,
     /// Bind fitted decision rules to the single served model
     #[arg(long)]
     decision_rules: Option<PathBuf>,
@@ -41,6 +53,7 @@ pub(crate) struct Features {
     pub(super) navigation: Option<crate::mcp::Navigation>,
     pub(super) rank_max_candidates: usize,
     pub(crate) decision_rules: Option<PathBuf>,
+    pub(crate) reread: Option<basal_core::reread::Settings>,
     pub(super) log_requests: bool,
     pub(super) review_sample: Option<f64>,
     pub(super) review_secret: Option<PathBuf>,
@@ -54,6 +67,7 @@ impl Default for Features {
             navigation: None,
             rank_max_candidates: basal_core::rank::MAX_CANDIDATES,
             decision_rules: None,
+            reread: None,
             log_requests: false,
             review_sample: None,
             review_secret: None,
@@ -81,6 +95,12 @@ impl Options {
             navigation,
             rank_max_candidates: self.rank_max_candidates,
             decision_rules: self.decision_rules,
+            reread: basal_core::reread::Settings::new(
+                self.reread,
+                &self.reread_combine,
+                self.reread_max_tokens,
+                self.reread_image,
+            )?,
             log_requests: self.log_requests,
             review_sample: self.review_sample,
             review_secret: self.review_secret,
@@ -133,7 +153,12 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
         .collect();
     entry["temperature_per_bucket"] = Value::Object(buckets);
     entry["certified"] = manifest.certified_table();
-    entry["context"] = manifest.config.max_positions().into();
+    let overflow = engine.context_overflow();
+    entry["context"] = json!({"limit":manifest.config.max_positions(),"overflow":overflow.policy().as_str(),"truncate_head":overflow.head_share()});
+    entry["reread"] = engine.reread_profile();
+    if config["gemma_fp8"] == "row" || config["u1_gemm"] == "fused" {
+        entry["quant"] = json!({"weights":entry["quant"],"fp8":config["gemma_fp8"],"u1_gemm":config["u1_gemm"]});
+    }
     if let Some(v) = config.get("varloop") {
         entry["varloop_passes"] = v["passes"].clone();
         entry["varloop_exit_tau"] = v["exit_tau"].clone();

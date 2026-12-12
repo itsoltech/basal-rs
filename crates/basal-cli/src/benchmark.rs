@@ -359,6 +359,7 @@ pub(crate) fn gemma_decoder_bytes(
     } else {
         bytes.host += table;
     }
+    let fp8 = crate::row_fp8() && cfg.text_only && cfg.moe.is_none() && host_layers == 0;
     for (i, layer) in cfg.layers.iter().enumerate() {
         let mut heads = 2 * layer.heads as u64; // Q and O
         if !layer.shared_kv {
@@ -375,7 +376,15 @@ pub(crate) fn gemma_decoder_bytes(
             projections += mlp;
         }
         // 32 weights per U1 group on CUDA: 16 bytes of codes and one FP16 scale.
-        bytes.gpu += if packed { projections / 32 * 18 } else { projections * 2 };
+        bytes.gpu += if packed {
+            projections / 32 * 18
+        } else if fp8 && (2..cfg.layers.len().saturating_sub(2)).contains(&i) {
+            // FP8 codes plus one FP32 scale per output row of Q, K, V, O, gate, up and down.
+            let rows = (heads - layer.heads as u64) * layer.head_dim as u64 + 2 * h + 2 * layer.intermediate as u64;
+            projections + 4 * rows
+        } else {
+            projections * 2
+        };
         if let Some(moe) = &cfg.moe {
             let router = 2 * h * moe.experts as u64;
             let experts = router * 3 * moe.intermediate as u64;
