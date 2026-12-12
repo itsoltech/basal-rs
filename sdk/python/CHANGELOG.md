@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### 0.8.0 (local, unpublished)
+
+- **Breaking change** for Basal 3.0.5. Remove the experimental `classify`, `verify`,
+  `compress` and `extract` APIs and the `facts` option. Use the supported question types directly.
+- Add `ask_if`, `depends_on`, `errors`, `trace`, review markers and skipped/error usage lists.
+  Typed answer fields now include `None` and `QuestionError`. Narrow the result before reading it.
+- Support conformal answer sets and abstention for choice, noul and score, plus experimental
+  decision rules for noul and score. Add experimental `rank` questions and answers.
+- Add `capabilities(model=None)` and multipart `files` to the sync and async clients.
+  No new dependencies.
+
 ### 0.7.0 (local, unpublished)
 
 - Restore optional `api_key` on `BasalClient` and `AsyncBasalClient`. When set, every inference

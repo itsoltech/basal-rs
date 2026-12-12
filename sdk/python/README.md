@@ -6,37 +6,42 @@ required on the client.
 This package is versioned independently. Release tag: `sdk-python-vX.Y.Z`.
 [Changelog](https://github.com/itsoltech/basal-rs/blob/main/sdk/python/CHANGELOG.md).
 
-SDK 0.6.0 removed API-key configuration; local 0.7.0 restores the optional `api_key`
-argument for servers with API keys enabled ([API keys](#api-keys)).
+SDK 0.8.0 targets the Basal 3.0.5 question API. Both clients support
+[conditional questions and traces](#conditional-questions-and-traces),
+[experimental ranking](#experimental-ranking), multipart media and optional
+[API keys](#api-keys). Use `client.capabilities()` to check the default model or
+`client.capabilities(model="basal-3.0-mini")` for a named model on a multi-model server.
+The response from `GET /v1/capabilities` lists question types, request options and limits.
+Use `await client.capabilities()` with `AsyncBasalClient`.
 
-Local 0.7.0 adds `think="off"|"auto"|"force"`, `think_text=bool` and
-`early_exit=str` keyword options to every sync/async dictionary/schema call.
+Both clients accept `think="off"|"auto"|"force"`, `think_text=bool` and
+`early_exit=str` on dictionary and schema calls.
 Omitted/None options stay absent; raw dictionaries can send explicit `early_exit: None`.
 Wire null for `think`/`think_text` is invalid. Missing/null early-exit inherits the
 server default; any explicit policy, even `off`, requires a head backend.
 
-Usage adds optional `lane`, raw `truncated` (state/head/tail/dropped token counts,
+Usage may include `lane`, raw `truncated` (state/head/tail/dropped token counts,
 `head_share`) and `think_questions`. `branches` is not multiplied by orders;
 `output_tokens` may include generated notes/stop/EOS even on a skipped second prompt.
-Discovery adds optional `layout`, `calibration_warning`, raw `think` (default,
+Discovery may include `layout`, `calibration_warning`, raw `think` (default,
 available, limits, calibration provenance), open-string `early_exit` and `early_exit_default`.
 No defaults are synthesized. Read raw answer additions from
 `response.raw["answers"][id]["think"]` / `["meta"]`; convenience dataclasses omit them.
 `think` is skipped-context or successful tokens/ms/calibration/no_think/text data;
 its calibration identifier is independent of answer `validated`/`unvalidated`/`text`.
-Nested unknown keys remain available; required typed answer validation is unchanged.
-Existing call forms remain; discovery policy annotations now describe string inventories.
-This local change does not publish a package or establish runtime parity for the new fields.
+Nested unknown keys remain available.
 
 ```sh
 pip install basal-client
 ```
 
 Choose either a normal dictionary or a declarative class. Both use the same factories.
-A class gives each response field its exact inferred answer type:
+A class infers the successful answer type by field. Since 0.8.0 the type also
+includes `None` for a skipped question and `QuestionError` for an individual failure.
+Narrow the result before reading the successful answer.
 
 ```python
-from basal_client import BasalClient, Questions, choice, noul
+from basal_client import BasalClient, ChoiceAnswer, NoulAnswer, Questions, choice, noul
 
 routing = choice("Do którego działu skierować zgłoszenie?", {"returns": "Zwroty", "support": "Wsparcie techniczne"})
 
@@ -47,9 +52,11 @@ class TicketQuestions(Questions):
 
 with BasalClient("http://127.0.0.1:8000") as client:
     response = client.decide("Klient prosi o zwrot pieniędzy za uszkodzony telefon.", TicketQuestions)
-    print(response.answers.department.choice)         # str, ChoiceAnswer
-    print(response.answers.second_department.choice)  # independent answer
-    print(response.answers.urgent.noul)               # float, NoulAnswer
+    for answer in (response.answers.department, response.answers.second_department):
+        if isinstance(answer, ChoiceAnswer):
+            print(answer.choice)
+    if isinstance(response.answers.urgent, NoulAnswer):
+        print(response.answers.urgent.noul)
 ```
 
 Pass the class itself, without `()`. No response class, field annotations, casts, type-checker
@@ -70,7 +77,7 @@ with BasalClient() as client:
     print(response.answer("second_department"))
 ```
 
-Dictionary values are checked answer dataclasses, with the static union `AnswerResult`.
+Dictionary values have the static union `AnswerResult`, including `QuestionError` and `None`.
 Use `isinstance(answer, ChoiceAnswer)` to narrow that union when needed. Python cannot infer
 an individual answer type from an arbitrary string key; the class form supplies that information.
 Choice/label keys remain `str` in Python, rather than inferred literal unions.
@@ -79,15 +86,16 @@ Choice/label keys remain `str` in Python, rather than inferred literal unions.
 Native asynchronous HTTP with connection pooling supports both forms:
 
 ```python
-from basal_client import AsyncBasalClient, Questions, noul
+from basal_client import AsyncBasalClient, NoulAnswer, Questions, noul
 
 class Availability(Questions):
     urgent = noul("Is this urgent?")
 
-async def decide():
+async def decide() -> float | None:
     async with AsyncBasalClient(timeout=120) as client:
         response = await client.decide("The service is unavailable.", Availability)
-        return response.answers.urgent.noul
+        urgent = response.answers.urgent
+        return urgent.noul if isinstance(urgent, NoulAnswer) else None
 ```
 
 `models()` reads `/v1/models`. The optional `api_key` is described in [API keys](#api-keys). The server root URL may include a proxy prefix; do not append `/v1`.
@@ -107,15 +115,17 @@ available through `__cause__`. There are no automatic retries or redirects. Type
 contract; successful responses are checked to be JSON objects, without full schema validation. Unknown
 JSON fields are preserved. Server validation errors (422) and overload (529) remain distinct.
 
-Supports `choice`, `noul`, `score`, `multi`, `act` and `tool`, with model-dependent `facts` and `evidence` capabilities. Criterion order matters. Native
+Supports `choice`, `noul`, `score`, `multi`, `act`, `tool` and `rank`. Evidence support depends on the model. Criterion order matters. Native
 choice/score accepts 2–255 options for format-2 models (older model limits are checked by the server); multi has independent probabilities and `set_confidence`. Evidence
 offsets count Unicode characters. The SDK does not evaluate model decisions or perform selected actions.
 
-Factories `choice`, `noul`, `score`, `multi`, `act` return concrete generic question classes.
+Each factory returns a concrete generic question class.
 Constructors `ChoiceQuestion(...)` etc. have the same signatures. Required response fields are
 validated before returning; evidence defaults to an empty tuple. `response.raw` retains native
 JSON and extensions. The one-argument `decide(request)` remains available for full native
-JSON dictionaries. `model=` and `facts=` work with either two-argument form.
+JSON dictionaries. Supply request options such as `model`, `errors` and `trace` inside a raw
+dictionary or as keyword arguments with either typed form. For a raw request the result is
+a dictionary with the original `answers`, `usage` and optional top-level `trace` fields.
 
 Schema fields may be inherited and overridden with the same question kind for compatibility
 with both mypy and Pyright. Changing a field's kind or removing it with `None` is not supported
@@ -136,6 +146,81 @@ classes, `ClassVar` attributes or dataclasses; outside `Questions` they remain q
 Runtime uses HTTPX with seven dependencies in the audited Python 3.11 graph. Building requires only the
 hash-locked Flit Core backend; consumers of the wheel do not install the build backend.
 
+
+## Conditional questions and traces
+
+```python
+from basal_client import BasalClient, QuestionError, ScoreAnswer, noul, score
+
+with BasalClient() as client:
+    result = client.decide("The checkout page is down.", {
+        "incident": noul("Does the message report an outage?"),
+        "severity": score("How severe is the outage?", ["Minor", "Major", "Critical"],
+                          ask_if={"incident": ["yes"]}, coverage=0.9, max_error=0.05,
+                          decision_rule="builtin:argmax-v1"),
+    }, errors="per_question", trace=True)
+    answer = result.answer("severity")
+    if answer is None:
+        print("Skipped", result.usage.get("skipped"))
+    elif isinstance(answer, QuestionError):
+        print(answer.code, answer.error, answer.decision_rules_code)
+    elif isinstance(answer, ScoreAnswer):
+        print(answer.score, answer.answer_set, answer.abstain, answer.review)
+        if answer.decision:
+            print(answer.decision["key"], answer.decision["probability"])
+    if result.trace:
+        print(result.trace["severity"]["reason"])
+```
+
+All questions except `rank` accept `ask_if` and `depends_on`. Each named condition
+must match a choice key, a yes/no answer (`yes`, `no`, `true`, `false`) or a score
+level key or text. The server returns JSON null for a skipped question.
+`depends_on=["incident"]` declares a dependency for validation. Each question
+still reads the same state.
+
+By default, `errors="request"` fails the whole request for invalid questions.
+With `errors="per_question"` the server can return a `QuestionError` alongside
+successful answers and list failed names in `usage["errors"]`. Local constructor
+validation and request-wide failures still raise. With `trace=True`,
+`result.trace` includes skipped questions and each non-null typed answer exposes
+its own `.trace`. The server may mark sampled answers with `review=True`.
+
+For `choice`, `noul` and `score`, set `coverage` and/or `max_error` strictly between
+0 and 1. Read `coverage`, `answer_set`, optional `coverage_note`, `abstain` and
+optional `max_error` explanation on the answer. When calibration is unavailable,
+the server can return all options or abstain. A `noul` or `score` question can
+also name an experimental `decision_rule`. Its `decision` dictionary records
+the selected key and index, probability, method, rule identifiers and certification.
+Check `abstain` before automating a decision.
+
+## Experimental ranking
+
+```python
+from basal_client import BasalClient, RankAnswer, rank
+
+with BasalClient() as client:
+    response = client.decide("How can I return a phone?", {
+        "passages": rank("Does {candidate} answer the question?", [
+            {"key": "policy", "text": "Returns are accepted for 14 days.", "group": "Help"},
+            {"key": "form", "text": "Open Orders and select Return.", "group": "Help"},
+        ], label="Passage", top=2, prior={"form": 1.2}, limit=2),
+    })
+    passages = response.answer("passages")
+    if isinstance(passages, RankAnswer):
+        print(passages.top, passages.candidates, passages.requests)
+        for entry in passages.ranking:
+            print(entry["key"], entry["score"], entry.get("choice"), entry.get("yes"))
+```
+
+`rank` also accepts a key-to-text mapping or a sequence of strings. List entries
+without keys use their zero-based index as a string. Instructions must include
+`{candidate}`. Set `label` and `list_title` to name the entries and list, `chunk`
+to control screening (0 for automatic sizing), and `order` to `state_first` or
+`candidates_first`. The score is the yes probability multiplied by the optional
+non-negative `prior` weight. A final choice reorders the `top` candidates
+(0 disables this step, otherwise use 2 to the model limit). Use
+`choice_instructions` and `choice_context` (`auto`, `screen`, `shortlist`) to
+configure that step. `limit` caps returned entries. Rank requests cannot include media.
 
 ## API keys
 
@@ -176,7 +261,7 @@ can be null on certified deferral, while multi mode returns a tool list.
 
 Typed request options include `lang` (`pl`/`en`), ordered inline `media` and
 `detail` (`default`/`high`). Media helpers accept encoded bytes, base64 or a data
-URL; they never fetch URLs. Read files explicitly in your application. Decoding,
+URL. They never fetch URLs. Decoding,
 model support and resource limits are checked by the server. Omni requires a
 CUDA server started with media enabled. `calibration: "text"` means text
 calibration applied to media, not validated calibration for images/audio.
@@ -186,17 +271,25 @@ soft tokens and detail. Discovery exposes `prompt_format`, `orders`, enabled
 media and calibration temperatures. Model names remain strings: use exact names
 from model discovery, not a hardcoded model enumeration. Keep old models and
 raw JSON access available. The server validates each model’s capabilities.
-Basal 2.1 task helpers are described below.
 
 ```python
-from basal_client import BasalClient, image, tool, multi
+from basal_client import BasalClient, tool, multi
 with BasalClient() as client:
     response = client.decide("Inspect the supplied material.", {
         "route": tool("Choose a tool.", [{"name": "inspect", "description": "Inspect the material", "inputSchema": {"type": "object"}}], extra=["none"], rank=2, description_chars=120),
         "labels": multi("Select visible objects.", {"animal": "An animal", "vehicle": "A vehicle"}, objective="f1"),
-    }, model="basal-omni-1.0-mini", lang="en", media=[image(open("photo.jpg", "rb").read())], detail="default")
+    }, model="basal-omni-1.0-mini", lang="en", files=["photo.jpg"], detail="default")
     print(response.answer("route"))
 ```
+
+Both clients support `decide(..., files=[...])` on raw and typed requests.
+A nonempty list sends multipart form data with a JSON `request` part and one
+`media` part per file, in order after any inline media. Pass local paths, bytes,
+binary files or pairs such as `(data, "audio/wav")`. When omitted, the MIME type
+is inferred from the name or common file signatures. The SDK buffers up to
+20 MiB per file, with eight items total including inline media. The async client
+prepares the parts in a worker thread. Callers retain ownership of open files.
+This option is separate from the Batch and Files API.
 
 Tool descriptions are normalized by the server. Omit `description_chars`
 (`DescriptionChars` in .NET) to keep the default cap of 300 Unicode code points;
@@ -243,7 +336,7 @@ with BasalClient("http://127.0.0.1:8000") as client:
 Upload content is caller-owned: `bytes`, `bytearray` or `memoryview` (sent with `Content-Length`,
 64 KiB at a time, without a full copy; do not modify it during the call), a binary file object or an
 iterable of bytes (sent chunked). `AsyncBasalClient.upload_file` accepts bytes-like content or an
-async iterable of bytes, so it never blocks the event loop on file reads. The SDK never opens paths
+async iterable of bytes, so it never blocks the event loop on file reads. `upload_file` never opens paths
 or fetches URLs. The form sends `purpose`, then `expires_after[anchor]`/`expires_after[seconds]`, then
 the file, as the server requires. Filenames have 1–255 UTF-8 bytes without control characters,
 quotes or backslashes.
@@ -374,11 +467,3 @@ line breaking the result envelope raises `BasalBatchResultError`
 yielded. The envelope needs nonempty `id` and `custom_id` and both `response` and `error` keys with
 exactly one of them non-null; `response` has `status_code` 100–599, a nonempty `request_id` and an
 object `body`; `error` has a nonempty `code` and a string `message`.
-
-## Experimental Basal 2.1 tasks
-
-Typed classify, verify, compress and extract factories preserve nullable task automation,
-Unicode code point offsets and nested JSON extraction values. Task answers do not share
-the primitive probabilities field. See [task semantics](../../docs/TASKS.md) and
-[SDK examples](../../docs/SDK.md#zadania-basal-21). These source changes require a server
-with the experimental task layer; installing an SDK does not update the inference server.
