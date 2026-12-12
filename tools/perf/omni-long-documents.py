@@ -26,22 +26,6 @@ protocol = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(protocol)
 
 
-def corpus(root, model, workload):
-    short = [json.loads(x) for x in (root / 'benchmark-short.jsonl').read_text().splitlines()]
-    if workload == 'tasks':
-        return short
-    ladder = [json.loads(x) for x in (root / 'text-ladder.jsonl').read_text().splitlines()]
-    longs = [row for row in ladder if row['model'] == model and row['target_tokens'] == 8192]
-    if len(longs) != 2:
-        raise ValueError('two frozen long documents required')
-    mixed = []
-    for i, row in enumerate(short):
-        mixed.append(row)
-        if (i + 1) % 16 == 0:
-            mixed.append(longs[(i // 16) % len(longs)])
-    return mixed
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--measurement-artifacts', type=Path, required=True)
@@ -95,6 +79,8 @@ def main():
     if commit != provenance['upstream_commit'] or subprocess.check_output(
             ['git', '-C', str(a.upstream), 'status', '--porcelain'], text=True).strip():
         raise ValueError('clean pinned upstream required')
+    workloads = protocol.text_workloads(root, model)
+    short, mixed = workloads['tasks'], workloads['mixed']
     a.out.mkdir(parents=True, exist_ok=False)
     schedule = (a.variants if a.phase == 'screen' else
                 [a.variants[i] for i in ([0, 1, 2, 2, 1, 0] * 2)[:3 * a.confirm_starts]])
@@ -300,8 +286,6 @@ def main():
         if invalid or (changed and variant != 'upstream-eager'):
             raise RuntimeError('HTTP failure or native answer changed; observations retained')
 
-    short = corpus(root, model, 'tasks')
-    mixed = corpus(root, model, 'mixed')
     counts = {}
     for variant in schedule:
         counts[variant] = counts.get(variant, 0) + 1

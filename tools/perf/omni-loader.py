@@ -66,6 +66,7 @@ def main():
     rows = [json.loads(x) for x in (a.measurement_artifacts / 'benchmark-short.jsonl').read_text().splitlines()]
     long = [json.loads(x) for x in (a.measurement_artifacts / 'text-ladder.jsonl').read_text().splitlines()]
     rows += [r for r in long if r['model'] == model and r['target_tokens'] == 8192]
+    protocol.check_current_requests(rows)
     if not rows or len({r['id'] for r in rows}) != len(rows):
         p.error('nonempty corpus with unique ids required')
     if a.upstream:

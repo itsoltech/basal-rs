@@ -32,7 +32,8 @@ def main():
         p.error('output must be new')
     root = args.measurement_artifacts
     method = json.loads((root / 'method.json').read_text())
-    if method['protocol'] != 'omni-layer-split-v1' or protocol.digest(root / 'inputs.jsonl') != method['inputs_sha256']:
+    if (method['protocol'] not in ('omni-layer-split-v1', 'omni-layer-split-v2')
+            or protocol.digest(root / 'inputs.jsonl') != method['inputs_sha256']):
         p.error('unsupported protocol or input checksum mismatch')
     definitions = records(root / 'inputs.jsonl')
     ids = [row['id'] for row in definitions]
