@@ -119,3 +119,7 @@ Należy zostawić zapas na dodatkowe wagi, aktywacje, media, transfery i bufory
 tymczasowe. Nowe ścieżki Gemmy nie kwalifikują się do pracy w tle z gwarantowanym
 limitem pamięci. Wyniki na dwóch kartach Ada i ograniczenia prób opisuje
 [raport porównawczy](../reports/upstream-305-2026-12-12/README.md).
+
+[Porównanie API i przepustowości](../reports/contract-305-2026-12-12/README.md)
+opisuje wyniki dla 2.0 Mini, 1.5 Mini, Omni Nano i Cortex Edge, w tym
+różnicę pozycji w rankingu BF16, koszt cache i ograniczenia próbki.
