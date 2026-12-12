@@ -11,6 +11,9 @@ w tej samej odpowiedzi.** Przed użyciem wyniku sprawdź
 [całą odpowiedź i oba znaczniki każdego pytania](#kiedy-wolno-użyć-wyniku).
 Serwer nie zakłada sprawy w kolejce recenzentów.
 
+[Pomiary na RTX 4060](../reports/cascade-edge-2026-12-12/README.md#natywny-routing-v1)
+pokazują koszt drugiego poziomu, wyniki częściowe i zachowanie przy przeciążeniu.
+
 ## Konfiguracja
 
 Poniższy `serve-routing.yml` pokazuje dwa modele w jednym procesie na dwóch
