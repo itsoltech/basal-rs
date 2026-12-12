@@ -39,6 +39,7 @@ pub const MAX_RESULT_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Clone, Copy, Debug)]
 pub struct PlanOptions {
     pub overflow: crate::overflow::OverflowSettings,
+    pub reread: Option<crate::reread::Settings>,
     pub mark_state: bool,
     pub large_choice: bool,
     pub large_choice_strategy: crate::large_choice::Strategy,
@@ -103,6 +104,7 @@ pub(crate) trait PlanCapabilities {
     fn thinking(&self) -> Option<&crate::thinking::ThinkCaps>;
     fn has_evidence(&self) -> bool;
     fn media_kinds(&self) -> Vec<crate::media::Kind>;
+    fn media_processor(&self) -> Option<Arc<crate::media::Processor>>;
     fn prepare_media(
         &self,
         entries: &Value,
@@ -128,6 +130,9 @@ impl<B: crate::Backend + ?Sized> PlanCapabilities for BackendCaps<'_, B> {
     }
     fn media_kinds(&self) -> Vec<crate::media::Kind> {
         self.0.media_kinds()
+    }
+    fn media_processor(&self) -> Option<Arc<crate::media::Processor>> {
+        self.0.media_processor()
     }
     fn prepare_media(
         &self,
@@ -159,6 +164,9 @@ impl PlanCapabilities for PlanCaps {
         } else {
             Vec::new()
         }
+    }
+    fn media_processor(&self) -> Option<Arc<crate::media::Processor>> {
+        self.processor.clone()
     }
     fn prepare_media(
         &self,
@@ -505,6 +513,9 @@ impl<'a> PlanContext<'a> {
     ) -> anyhow::Result<Prepared> {
         anyhow::ensure!(orders > 0, "a decision needs at least one option order");
         let budget = self.bounded();
+        // A reread re-renders only the orders actually executed. Keep the existing two-order
+        // preparation and its reservations for callers without reread.
+        let order_count = if self.options.reread.is_some() { orders } else { 2 };
         let mut p = prepare_protocol(
             self.tok,
             &self.manifest.bos_token,
@@ -512,6 +523,7 @@ impl<'a> PlanContext<'a> {
             self.manifest.prompt_format,
             self.manifest.chat_style,
             self.manifest.layout,
+            order_count,
             media,
             budget,
         )?;
@@ -615,6 +627,9 @@ impl<'a> PlanContext<'a> {
     /// [`PlanContext::plan_request`] for an endpoint dialect (upstream: no model check, 2..10 options only).
     pub fn plan_request_as(&self, body: &Value, dialect: crate::request::Dialect) -> Result<RequestPlan, PlanError> {
         self.check_stop()?;
+        if self.options.reread.is_some() && self.budget.is_bounded() {
+            return Err(UnboundedFeature(crate::reread::UNBOUNDED.into()).into());
+        }
         // Account for copies of state and options made before rendering.
         let items_bound = if self.budget.is_bounded() && self.truncates() {
             (crate::request::prepared_input_bytes(body)? as u64).saturating_mul(16).saturating_add(65536)
@@ -662,6 +677,14 @@ impl<'a> PlanContext<'a> {
         }
         items.retain();
         Ok(plan)
+    }
+
+    fn prepare_media(&self, entries: &Value, detail: &str) -> anyhow::Result<Arc<crate::media::ProcessedMedia>> {
+        if detail == "default" && self.options.reread.and_then(crate::reread::Settings::higher_image_budget).is_some() {
+            let processor = self.caps.media_processor().ok_or_else(|| anyhow::anyhow!("missing image processor"))?;
+            return processor.process_for_reread(entries).map(Arc::new);
+        }
+        self.caps.prepare_media(entries, detail, self.budget, self.stop)
     }
 
     /// Media preparation errors: input errors as online (422 on the media field); typed planning conditions of a
@@ -732,11 +755,13 @@ impl<'a> PlanContext<'a> {
                 .into());
             }
             self.check_stop()?;
-            let mut processed = self
-                .caps
-                .prepare_media(&assets.entries, "default", self.budget, self.stop)
-                .map_err(|e| self.media_error(e, "assets"))?;
-            Arc::make_mut(&mut processed).asset_markers = Some(assets.markers.clone());
+            let mut processed =
+                self.prepare_media(&assets.entries, "default").map_err(|e| self.media_error(e, "assets"))?;
+            let media = Arc::make_mut(&mut processed);
+            media.asset_markers = Some(assets.markers.clone());
+            if self.options.reread.and_then(crate::reread::Settings::higher_image_budget).is_some() {
+                media.asset_text_bytes = crate::request::prepared_input_bytes(body)?;
+            }
             Some(processed)
         } else if let Some(entries) = body.get("media").filter(|v| !v.is_null()) {
             if self.caps.media_kinds().is_empty() {
@@ -755,11 +780,7 @@ impl<'a> PlanContext<'a> {
                 )])
             })?;
             self.check_stop()?;
-            Some(
-                self.caps
-                    .prepare_media(entries, detail, self.budget, self.stop)
-                    .map_err(|e| self.media_error(e, "media"))?,
-            )
+            Some(self.prepare_media(entries, detail).map_err(|e| self.media_error(e, "media"))?)
         } else {
             None
         };
@@ -932,6 +953,7 @@ impl<'a> PlanContext<'a> {
                     self.manifest.prompt_format,
                     self.manifest.chat_style,
                     self.manifest.layout,
+                    2,
                     plan.media.as_deref(),
                     None,
                 )?)
@@ -1116,6 +1138,9 @@ impl<'a> PlanContext<'a> {
 
     /// Plan validated items (see [`PlanContext::plan_request`]). Truncation requires one shared request state.
     pub fn plan_items(&self, items: Vec<Item>) -> Result<RequestPlan, PlanError> {
+        if self.options.reread.is_some() && self.budget.is_bounded() {
+            return Err(UnboundedFeature(crate::reread::UNBOUNDED.into()).into());
+        }
         if self.truncates() {
             self.plan_with_overflow(items, None)
         } else {
@@ -1133,6 +1158,7 @@ impl<'a> PlanContext<'a> {
         let mut plan = RequestPlan {
             options: None,
             isolated_prompts: self.manifest.two_way.is_some(),
+            reread: self.options.reread,
             early_exit: self.caps.early_exit().map(|c| c.default_policy().to_owned()),
             thinking: crate::thinking::ThinkRequest::default(),
             thinking_caps: None,
@@ -1362,7 +1388,7 @@ const NUMBER: u64 = 32;
 /// `act`, `tool` and evidence answers have no verified estimate and get [`MAX_RESULT_BYTES`]. The record envelope of
 /// a batch line (custom_id, ids, status) is added by the caller.
 pub fn result_bound(model: &str, plan: &RequestPlan) -> u64 {
-    if plan.options.is_some() {
+    if plan.options.is_some() || plan.reread.is_some() {
         return MAX_RESULT_BYTES;
     }
     let mut bytes = 512u64.saturating_add(escaped(model));
@@ -1462,6 +1488,7 @@ fn media_bytes(m: &crate::media::ProcessedMedia) -> u64 {
             crate::media::Input::Audio(a) => (a.features.capacity() * 4 + a.valid.capacity()) as u64,
         })
         .sum::<u64>()
+        .saturating_add(m.source_bytes())
         .saturating_add(m.asset_markers.as_ref().map_or(0, |v| v.iter().map(|s| s.capacity() as u64 + 24).sum()))
 }
 
@@ -1622,6 +1649,9 @@ pub struct DeviceWorkShape {
 impl DeviceWorkShape {
     /// Bounds of running `plans` together (one micro-batch) under `limits`.
     pub fn from_plans(plans: &[&RequestPlan], limits: &ShapeLimits) -> Result<Self, UnmodelledShape> {
+        if plans.iter().any(|p| p.reread.is_some()) {
+            return Err(UnmodelledShape(crate::reread::UNBOUNDED.into()));
+        }
         if plans.iter().any(|p| p.early_exit.as_deref().is_some_and(|s| s != "off")) {
             return Err(UnmodelledShape("trained exit units/grid and FP32 adapters have no device work bound".into()));
         }
@@ -1911,7 +1941,7 @@ pub fn plan_cost(plan: &RequestPlan) -> PlanCost {
 /// `Engine::run` make of prepared questions and packed rows, letter id lists, logits
 /// and item results, adaptive and grouped rounds, response assembly and the backend's host staging.
 pub fn exec_bound(plan: &RequestPlan, result_bound: u64, staging: Option<&HostStaging>) -> Option<u64> {
-    if plan.early_exit.as_deref().is_some_and(|s| s != "off") {
+    if plan.reread.is_some() || plan.early_exit.as_deref().is_some_and(|s| s != "off") {
         return None;
     }
     let staging = staging?;

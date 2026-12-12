@@ -15,6 +15,8 @@ pub const MAX_ITEMS: usize = 8;
 pub const MAX_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 50_000_000;
 pub const SAMPLE_RATE: u32 = 16000;
+pub(crate) const DEFAULT_IMAGE_TOKENS: usize = 280;
+const HIGH_IMAGE_TOKENS: usize = 1120;
 /// `image::Limits::max_alloc` of an image decoder: the transient bound reserved for every image without a proven
 /// smaller format bound.
 pub const DECODER_ALLOC: u64 = 400 * 1024 * 1024;
@@ -105,6 +107,18 @@ pub struct ProcessedMedia {
     pub high_detail: bool,
     /// Internal, collision-free markers for positioned System One assets. Native media leave this absent.
     pub(crate) asset_markers: Option<Vec<String>>,
+    /// Text already charged against the TypeSafe asset expansion limit before image placeholders.
+    pub(crate) asset_text_bytes: usize,
+    /// Only for requests eligible for a higher image budget. Never exposed in diagnostics.
+    sources: Vec<ImageSource>,
+}
+
+/// Reuse the original RGB pixels for the second resize. For large decoded images keep only the
+/// compressed data, so each retained image stays within the input size limit.
+#[derive(Clone)]
+enum ImageSource {
+    Pixels(image::RgbImage),
+    Encoded(Vec<u8>),
 }
 
 impl std::fmt::Debug for ProcessedMedia {
@@ -118,6 +132,18 @@ impl std::fmt::Debug for ProcessedMedia {
 }
 
 impl ProcessedMedia {
+    pub(crate) fn source_bytes(&self) -> u64 {
+        let buffers: u64 = self
+            .sources
+            .iter()
+            .map(|s| match s {
+                ImageSource::Pixels(rgb) => rgb.as_raw().capacity() as u64,
+                ImageSource::Encoded(bytes) => bytes.capacity() as u64,
+            })
+            .sum();
+        buffers + (self.sources.capacity() * std::mem::size_of::<ImageSource>()) as u64
+    }
+
     pub fn image_count(&self) -> usize {
         self.items.iter().filter(|x| x.kind() == Kind::Image).count()
     }
@@ -211,11 +237,26 @@ impl Processor {
         detail: &str,
         bounded: Option<(&PlanBudget, Option<&StopToken>)>,
     ) -> Result<ProcessedMedia> {
+        self.process_inner(entries, detail, bounded, false)
+    }
+
+    /// Online first pass at default detail, with sources for a possible second pass.
+    pub(crate) fn process_for_reread(&self, entries: &Value) -> Result<ProcessedMedia> {
+        self.process_inner(entries, "default", None, true)
+    }
+
+    fn process_inner(
+        &self,
+        entries: &Value,
+        detail: &str,
+        bounded: Option<(&PlanBudget, Option<&StopToken>)>,
+        keep_images: bool,
+    ) -> Result<ProcessedMedia> {
         let budget = bounded.map(|(b, _)| b);
         let stop = bounded.and_then(|(_, s)| s);
         let max_soft = match detail {
-            "default" => 280,
-            "high" => 1120,
+            "default" => DEFAULT_IMAGE_TOKENS,
+            "high" => HIGH_IMAGE_TOKENS,
             _ => anyhow::bail!("detail must be default or high"),
         };
         let entries = entries
@@ -223,6 +264,7 @@ impl Processor {
             .filter(|v| !v.is_empty() && v.len() <= MAX_ITEMS)
             .context("media must contain 1..8 image/audio objects")?;
         let mut items = Vec::with_capacity(entries.len());
+        let mut sources = Vec::new();
         let mut processed_bytes = 0usize;
         for (i, entry) in entries.iter().enumerate() {
             if let Some(stop) = stop {
@@ -246,9 +288,18 @@ impl Processor {
                 .with_context(|| format!("media {i}: invalid base64"))?;
             ensure!(raw.len() <= MAX_BYTES, "media {i}: more than 20 MiB");
             let item = match entry.get("type").and_then(Value::as_str) {
-                Some("image") => Input::Image(
-                    image(&raw, max_soft, self.unified, budget).with_context(|| format!("media {i}: image"))?,
-                ),
+                Some("image") => {
+                    let (input, rgb) =
+                        image(&raw, max_soft, self.unified, budget).with_context(|| format!("media {i}: image"))?;
+                    if keep_images {
+                        sources.push(if rgb.as_raw().capacity() <= MAX_BYTES {
+                            ImageSource::Pixels(rgb)
+                        } else {
+                            ImageSource::Encoded(raw)
+                        });
+                    }
+                    Input::Image(input)
+                }
                 Some("audio") => Input::Audio(
                     audio(&raw, self.max_audio_seconds, self.unified, budget)
                         .with_context(|| format!("media {i}: audio"))?,
@@ -265,11 +316,40 @@ impl Processor {
             ensure!(processed_bytes <= 256 * 1024 * 1024, "media processed features exceed 256 MiB");
             items.push(item);
         }
-        Ok(ProcessedMedia { items, high_detail: detail == "high", asset_markers: None })
+        Ok(ProcessedMedia { items, high_detail: detail == "high", asset_markers: None, asset_text_bytes: 0, sources })
+    }
+
+    /// Build new patches only if an uncertain answer actually needs them. Preserve the interleaving
+    /// and the original audio features, including any resampling and padding.
+    pub(crate) fn reread_images(&self, media: &ProcessedMedia, max_soft: usize) -> Result<ProcessedMedia> {
+        ensure!(matches!(max_soft, 560 | HIGH_IMAGE_TOKENS), "invalid second image budget");
+        let mut sources = media.sources.iter();
+        let mut items = Vec::with_capacity(media.items.len());
+        for item in &media.items {
+            items.push(match item {
+                Input::Image(_) => Input::Image(match sources.next().context("missing original image for reread")? {
+                    ImageSource::Pixels(rgb) => image_features(rgb, max_soft, self.unified, None)?,
+                    ImageSource::Encoded(raw) => image(raw, max_soft, self.unified, None)?.0,
+                }),
+                Input::Audio(audio) => Input::Audio(audio.clone()),
+            });
+        }
+        Ok(ProcessedMedia {
+            items,
+            high_detail: max_soft == HIGH_IMAGE_TOKENS,
+            asset_markers: media.asset_markers.clone(),
+            asset_text_bytes: media.asset_text_bytes,
+            sources: Vec::new(),
+        })
     }
 }
 
-fn image(raw: &[u8], max_soft: usize, unified: bool, budget: Option<&PlanBudget>) -> Result<ImageInput> {
+fn image(
+    raw: &[u8],
+    max_soft: usize,
+    unified: bool,
+    budget: Option<&PlanBudget>,
+) -> Result<(ImageInput, image::RgbImage)> {
     use image::ImageDecoder;
     // padded features depend on `detail` only: reserved before decoding and kept with the plan
     let features = reserve(budget, PlanStage::ImageFeatures, || {
@@ -292,6 +372,18 @@ fn image(raw: &[u8], max_soft: usize, unified: bool, budget: Option<&PlanBudget>
     let _rgb_buffer = reserve(budget, PlanStage::ImageBuffer, || u64::from(w) * u64::from(h) * 3)?;
     let rgb = decoded.into_rgb8();
     drop(decoded_buffer);
+    let input = image_features(&rgb, max_soft, unified, budget)?;
+    retain(features);
+    Ok((input, rgb))
+}
+
+fn image_features(
+    rgb: &image::RgbImage,
+    max_soft: usize,
+    unified: bool,
+    budget: Option<&PlanBudget>,
+) -> Result<ImageInput> {
+    let (w, h) = rgb.dimensions();
     let factor = ((max_soft * 9 * 16 * 16) as f64 / (f64::from(w) * f64::from(h))).sqrt();
     let mut height = ((factor * f64::from(h) / 48.0).floor() as usize) * 48;
     let mut width = ((factor * f64::from(w) / 48.0).floor() as usize) * 48;
@@ -305,7 +397,7 @@ fn image(raw: &[u8], max_soft: usize, unified: bool, budget: Option<&PlanBudget>
     }
     ensure!(height.checked_mul(width).is_some_and(|n| n <= max_soft * 9 * 16 * 16), "image patch budget exceeded");
     let _resized = reserve(budget, PlanStage::Bicubic, || bicubic_bound(rgb.width(), rgb.height(), width, height))?;
-    let rgb = bicubic_rgb(&rgb, width, height)?;
+    let rgb = bicubic_rgb(rgb, width, height)?;
     let size = if unified { 48 } else { 16 };
     let (pw, ph) = (width / size, height / size);
     let real = pw * ph;
@@ -328,7 +420,6 @@ fn image(raw: &[u8], max_soft: usize, unified: bool, budget: Option<&PlanBudget>
             }
         }
     }
-    retain(features);
     Ok(ImageInput { patches, positions, patch_dim: dim, soft_tokens: soft, patch_width: pw, patch_height: ph })
 }
 

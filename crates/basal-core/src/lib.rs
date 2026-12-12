@@ -24,6 +24,7 @@ pub mod pyjson;
 pub mod rank;
 pub mod ranking;
 pub mod request;
+pub mod reread;
 pub mod risk;
 pub mod rules;
 pub mod sets;
