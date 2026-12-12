@@ -11,15 +11,8 @@ internal sealed class AnswerCompletion
 {
     private TypedDecisionResponse? response;
 
-    internal TAnswer Get<TAnswer>(AnswerBinding binding) where TAnswer : AnswerResult
-    {
-        if (binding.Prepared)
-            throw new InvalidOperationException("Prepared fields describe questions; read answers from the returned response.Answers");
-        var completed = Volatile.Read(ref response)
-            ?? throw new InvalidOperationException("Answer fields are available only after a successful DecideAsync");
-        return (TAnswer)completed.Answer(binding.Id
-            ?? throw new InvalidOperationException("Answer fields must be returned as named members of the factory result"));
-    }
+    internal TypedDecisionResponse Response => Volatile.Read(ref response)
+        ?? throw new InvalidOperationException("Answer fields are available only after a successful DecideAsync");
 
     internal void Complete(TypedDecisionResponse value) => Volatile.Write(ref response, value);
 }
@@ -56,16 +49,49 @@ public class AnswerField<TAnswer> : IAnswerField where TAnswer : AnswerResult
     AnswerBinding IAnswerField.Binding => binding;
     object IAnswerField.Copy(AnswerBinding newBinding) => Copy(newBinding);
     internal virtual AnswerField<TAnswer> Copy(AnswerBinding newBinding) => new(newBinding);
-    /// <summary>The checked record for this request and ID; throws before successful completion.</summary>
-    public TAnswer Result => binding.Completion.Get<TAnswer>(binding);
+    private string Id => binding.Id
+        ?? throw new InvalidOperationException("Answer fields must be returned as named members of the factory result");
+    private TypedDecisionResponse Response => binding.Prepared
+        ? throw new InvalidOperationException("Prepared fields describe questions; read answers from the returned response.Answers")
+        : binding.Completion.Response;
+    private AnswerResult? Outcome => Response.Answer(Id);
+    /// <summary>Whether ask_if skipped this question.</summary>
+    public bool Skipped => Outcome is null;
+    /// <summary>Individual question error when the server returned one.</summary>
+    public QuestionError? Error => Outcome as QuestionError;
+    /// <summary>Trace, including skipped and failed questions.</summary>
+    public QuestionTrace? Trace => Response.Trace?.GetValueOrDefault(Id);
+    /// <summary>Whether a successful answer was sampled for human review.</summary>
+    public bool? Review => Outcome?.Review;
+    /// <summary>Checked result, null when skipped or answered with an error.</summary>
+    public TAnswer? ResultOrNull => Outcome is TAnswer result and not QuestionError ? result : null;
+    /// <summary>Checked result. Throws on early access or if this question has no successful result.</summary>
+    public TAnswer Result => ResultOrNull
+        ?? throw new InvalidOperationException("No result for this question. Check Skipped and Error first.");
     /// <summary>Supporting spans, empty when absent.</summary>
     public IReadOnlyList<EvidenceSpan> Evidence => Result.Evidence;
     /// <summary>Additional native result fields.</summary>
     public IReadOnlyDictionary<string, JsonElement> Extra => Result.Extra;
 }
 
+/// <summary>Shared fields for choice, noul and score decisions.</summary>
+public abstract class CalibratedField<TAnswer> : AnswerField<TAnswer> where TAnswer : CalibratedResult
+{
+    internal CalibratedField(AnswerBinding binding) : base(binding) { }
+    /// <summary>Requested answer-set coverage.</summary>
+    public double? Coverage => Result.Coverage;
+    /// <summary>Covered answer keys.</summary>
+    public IReadOnlyList<string>? AnswerSet => Result.AnswerSet;
+    /// <summary>Coverage fallback explanation.</summary>
+    public string? CoverageNote => Result.CoverageNote;
+    /// <summary>Whether the answer failed the requested error target.</summary>
+    public bool? Abstain => Result.Abstain;
+    /// <summary>Warning about an unavailable certificate.</summary>
+    public string? MaxError => Result.MaxError;
+}
+
 /// <summary>A named, checked choice answer.</summary>
-public sealed class ChoiceField : AnswerField<ChoiceResult>
+public sealed class ChoiceField : CalibratedField<ChoiceResult>
 {
     internal ChoiceField(AnswerBinding binding) : base(binding) { }
     internal override ChoiceField Copy(AnswerBinding binding) => new(binding);
@@ -78,12 +104,14 @@ public sealed class ChoiceField : AnswerField<ChoiceResult>
 }
 
 /// <summary>A named, checked yes/no answer.</summary>
-public sealed class NoulField : AnswerField<NoulResult>
+public sealed class NoulField : CalibratedField<NoulResult>
 {
     internal NoulField(AnswerBinding binding) : base(binding) { }
     internal override NoulField Copy(AnswerBinding binding) => new(binding);
     /// <summary>Probability of yes.</summary>
     public double Noul => Result.Noul;
+    /// <summary>Additional rule decision, when requested.</summary>
+    public RuleDecision? Decision => Result.Decision;
     /// <summary>Native confidence.</summary>
     public double Confidence => Result.Confidence;
     /// <summary>Outcome probabilities.</summary>
@@ -91,12 +119,14 @@ public sealed class NoulField : AnswerField<NoulResult>
 }
 
 /// <summary>A named, checked score answer.</summary>
-public sealed class ScoreField : AnswerField<ScoreResult>
+public sealed class ScoreField : CalibratedField<ScoreResult>
 {
     internal ScoreField(AnswerBinding binding) : base(binding) { }
     internal override ScoreField Copy(AnswerBinding binding) => new(binding);
     /// <summary>The native score.</summary>
     public double Score => Result.Score;
+    /// <summary>Additional rule decision, when requested.</summary>
+    public RuleDecision? Decision => Result.Decision;
     /// <summary>Native confidence.</summary>
     public double Confidence => Result.Confidence;
     /// <summary>Ordered score labels.</summary>
@@ -154,28 +184,28 @@ public sealed class ActField : AnswerField<ActResult>
 /// <summary>A named, checked tool routing result.</summary>
 public sealed class ToolField : AnswerField<ToolResult>
 {
-    internal ToolField(AnswerBinding binding):base(binding) { }
-    internal override ToolField Copy(AnswerBinding binding)=>new(binding);
+    internal ToolField(AnswerBinding binding) : base(binding) { }
+    internal override ToolField Copy(AnswerBinding binding) => new(binding);
     /// <summary>Selected single tool.</summary>
-    public string? Tool=>Result.Tool;
+    public string? Tool => Result.Tool;
     /// <summary>Whether an actual tool was selected.</summary>
-    public bool Call=>Result.Call;
+    public bool Call => Result.Call;
     /// <summary>Selected tool set.</summary>
-    public IReadOnlyList<string> Tools=>Result.Tools;
+    public IReadOnlyList<string> Tools => Result.Tools;
     /// <summary>Ranked candidates.</summary>
-    public IReadOnlyList<ToolRanking> Ranking=>Result.Ranking;
+    public IReadOnlyList<ToolRanking> Ranking => Result.Ranking;
     /// <summary>Complete routing probabilities.</summary>
-    public IReadOnlyDictionary<string,double> Probabilities=>Result.Probabilities;
+    public IReadOnlyDictionary<string, double> Probabilities => Result.Probabilities;
     /// <summary>Single-tool confidence, null in multi mode.</summary>
-    public double? Confidence=>Result.Confidence;
+    public double? Confidence => Result.Confidence;
     /// <summary>Multi-tool selection score and constraints.</summary>
-    public MultiResult? Selection=>Result.Selection;
+    public MultiResult? Selection => Result.Selection;
     /// <summary>Whether the certified single-tool decision was deferred, when reported.</summary>
-    public bool? Deferred=>Result.Deferred;
+    public bool? Deferred => Result.Deferred;
     /// <summary>Refused tool on deferral.</summary>
-    public string? Refused=>Result.Refused;
+    public string? Refused => Result.Refused;
     /// <summary>Optional native certified error target warning.</summary>
-    public string? MaxError=>Result.MaxError;
+    public string? MaxError => Result.MaxError;
 }
 /// <summary>Create typed question and answer fields. Factory methods infer IDs from the returned object's member names.
 /// Use only inside a synchronous Prepare or DecideAsync factory; builders are not thread-safe.</summary>
@@ -332,9 +362,9 @@ public sealed partial class QuestionBuilder
     /// <summary>Reuse an action definition in a fresh named answer field.</summary>
     public ActField Act(ActQuestion question) => new(Register(question));
     /// <summary>Create a tool routing field.</summary>
-    public ToolField Tool(string instructions,IReadOnlyList<System.Text.Json.Nodes.JsonObject> tools,ToolOptions? options=null)=>Tool(ITSOL.Basal.Questions.Tool(instructions,tools,options));
+    public ToolField Tool(string instructions, IReadOnlyList<System.Text.Json.Nodes.JsonObject> tools, ToolOptions? options = null) => Tool(ITSOL.Basal.Questions.Tool(instructions, tools, options));
     /// <summary>Reuse a tool definition in a fresh named field.</summary>
-    public ToolField Tool(ToolQuestion question)=>new(Register(question));
+    public ToolField Tool(ToolQuestion question) => new(Register(question));
     /// <summary>Create a named field for a generic definition; read its Result property.</summary>
     public AnswerField<TAnswer> From<TAnswer>(QuestionSpec<TAnswer> question) where TAnswer : AnswerResult => new(Register(question));
 
@@ -372,4 +402,6 @@ public sealed class TypedDecisionResponse<TAnswers> where TAnswers : notnull
     public string Model => response.Model;
     /// <summary>Server usage.</summary>
     public Usage Usage => response.Usage;
+    /// <summary>Decision traces keyed by wire ID.</summary>
+    public IReadOnlyDictionary<string, QuestionTrace>? Trace => response.Trace;
 }

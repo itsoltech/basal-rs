@@ -1,6 +1,5 @@
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using ITSOL.Basal;
 
 /// <summary>Both batch submission paths. Run with <c>dotnet run -- batch</c> against a server with the Batch API enabled.</summary>
@@ -8,10 +7,14 @@ internal static class BatchFlows
 {
     public static async Task RunAsync(BasalClient client, CancellationToken cancellationToken = default)
     {
-        var body = JsonNode.Parse("""{"state":"A damaged phone.","questions":{"urgent":{"type":"noul","instructions":"Is it urgent?"}}}""")!;
+        var request = new DecisionRequest
+        {
+            State = "A damaged phone.",
+            Questions = new() { ["urgent"] = new Question { Type = "noul", Instructions = "Is it urgent?" } }
+        };
 
         // OpenAI-shaped resources: upload a JSONL file, create, retrieve, read the content.
-        var jsonl = JsonSerializer.Serialize(new BatchInputLine { CustomId = "ticket-1", Body = body.DeepClone() }) + "\n";
+        var jsonl = JsonSerializer.Serialize(new BatchInputLine { CustomId = "ticket-1", Body = request.ToJson() }) + "\n";
         var input = await client.Files.CreateAsync(Encoding.UTF8.GetBytes(jsonl), "tickets.jsonl", cancellationToken: cancellationToken);
         var batch = await client.Batches.CreateAsync(new CreateBatchRequest { InputFileId = input.Id },
             cancellationToken: cancellationToken);
@@ -23,7 +26,7 @@ internal static class BatchFlows
         try
         {
             batch = await client.Batches.CreateAsync(
-                [new BatchInputLine { CustomId = "ticket-2", Body = body.DeepClone() }],
+                [new BatchInputLine { CustomId = "ticket-2", Body = request.ToJson() }],
                 new CreateBatchOptions { Metadata = new Dictionary<string, string> { ["job"] = "tickets" } }, cancellationToken);
         }
         catch (Exception error) when (error is IBatchSubmissionFailure failure)

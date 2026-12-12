@@ -7,7 +7,7 @@ namespace ITSOL.Basal;
 /// <summary>Native Basal question. The server validates fields and model capabilities.</summary>
 public sealed class Question
 {
-    /// <summary>choice (default), noul, score, multi, act, tool, classify, verify, compress or extract.</summary>
+    /// <summary>choice (default), noul, score, multi, act, tool or rank.</summary>
     [JsonPropertyName("type")] public string? Type { get; init; }
     /// <summary>Instruction text or another native JSON value.</summary>
     [JsonPropertyName("instructions")] public JsonNode? Instructions { get; init; }
@@ -31,8 +31,16 @@ public sealed class Question
     [JsonPropertyName("costs")] public JsonNode? Costs { get; init; }
     /// <summary>Act defer action name.</summary>
     [JsonPropertyName("defer_action")] public string? DeferAction { get; init; }
-    /// <summary>Certified error target: a number for primitives, a number or array for classify/verify.</summary>
-    [JsonPropertyName("max_error")] public JsonNode? MaxError { get; init; }
+    /// <summary>Answer keys accepted from each named question. Values can also be JSON scalars.</summary>
+    [JsonPropertyName("ask_if")] public JsonObject? AskIf { get; init; }
+    /// <summary>Dependencies checked by the server, without adding previous answers to the prompt.</summary>
+    [JsonPropertyName("depends_on")] public IReadOnlyList<string>? DependsOn { get; init; }
+    /// <summary>Requested answer-set coverage for choice, noul or score.</summary>
+    [JsonPropertyName("coverage")] public double? Coverage { get; init; }
+    /// <summary>Certified error target for abstention or deferral.</summary>
+    [JsonPropertyName("max_error")] public double? MaxError { get; init; }
+    /// <summary>Rule ID for a noul or score decision (experimental).</summary>
+    [JsonPropertyName("decision_rule")] public string? DecisionRule { get; init; }
     /// <summary>threshold, exact, iou or f1.</summary>
     [JsonPropertyName("objective")] public string? Objective { get; init; }
     /// <summary>Mutually exclusive labels.</summary>
@@ -51,24 +59,26 @@ public sealed class Question
     [JsonPropertyName("description_chars")] public int? DescriptionChars { get; init; }
     /// <summary>Select a set of tools.</summary>
     [JsonPropertyName("multi")] public bool? Multi { get; init; }
-    /// <summary>Task labels.</summary>
-    [JsonPropertyName("labels")] public JsonNode? Labels { get; init; }
-    /// <summary>Multi-label classification.</summary>
-    [JsonPropertyName("multi_label")] public bool? MultiLabel { get; init; }
-    /// <summary>Add the none-of-the-above category.</summary>
-    [JsonPropertyName("none")] public bool? None { get; init; }
-    /// <summary>Claims to verify.</summary>
-    [JsonPropertyName("claims")] public JsonNode? Claims { get; init; }
-    /// <summary>Binary verification.</summary>
-    [JsonPropertyName("binary")] public bool? Binary { get; init; }
-    /// <summary>Compression segmentation.</summary>
-    [JsonPropertyName("unit")] public string? Unit { get; init; }
-    /// <summary>Compression retention target.</summary>
-    [JsonPropertyName("keep_ratio")] public double? KeepRatio { get; init; }
-    /// <summary>Minimum retained units.</summary>
-    [JsonPropertyName("min_keep")] public int? MinKeep { get; init; }
-    /// <summary>Extraction schema.</summary>
-    [JsonPropertyName("schema")] public JsonObject? Schema { get; init; }
+    /// <summary>Rank candidates as a key-to-text object, list of texts or list of candidate objects.</summary>
+    [JsonPropertyName("candidates")] public JsonNode? Candidates { get; init; }
+    /// <summary>Name used to number rank candidates.</summary>
+    [JsonPropertyName("label")] public string? Label { get; init; }
+    /// <summary>Heading above the candidate list.</summary>
+    [JsonPropertyName("list_title")] public string? ListTitle { get; init; }
+    /// <summary>Screening chunk size, or zero for automatic grouping.</summary>
+    [JsonPropertyName("chunk")] public int? Chunk { get; init; }
+    /// <summary>Final shortlist size, or zero to skip the final choice.</summary>
+    [JsonPropertyName("top")] public int? Top { get; init; }
+    /// <summary>Prompt for the final choice.</summary>
+    [JsonPropertyName("choice_instructions")] public string? ChoiceInstructions { get; init; }
+    /// <summary>auto, screen or shortlist.</summary>
+    [JsonPropertyName("choice_context")] public string? ChoiceContext { get; init; }
+    /// <summary>state_first or candidates_first.</summary>
+    [JsonPropertyName("order")] public string? Order { get; init; }
+    /// <summary>Nonnegative weights by candidate key.</summary>
+    [JsonPropertyName("prior")] public IReadOnlyDictionary<string, double>? Prior { get; init; }
+    /// <summary>Maximum number of ranking entries to return.</summary>
+    [JsonPropertyName("limit")] public int? Limit { get; init; }
     /// <summary>Additional native fields. Do not repeat named fields above.</summary>
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
 }
@@ -76,14 +86,19 @@ public sealed class Question
 /// <summary>Request to POST /v1/basal.</summary>
 public sealed class DecisionRequest
 {
+    /// <summary>Detached native request for a JSONL batch, omitting unset options just like DecideAsync.</summary>
+    public JsonObject ToJson() => JsonSerializer.SerializeToNode(this, BasalClient.JsonOptions)!.AsObject();
+
     /// <summary>Non-null native JSON state.</summary>
     [JsonPropertyName("state")] public required JsonNode State { get; init; }
     /// <summary>Question IDs mapped to native questions.</summary>
     [JsonPropertyName("questions")] public required Dictionary<string, Question> Questions { get; init; }
     /// <summary>Exact basal-rs model name; omitted uses the server default.</summary>
     [JsonPropertyName("model")] public string? Model { get; init; }
-    /// <summary>off or auto (basal-1.5).</summary>
-    [JsonPropertyName("facts")] public string? Facts { get; init; }
+    /// <summary>Fail the request (request) or report individual question errors (per_question).</summary>
+    [JsonPropertyName("errors")] public string? Errors { get; init; }
+    /// <summary>Include per-question decision traces.</summary>
+    [JsonPropertyName("trace")] public bool? Trace { get; init; }
     /// <summary>off, auto or force. Null is omitted; the server rejects an explicit wire null.</summary>
     [JsonPropertyName("think")] public string? Think { get; init; }
     /// <summary>Include generated notes, when explicitly requested.</summary>
@@ -114,10 +129,28 @@ public sealed class EvidenceSpan
 }
 
 /// <summary>Native answer; fields for other question types are null.</summary>
-public sealed class Answer
+public sealed class Answer : IJsonOnDeserialized
 {
-    /// <summary>choice, noul, score, multi, act, tool, classify, verify, compress or extract.</summary>
-    [JsonPropertyName("type")] public required string Type { get; init; }
+    /// <summary>choice, noul, score, multi, act, tool or rank. Absent for question errors.</summary>
+    [JsonPropertyName("type")] public string? Type { get; init; }
+    /// <summary>Individual question error message.</summary>
+    [JsonPropertyName("error")] public string? Error { get; init; }
+    /// <summary>Individual question error code.</summary>
+    [JsonPropertyName("code")] public string? Code { get; init; }
+    /// <summary>Optional reason a decision rule was rejected.</summary>
+    [JsonPropertyName("decision_rules_code")] public string? DecisionRulesCode { get; init; }
+    /// <summary>Whether this answer was sampled for human review.</summary>
+    [JsonPropertyName("review")] public bool? Review { get; init; }
+    /// <summary>Requested coverage returned with an answer set.</summary>
+    [JsonPropertyName("coverage")] public double? Coverage { get; init; }
+    /// <summary>Answer keys at the requested coverage, most probable first.</summary>
+    [JsonPropertyName("answer_set")] public IReadOnlyList<string>? AnswerSet { get; init; }
+    /// <summary>Explanation when coverage includes every option as a fallback.</summary>
+    [JsonPropertyName("coverage_note")] public string? CoverageNote { get; init; }
+    /// <summary>Whether the answer failed the requested error target.</summary>
+    [JsonPropertyName("abstain")] public bool? Abstain { get; init; }
+    /// <summary>Additional decision made by a noul or score rule.</summary>
+    [JsonPropertyName("decision")] public RuleDecision? Decision { get; init; }
     /// <summary>Native probabilities; independent P(yes) values for multi.</summary>
     [JsonPropertyName("probabilities")] public Dictionary<string, double> Probabilities { get; init; } = [];
     /// <summary>Max probability for choice/noul/score/act; multi uses set_confidence.</summary>
@@ -164,46 +197,39 @@ public sealed class Answer
     [JsonPropertyName("call")] public bool? Call { get; init; }
     /// <summary>Whether this is a multi-tool result.</summary>
     [JsonPropertyName("multi")] public bool? Multi { get; init; }
-    /// <summary>Ranked tool candidates.</summary>
-    [JsonPropertyName("ranking")] public IReadOnlyList<ToolRanking>? Ranking { get; init; }
+    /// <summary>Ranked tool candidates, for a tool question with rank.</summary>
+    [JsonIgnore]
+    public IReadOnlyList<ToolRanking>? Ranking
+    {
+        get => NativeRanking as IReadOnlyList<ToolRanking>;
+        init => NativeRanking = value;
+    }
+    /// <summary>Ordered ranking entries, for a rank question.</summary>
+    [JsonIgnore]
+    public IReadOnlyList<RankEntry>? CandidateRanking
+    {
+        get => NativeRanking as IReadOnlyList<RankEntry>;
+        init => NativeRanking = value;
+    }
+    // Both shapes use "ranking". Wait for "type" regardless of the order of the JSON properties.
+    [JsonInclude, JsonPropertyName("ranking")] internal object? NativeRanking { get; private set; }
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        if (Type is null && (string.IsNullOrEmpty(Error) || string.IsNullOrEmpty(Code)))
+            throw new JsonException("An answer needs a type or an individual question error and code");
+        if (NativeRanking is JsonElement entries)
+            NativeRanking = Type == "rank" ? entries.Deserialize<List<RankEntry>>() : entries.Deserialize<List<ToolRanking>>();
+    }
+    /// <summary>Key of the highest ranked candidate.</summary>
+    [JsonPropertyName("top")] public string? Top { get; init; }
+    /// <summary>Number of candidates before the result limit.</summary>
+    [JsonPropertyName("candidates")] public int? Candidates { get; init; }
+    /// <summary>Number of screening and choice requests.</summary>
+    [JsonPropertyName("requests")] public int? Requests { get; init; }
+    /// <summary>Experimental feature marker.</summary>
+    [JsonPropertyName("experimental")] public bool? Experimental { get; init; }
     /// <summary>Optional supporting spans.</summary>
     [JsonPropertyName("evidence")] public List<EvidenceSpan>? Evidence { get; init; }
-    /// <summary>Experimental task marker.</summary>
-    [JsonPropertyName("experimental")] public bool? Experimental { get; init; }
-    /// <summary>Single classification label.</summary>
-    [JsonPropertyName("label")] public string? Label { get; init; }
-    /// <summary>Top classification label.</summary>
-    [JsonPropertyName("top_label")] public string? TopLabel { get; init; }
-    /// <summary>Selected classification labels.</summary>
-    [JsonPropertyName("labels")] public IReadOnlyList<string>? Labels { get; init; }
-    /// <summary>Classification scores.</summary>
-    [JsonPropertyName("scores")] public Dictionary<string,double>? Scores { get; init; }
-    /// <summary>Task-specific certified automation; null means unavailable.</summary>
-    [JsonPropertyName("automated")] public Dictionary<string,bool?>? Automated { get; init; }
-    /// <summary>Per-claim verification.</summary>
-    [JsonPropertyName("claims")] public Dictionary<string,ClaimResult>? Claims { get; init; }
-    /// <summary>Whether every claim is supported.</summary>
-    [JsonPropertyName("all_supported")] public bool? AllSupported { get; init; }
-    /// <summary>Flagged claim keys.</summary>
-    [JsonPropertyName("not_supported")] public IReadOnlyList<string>? NotSupported { get; init; }
-    /// <summary>Compressed source text.</summary>
-    [JsonPropertyName("compressed")] public string? Compressed { get; init; }
-    /// <summary>Kept source unit indices.</summary>
-    [JsonPropertyName("kept")] public IReadOnlyList<int>? Kept { get; init; }
-    /// <summary>Original source units.</summary>
-    [JsonPropertyName("units")] public IReadOnlyList<CompressionUnit>? Units { get; init; }
-    /// <summary>Compression segmentation.</summary>
-    [JsonPropertyName("unit")] public string? Unit { get; init; }
-    /// <summary>Source Unicode code point count.</summary>
-    [JsonPropertyName("original_chars")] public int? OriginalChars { get; init; }
-    /// <summary>Compressed Unicode code point count.</summary>
-    [JsonPropertyName("compressed_chars")] public int? CompressedChars { get; init; }
-    /// <summary>Character retention ratio.</summary>
-    [JsonPropertyName("ratio")] public double? Ratio { get; init; }
-    /// <summary>Nested extracted data.</summary>
-    [JsonPropertyName("data")] public JsonObject? Data { get; init; }
-    /// <summary>Extraction provenance.</summary>
-    [JsonPropertyName("fields")] public Dictionary<string,ExtractField>? Fields { get; init; }
     /// <summary>Future answer fields, including raw think and meta objects with all nested keys.</summary>
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
 }
@@ -215,6 +241,12 @@ public sealed class Usage
     [JsonPropertyName("input_tokens")] public required long InputTokens { get; init; }
     /// <summary>Generated notes/stop/EOS tokens may contribute, including a skipped second prompt.</summary>
     [JsonPropertyName("output_tokens")] public required long OutputTokens { get; init; }
+    /// <summary>IDs of questions answered with errors, in request order.</summary>
+    [JsonPropertyName("errors")] public IReadOnlyList<string>? Errors { get; init; }
+    /// <summary>IDs of questions skipped by ask_if.</summary>
+    [JsonPropertyName("skipped")] public IReadOnlyList<string>? Skipped { get; init; }
+    /// <summary>Subrequests of a decision including rank questions.</summary>
+    [JsonPropertyName("requests")] public long? Requests { get; init; }
     /// <summary>Optional question count.</summary>
     [JsonPropertyName("questions")] public long? Questions { get; init; }
     /// <summary>Optional branch count; not multiplied by option orders.</summary>
@@ -242,8 +274,10 @@ public sealed class DecisionResponse
 {
     /// <summary>Model actually used.</summary>
     [JsonPropertyName("model")] public required string Model { get; init; }
-    /// <summary>Native answers keyed by question ID.</summary>
-    [JsonPropertyName("answers")] public required Dictionary<string, Answer> Answers { get; init; }
+    /// <summary>Answers or error objects keyed by question ID. Skipped answers are null.</summary>
+    [JsonPropertyName("answers")] public required Dictionary<string, Answer?> Answers { get; init; }
+    /// <summary>Traces keyed by question ID, including skipped and failed questions.</summary>
+    [JsonPropertyName("trace")] public IReadOnlyDictionary<string, QuestionTrace>? Trace { get; init; }
     /// <summary>Server-reported usage.</summary>
     [JsonPropertyName("usage")] public required Usage Usage { get; init; }
     /// <summary>Future envelope fields.</summary>
@@ -262,7 +296,7 @@ public sealed class ModelMetadata
     /// <summary>Enabled media kinds.</summary>
     [JsonPropertyName("media")] public IReadOnlyList<string>? Media { get; init; }
     /// <summary>Temperature by primitive.</summary>
-    [JsonPropertyName("temperature_per_prim")] public Dictionary<string,double>? TemperaturePerPrim { get; init; }
+    [JsonPropertyName("temperature_per_prim")] public Dictionary<string, double>? TemperaturePerPrim { get; init; }
     /// <summary>Effective prompt layout, when reported.</summary>
     [JsonPropertyName("layout"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Layout { get; init; }
     /// <summary>Calibration warning, when reported.</summary>
@@ -283,5 +317,105 @@ public sealed class ModelsResponse
     /// <summary>Served models.</summary>
     [JsonPropertyName("models")] public required List<ModelMetadata> Models { get; init; }
     /// <summary>Future discovery fields.</summary>
+    [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
+}
+
+/// <summary>Experimental decision on the existing noul or score probabilities.</summary>
+public sealed class RuleDecision
+{
+    /// <summary>Selected outcome key.</summary>
+    [JsonPropertyName("key")] public string? Key { get; init; }
+    /// <summary>Zero-based index in the answer space.</summary>
+    [JsonPropertyName("index")] public int? Index { get; init; }
+    /// <summary>Rule method, for example argmax, threshold or round.</summary>
+    [JsonPropertyName("method")] public string? Method { get; init; }
+    /// <summary>Selected rule identifier.</summary>
+    [JsonPropertyName("rule_id")] public string? RuleId { get; init; }
+    /// <summary>Rule set identifier when a file was used.</summary>
+    [JsonPropertyName("rules_id")] public string? RulesId { get; init; }
+    /// <summary>Digest of the rule file when present.</summary>
+    [JsonPropertyName("rules_sha256")] public string? RulesSha256 { get; init; }
+    /// <summary>Probability of the selected key, which can differ from confidence.</summary>
+    [JsonPropertyName("probability")] public double? Probability { get; init; }
+    /// <summary>Certification status, e.g. map or none.</summary>
+    [JsonPropertyName("certification")] public string? Certification { get; init; }
+    /// <summary>Experimental feature marker.</summary>
+    [JsonPropertyName("experimental")] public bool? Experimental { get; init; }
+    /// <summary>Additional native fields.</summary>
+    [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
+}
+
+/// <summary>Why an answer was given, skipped or refused.</summary>
+public sealed class QuestionTrace
+{
+    /// <summary>Options or actions in order.</summary>
+    [JsonPropertyName("candidates")] public IReadOnlyList<string>? Candidates { get; init; }
+    /// <summary>Answer probabilities, when available.</summary>
+    [JsonPropertyName("probabilities")] public IReadOnlyDictionary<string, double>? Probabilities { get; init; }
+    /// <summary>Chosen option, set, action or tool.</summary>
+    [JsonPropertyName("chosen")] public JsonElement? Chosen { get; init; }
+    /// <summary>Applied confidence or label threshold.</summary>
+    [JsonPropertyName("threshold")] public double? Threshold { get; init; }
+    /// <summary>answer, abstain, defer, act, select, skip or error.</summary>
+    [JsonPropertyName("action")] public string? Action { get; init; }
+    /// <summary>Server explanation.</summary>
+    [JsonPropertyName("reason")] public string? Reason { get; init; }
+    /// <summary>Additional native fields.</summary>
+    [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
+}
+
+/// <summary>GET /v1/capabilities for the default or requested model.</summary>
+public sealed class CapabilitiesResponse
+{
+    /// <summary>Server version.</summary>
+    [JsonPropertyName("version")] public string? Version { get; init; }
+    /// <summary>Selected model.</summary>
+    [JsonPropertyName("model")] public string? Model { get; init; }
+    /// <summary>Serving mode.</summary>
+    [JsonPropertyName("mode")] public string? Mode { get; init; }
+    /// <summary>Exposed HTTP routes.</summary>
+    [JsonPropertyName("endpoints")] public IReadOnlyList<string>? Endpoints { get; init; }
+    /// <summary>Native question types.</summary>
+    [JsonPropertyName("question_types")] public IReadOnlyList<string>? QuestionTypes { get; init; }
+    /// <summary>Types supported by the Decisions endpoint, when present.</summary>
+    [JsonPropertyName("decisions_question_types")] public IReadOnlyList<string>? DecisionsQuestionTypes { get; init; }
+    /// <summary>Option count bounds.</summary>
+    [JsonPropertyName("options")] public IReadOnlyDictionary<string, int>? Options { get; init; }
+    /// <summary>Request options supported by the model.</summary>
+    [JsonPropertyName("request")] public RequestCapabilities? Request { get; init; }
+    /// <summary>Server limits, including rank_max_candidates and context_tokens.</summary>
+    [JsonPropertyName("limits")] public JsonElement? Limits { get; init; }
+    /// <summary>State cache configuration.</summary>
+    [JsonPropertyName("state_cache")] public JsonElement? StateCache { get; init; }
+    /// <summary>Additional server or router fields.</summary>
+    [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
+}
+
+/// <summary>Supported request fields. Empty lists indicate unavailable features.</summary>
+public sealed class RequestCapabilities
+{
+    /// <summary>Prompt languages.</summary>
+    [JsonPropertyName("lang")] public IReadOnlyList<string>? Lang { get; init; }
+    /// <summary>Media kinds.</summary>
+    [JsonPropertyName("media")] public IReadOnlyList<string>? Media { get; init; }
+    /// <summary>Media transports such as base64 and multipart.</summary>
+    [JsonPropertyName("media_upload")] public IReadOnlyList<string>? MediaUpload { get; init; }
+    /// <summary>Image detail levels.</summary>
+    [JsonPropertyName("detail")] public IReadOnlyList<string>? Detail { get; init; }
+    /// <summary>Early exit policies.</summary>
+    [JsonPropertyName("early_exit")] public IReadOnlyList<string>? EarlyExit { get; init; }
+    /// <summary>Thinking modes.</summary>
+    [JsonPropertyName("think")] public IReadOnlyList<string>? Think { get; init; }
+    /// <summary>Whether evidence spans are available.</summary>
+    [JsonPropertyName("evidence")] public bool? Evidence { get; init; }
+    /// <summary>Calibrated coverage levels.</summary>
+    [JsonPropertyName("coverage")] public IReadOnlyList<double>? Coverage { get; init; }
+    /// <summary>Certified targets.</summary>
+    [JsonPropertyName("max_error")] public IReadOnlyList<double>? MaxError { get; init; }
+    /// <summary>Supported trace values.</summary>
+    [JsonPropertyName("trace")] public IReadOnlyList<bool>? Trace { get; init; }
+    /// <summary>Supported error modes.</summary>
+    [JsonPropertyName("errors")] public IReadOnlyList<string>? Errors { get; init; }
+    /// <summary>Additional native fields.</summary>
     [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; init; }
 }

@@ -31,7 +31,7 @@ public sealed class BasalHttpException(int statusCode, JsonNode? body, string? r
 public sealed partial class BasalClient : IDisposable
 {
     private const string SynchronousFactoryRequired = "The answer factory must be synchronous. Await asynchronous work before calling DecideAsync.";
-    private static readonly JsonSerializerOptions JsonOptions = new()
+    internal static readonly JsonSerializerOptions JsonOptions = new()
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
@@ -86,12 +86,21 @@ public sealed partial class BasalClient : IDisposable
     private static int ValidateLimit(int limit)
         => limit > 0 ? limit : throw new ArgumentOutOfRangeException(nameof(limit), "Response byte limit must be positive");
 
-    private async Task<T> SendAsync<T>(HttpMethod method, string path, object? body, CancellationToken cancellationToken)
+    private async Task<T> SendAsync<T>(HttpMethod method, string path, object? body, CancellationToken cancellationToken,
+        IReadOnlyList<MediaFile>? files = null)
     {
         var request = new HttpRequestMessage(method, new Uri(baseUrl, path));
         try
         {
-            if (body is not null) request.Content = new StringContent(JsonSerializer.Serialize(body, JsonOptions), Encoding.UTF8, "application/json");
+            var json = body is null ? null : new StringContent(JsonSerializer.Serialize(body, JsonOptions), Encoding.UTF8, "application/json");
+            if (json is not null && files is { Count: > 0 })
+            {
+                var form = new MultipartFormDataContent();
+                request.Content = form;
+                form.Add(json, "request");
+                foreach (var file in files) AddMediaPart(form, file);
+            }
+            else request.Content = json;
         }
         catch
         {
@@ -99,6 +108,18 @@ public sealed partial class BasalClient : IDisposable
             throw;
         }
         return await SendJsonAsync<T>(request, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static void AddMediaPart(MultipartFormDataContent form, MediaFile file)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        if (!MediaTypeHeaderValue.TryParse(file.ContentType, out var type) || type.MediaType is not string mime ||
+            !(mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase) || mime.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("Expected image/... or audio/... for each media part", nameof(file));
+        var name = Filename(file.Filename);
+        var part = new ReadOnlyMemoryContent(file.Content);
+        part.Headers.ContentType = type;
+        form.Add(part, "media", name);
     }
 
     /// <summary>Send a request (disposing it) and deserialize its JSON answer, read within maxResponseBytes.</summary>
@@ -174,7 +195,7 @@ public sealed partial class BasalClient : IDisposable
     {
         var chunk = new byte[8192];
         long total = 0;
-        for (;;)
+        for (; ; )
         {
             var count = await source.ReadAsync(chunk, cancellationToken).ConfigureAwait(false);
             if (count == 0) return total;
@@ -199,13 +220,17 @@ public sealed partial class BasalClient : IDisposable
         ArgumentNullException.ThrowIfNull(state); ArgumentNullException.ThrowIfNull(questions);
         if (questions.Count == 0) throw new ArgumentException("Questions must not be empty", nameof(questions));
         if (options?.Model is string model) Questions.Text(model, "model");
-        if (options?.Facts is FactsMode facts && !Enum.IsDefined(facts)) throw new ArgumentException("Invalid facts");
         var snapshot = questions.ToArray();
         var wireQuestions = new JsonObject();
         foreach (var (id, question) in snapshot) { Questions.Text(id, "question ID"); ArgumentNullException.ThrowIfNull(question); wireQuestions[id] = question.ToJson(); }
         var request = new JsonObject { ["state"] = state.DeepClone(), ["questions"] = wireQuestions };
         if (options?.Model is string name) request["model"] = name;
-        if (options?.Facts is FactsMode mode) request["facts"] = mode == FactsMode.Auto ? "auto" : "off";
+        if (options?.Errors is string errors)
+        {
+            if (errors is not ("request" or "per_question")) throw new ArgumentException("Invalid errors policy");
+            request["errors"] = errors;
+        }
+        if (options?.Trace is bool trace) request["trace"] = trace;
         if (options?.Think is string think)
         {
             if (think is not ("off" or "auto" or "force")) throw new ArgumentException("Invalid think");
@@ -213,14 +238,22 @@ public sealed partial class BasalClient : IDisposable
         }
         if (options?.ThinkText is bool thinkText) request["think_text"] = thinkText;
         if (options?.EarlyExit is string earlyExit) request["early_exit"] = earlyExit;
-        if(options?.Lang is string lang){if(lang is not ("pl" or "en"))throw new ArgumentException("Invalid lang");request["lang"]=lang;}
-        if(options?.Detail is string detail){if(detail is not ("default" or "high"))throw new ArgumentException("Invalid detail");request["detail"]=detail;}
-        if(options?.Media is { } media){
-            if(media.Count is < 1 or > 8)throw new ArgumentException("Media requires 1 to 8 inputs");
-            foreach(var item in media){ArgumentNullException.ThrowIfNull(item);if(item.Type is not ("image" or "audio"))throw new ArgumentException("Invalid media type");Questions.Text(item.Data,"media data");}
-            request["media"]=JsonSerializer.SerializeToNode(media);
+        if (options?.Lang is string lang) { if (lang is not ("pl" or "en")) throw new ArgumentException("Invalid lang"); request["lang"] = lang; }
+        if (options?.Detail is string detail) { if (detail is not ("default" or "high")) throw new ArgumentException("Invalid detail"); request["detail"] = detail; }
+        if ((options?.Files?.Count ?? 0) > 8 - (options?.Media?.Count ?? 0))
+            throw new ArgumentException("Media and Files support at most 8 inputs in total");
+        if (options?.Media is { } media)
+        {
+            if (media.Count == 0) throw new ArgumentException("Media requires 1 to 8 inputs");
+            foreach (var item in media)
+            {
+                ArgumentNullException.ThrowIfNull(item);
+                if (item.Type is not ("image" or "audio")) throw new ArgumentException("Invalid media type");
+                Questions.Text(item.Data, "media data");
+            }
+            request["media"] = JsonSerializer.SerializeToNode(media);
         }
-        var response = await DecideAsync(request, cancellationToken).ConfigureAwait(false);
+        var response = await DecideAsync(request, cancellationToken, options?.Files).ConfigureAwait(false);
         return new TypedDecisionResponse(response, snapshot);
     }
 
@@ -273,24 +306,34 @@ public sealed partial class BasalClient : IDisposable
         CancellationToken cancellationToken = default)
         => throw new ArgumentException(SynchronousFactoryRequired, nameof(createAnswers));
 
-    /// <summary>POST /v1/basal. Preserves native answer semantics.</summary>
-    public Task<DecisionResponse> DecideAsync(DecisionRequest request, CancellationToken cancellationToken = default)
+    /// <summary>POST /v1/basal. Optional multipart files follow inline media in the request.</summary>
+    public Task<DecisionResponse> DecideAsync(DecisionRequest request, CancellationToken cancellationToken = default,
+        IReadOnlyList<MediaFile>? files = null)
     {
         ArgumentNullException.ThrowIfNull(request);
-        return SendAsync<DecisionResponse>(HttpMethod.Post, "v1/basal", request, cancellationToken);
+        return SendAsync<DecisionResponse>(HttpMethod.Post, "v1/basal", request, cancellationToken, files);
     }
 
     /// <summary>POST a native JSON object, including explicit null instruction values and future request fields.
     /// JsonObject preserves fields exactly; validation belongs to the server.</summary>
-    public Task<DecisionResponse> DecideAsync(JsonObject request, CancellationToken cancellationToken = default)
+    public Task<DecisionResponse> DecideAsync(JsonObject request, CancellationToken cancellationToken = default,
+        IReadOnlyList<MediaFile>? files = null)
     {
         ArgumentNullException.ThrowIfNull(request);
-        return SendAsync<DecisionResponse>(HttpMethod.Post, "v1/basal", request, cancellationToken);
+        return SendAsync<DecisionResponse>(HttpMethod.Post, "v1/basal", request, cancellationToken, files);
     }
 
     /// <summary>GET /v1/models.</summary>
     public Task<ModelsResponse> ModelsAsync(CancellationToken cancellationToken = default)
         => SendAsync<ModelsResponse>(HttpMethod.Get, "v1/models", null, cancellationToken);
+
+    /// <summary>GET /v1/capabilities for the default model or an exact model name.</summary>
+    public Task<CapabilitiesResponse> CapabilitiesAsync(string? model = null, CancellationToken cancellationToken = default)
+    {
+        if (model is not null) Questions.Text(model, nameof(model));
+        var path = model is null ? "v1/capabilities" : "v1/capabilities?model=" + Uri.EscapeDataString(model);
+        return SendAsync<CapabilitiesResponse>(HttpMethod.Get, path, null, cancellationToken);
+    }
 
     /// <summary>Dispose the owned HTTP client. Externally supplied clients remain open.</summary>
     public void Dispose() { if (ownsHttp) http.Dispose(); }

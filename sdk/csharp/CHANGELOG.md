@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### 0.8.0 (local, unpublished)
+
+- **Breaking change.** Remove the `classify`, `verify`, `compress` and `extract` helpers,
+  results and DTO fields retired upstream in 3.0.5. Remove `facts` and `FactsMode`.
+  Rebuild and update positional `DecisionOptions` calls and deconstruction. The raw
+  `Question.MaxError` property is now a single nullable double.
+- Support conditional questions, `errors: "per_question"`, traces and review flags.
+  Answer dictionary values can be null for skipped questions. Individual errors
+  appear as `QuestionError` in the typed map and as an `Answer` without `Type` on
+  the wire. Named fields expose `Skipped`, `Error`, `ResultOrNull` and `Trace`.
+- Expose answer sets, coverage notes and abstention on choice, noul and score,
+  plus experimental rule decisions on noul and score.
+- For threshold selection allow `Min` above `Max`, with the minimum taking precedence.
+  `DecisionRequest.ToJson()` omits unset options when preparing batch records.
+- Add experimental candidate ranking. The raw `Answer.CandidateRanking` exposes
+  rank entries while `Answer.Ranking` keeps the existing tool entries.
+- Add `CapabilitiesAsync` with optional model selection and multipart decision
+  files. Batch/Files, thinking and early-exit options remain available.
+  No new package dependencies.
+
 ### 0.7.0 (local, unpublished)
 
 - Restore optional `apiKey` on both `BasalClient` constructors. When set, every inference and
