@@ -262,7 +262,7 @@ export async function renderBatches(root, ctx) {
     blocked,
     h('section', { class: 'card' }, h('h2', { class: 'section-title' }, 'Upload input'), uploadForm,
       h('details', null, h('summary', null, 'Input format'),
-        h('p', { class: 'hint' }, 'One JSON record per line; the body is a native /v1/basal request. The Playground “curl” tab can generate a line for the current request.'),
+        h('p', { class: 'hint' }, 'Use one native /v1/basal JSON record per line. Ranking, fitted decision rules and multipart media require online requests. The Playground “curl” tab can generate a batch line.'),
         h('pre', { class: 'code-block' }, EXAMPLE_LINE))),
     h('section', { class: 'card' }, h('h2', { class: 'section-title' }, 'Batches'), batches.el),
     h('section', { class: 'card' }, h('div', { class: 'section-row' }, h('h2', { class: 'section-title' }, 'Files'), purposeSel), files.el));

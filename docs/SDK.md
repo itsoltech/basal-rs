@@ -4,12 +4,16 @@ Cztery klienty HTTP obsługują **`POST /v1/basal`** oraz **Batch/Files API**.
 Nie korzystają z kontraktu TypeSafe System One. Nie wymagają GPU ani wag
 modelu po stronie aplikacji. Serwer uruchamiasz osobno przez `basal serve`.
 
-Serwer obsługuje opt-in [natywne thinking](THINKING.md): wire `think`
-off/auto/force i boolean `think_text`, odpowiedź `think`/`meta.think`, usage
-`think_questions` i faktyczne `output_tokens`. Lokalne wersje Python/npm/.NET
-**0.7.0**, Rust **0.8.0** i native OpenAPI **0.4.0** opisują te dodatki.
-Paczki nie zostały przez tę zmianę opublikowane; runtime nowych pól pozostaje
-do weryfikacji osobno od statycznej kompilacji klientów.
+Wersje źródłowe dla API upstream 3.0.5 to Python, npm i C# **0.8.0** oraz
+Rust **0.9.0**. [Natywny kontrakt OpenAPI](../contracts/basal/openapi.json)
+ma wersję **0.5.0**. Wersje w repozytorium mogą wyprzedzać publikację paczek.
+Przed aktualizacją sprawdź [zmiany w odpowiedziach](#api-305) i
+[przewodnik migracji](TASKS.md).
+
+Opcjonalne [natywne thinking](THINKING.md) dodaje pola `think` i `think_text`
+w żądaniu, `think` oraz `meta.think` w odpowiedzi. Serwer raportuje liczbę
+drugich odczytów w `usage.think_questions`, a wygenerowane tokeny uwzględnia
+w `usage.output_tokens`.
 
 Serwer obsługuje też [trained early-exit](EARLY_EXIT.md): `early_exit`
 missing/null wybiera default, jawny string wymaga head-capable backendu
@@ -34,29 +38,24 @@ wyznacza samodzielnie `meta.think.used`.
 Discovery zachowuje opcjonalne `layout`, `calibration_warning`, `think`
 (`default`, `available`, `limits`, `calibration` z `content_sha256` i `status`),
 inventory `early_exit` i `early_exit_default`. Klient nie syntetyzuje tych pól.
-`think`/`meta` w odpowiedzi są dodatkami do dotychczasowych odpowiedzi primitive/task.
+Udana odpowiedź na pytanie może zawierać dodatkowe pola `think` i `meta`.
 Raw `think` zawiera `{skipped:"context"}` albo `{tokens,ms,calibration,no_think:{probabilities,confidence},text?}`;
-`meta.think` zawiera `{used,tokens}` i przy enabled backendzie występuje także dla
-off/ineligible/tasks. Kalibracja thinking ma niezależny identyfikator, inny niż
-answer calibration `validated`/`unvalidated`/`text`.
+Przy włączonej obsłudze thinking serwer dodaje `meta.think` z polami `used`
+i `tokens` również w trybie `off` oraz dla pytań bez drugiego odczytu.
+Kalibracja thinking ma własny identyfikator, niezależny od oznaczenia
+odpowiedzi `validated`/`unvalidated`/`text`.
 
-Python odczytuje dodatki z `response.raw["answers"][id]`, TS również z odpowiedzi
-typowanej, C# z `response.Raw.Answers[id].Extra`, Rust z `response.raw().answers[id].extra`.
-Surowe obiekty zachowują nieznane zagnieżdżone klucze. Convenience views Python/C#/Rust
-mogą pomijać te dodatki; walidacja wymaganych pól odpowiedzi pozostaje obowiązkowa.
-Zamknięte enumy rodzajów pytań nie gwarantują tolerowania dowolnego przyszłego schematu.
+W Pythonie odczytaj dodatki z `response.raw["answers"][id]`, w TS również
+z odpowiedzi typowanej. W C# sprawdź `response.Raw.Answers[id]?.Extra`.
+Rust udostępnia dodatkowe pola udanej odpowiedzi w
+`response.raw().answers[id].required()?.extra`. Przed odczytem uwzględnij
+[pominięcia i błędy pytań](#api-305).
 
-Istniejące konstruktory i formy wywołań pozostają. C# zachowuje pięcioparametrowy
-positional constructor i `Deconstruct` opcji. Nowe publiczne pola Rust `Usage`,
-`ModelMetadata`, `DecisionOptions` mogą łamać pełne struct literals. Również wcześniejsze
-zmiany silnika `PlanCost::thinking_tokens`, `PlanCaps::{thinking,early_exit}`,
-`RequestPlan::{thinking,early_exit}` i prywatne snapshoty ograniczają konstruowanie
-struktur z zewnątrz. Opcjonalność pola nie gwarantuje zgodności źródłowej ani binarnej.
-W Rust i C# klucze usage `lane`, `truncated`, `think_questions` oraz discovery `layout`,
-`calibration_warning`, `think`, `early_exit` i `early_exit_default` trafiają teraz do
-typowanych pól i znikają z map `extra`/`Extra`. Dotychczasowy odczyt z tych map nadal się
-kompiluje, ale nie znajduje klucza (Rust `None`, C# `KeyNotFoundException` przy indeksie);
-po migracji czytaj typowane pola.
+Zmiany pól opcji i obiektów wynikowych mogą wymagać dostosowania wywołań
+konstruktorów C# oraz pełnych literałów struktur Rust. W Rust i C# pola
+`lane`, `truncated`, `think_questions`, `layout`, `calibration_warning`,
+`think`, `early_exit` i `early_exit_default` odczytuj z typowanych struktur
+użycia oraz metadanych modelu.
 
 Hosty agentów mogą też użyć narzędzi `decide`/`decide_many` przez opcjonalne
 HTTP `/mcp` lub `basal mcp` (most stdio do `/v1/basal`). Transporty i schematy
@@ -190,7 +189,7 @@ Obsługa wymaga serwera basal-rs **0.1.12+** z włączonymi batchami oraz SDK:
 Python, TypeScript/JavaScript i C# **0.4.0+**, Rust **0.5.0+**.
 SDK Python/npm/C# **0.6.0** i Rust **0.7.0** usunęły parametry `api_key`/`apiKey`
 i nie obsługują Batch/Files starszego serwera wymagającego tokenu w starym formacie.
-Lokalne SDK Python/npm/C# **0.7.0** i Rust **0.8.0** przywracają opcjonalny klucz
+Od wersji **0.7.0** Python/npm/C# i **0.8.0** Rust ponownie obsługują opcjonalny klucz
 dla serwera z `auth.enabled` ([Klucze API](#klucze-api)). Bez `auth.enabled` klienci
 korzystają z tej samej przestrzeni plików i batchy serwera bez klucza.
 
@@ -218,7 +217,10 @@ Dla metod zwracających bufor zwiększaj limit świadomie: odpowiedź jest
 przechowywana w pamięci. C# udostępnia również pobieranie do strumienia
 z jawnym limitem bajtów. Biblioteka nie pobiera adresów URL podanych w rekordach. Batch API
 obsługuje obecnie wyłącznie format `/v1/basal`; System One nie jest formatem
-rekordów batchowych. Online ma pierwszeństwo, a okno `24h` jest terminem
+rekordów batchowych. Batch nie wykonuje `rank` ani złożonych reguł decyzyjnych.
+Rekordy zawierają JSON. Multipart służy tu do wysłania pliku JSONL przez Files API.
+Aby dołączyć media do samej decyzji jako pliki, użyj wywołania online.
+Online ma pierwszeństwo, a okno `24h` jest terminem
 wygaśnięcia, nie gwarancją ukończenia.
 
 Przykłady dla każdego języka: [Python](../sdk/python/README.md),
@@ -240,67 +242,106 @@ po normalizacji białych znaków. Pominięcie zachowuje limit serwera 300 punkt�
 kodowych Unicode; `0` wyłącza skracanie. Dodatni limit skraca na granicy słowa,
 gdy jest to możliwe, i dopisuje wielokropek. SDK przekazuje oryginalne definicje.
 
-Opcje żądania obejmują `lang`, `media` i `detail`. Pomocniki kodują bajty do
-base64; nie czytają plików ani nie pobierają URL. Obraz i audio wymagają serwera
+Opcje żądania obejmują `lang`, `media` i `detail`. Pomocniki dla `media` kodują
+bajty do base64. Obraz i audio wymagają serwera
 Omni z CUDA i włączonymi mediami. Status kalibracji `text` jest akceptowany,
 ale nie oznacza potwierdzonej kalibracji mediów. Typowane usage i metadane
 obejmują liczbę tokenów/mediów, kolejności oraz format promptu.
 
-Lokalne wersje z tym API i obsługą batchy: Python/npm/.NET **0.7.0**, Rust **0.8.0**. Zmiany modeli
-odpowiedzi (opcjonalny threshold i nowe warianty) są opisane w changelogach.
-Samo scalenie kodu nie publikuje paczek. Runtime nadal sprawdza możliwości
-starszych modeli; SDK nie uruchamiają inferencji lokalnie.
+<a id="zadania-basal-21"></a>
 
-## Zadania Basal 2.1
+## API 3.0.5
 
-Wszystkie cztery SDK udostępniają typowane `classify`, `verify`, `compress` i
-`extract` (w .NET odpowiednio `Classify`, `Verify`, `Compress`, `Extract`).
-Przyjmują instrukcję jako pierwszy argument; pusty tekst pozostawia domyślne
-instrukcje serwera. `compress` może pominąć instrukcję. Kolejny argument to
-mapa/lista etykiet, mapa/lista twierdzeń albo schemat ekstrakcji.
-Zadania działają również w nazwanych schematach i przygotowanych definicjach.
+Przed wysłaniem decyzji sprawdź `GET /v1/capabilities`. Opcjonalne
+`?model=` wybiera dokładną nazwę z `/v1/models`. Gdy sprawdzasz inny model
+niż domyślny, podaj tę samą nazwę również przy decyzji. Odczytaj `question_types`,
+`options`, `request` i `limits`, w tym `rank_max_candidates`.
 
-Wyniki mają osobne typy Classify/Verify/Compress/ExtractAnswer (w .NET Result),
-bez wspólnego pola `probabilities`. Surowe SDK zachowują wszystkie pola;
-`probabilities` w surowym DTO jest opcjonalne/domysłnie puste, natomiast
-odczyt typowanego pytania prymitywnego nadal wymaga prawdopodobieństw.
-`automated` zachowuje `null`; ekstrakcja przechowuje JSON, w tym zagnieżdżenia
-i `null`. Szczegóły semantyki, kalibracji i Unicode: [TASKS.md](TASKS.md).
+| SDK | Możliwości domyślnego modelu | Ranking | Pliki w opcjach decyzji online |
+|---|---|---|---|
+| Python | `client.capabilities()` | `rank(...)` | `files`, np. `["paragon.jpg"]` |
+| TypeScript / JavaScript | `await client.capabilities()` | `rank(...)` | `files`, lista `Blob` lub `File` |
+| C# | `await client.CapabilitiesAsync()` | `q.Rank(...)` | `DecisionOptions.Files` z obiektami `MediaFile` |
+| Rust | `client.capabilities(None).await?` | `rank(...)` lub `rank_with_options(...)` | `DecisionOptions.files` z wycinkiem `MediaFile` |
+
+`rank` przyjmuje instrukcję z symbolem `{candidate}` i mapę lub listę
+kandydatów. Wynik zawiera `ranking` oraz klucz `top`. Liczba `top`
+w pytaniu określa rozmiar finału `choice`, a `limit` ogranicza liczbę pozycji
+wyniku. To osobny typ pytania. Pole `rank` w `tool` nadal dotyczy narzędzi.
 
 ```python
-from basal_client import BasalClient, Questions, classify, verify, compress, extract
-
-class Invoice(Questions):
-    category = classify("", {"invoice": "Invoice", "other": "Other document"})
-    claims = verify("", {"total": "The total is 123.45 PLN."})
-    summary = compress("What is the total?", unit="line")
-    fields = extract("", {"type": "object", "properties": {"total": {"type": "number"}}})
+from basal_client import BasalClient, QuestionError, RankAnswer, rank
 
 with BasalClient() as client:
-    r = client.decide("Total: 123.45 PLN", Invoice, lang="en")
-    print(r.answers.fields.data, r.answers.claims.claims)
+    result = client.decide(
+        "Jak odesłać uszkodzony produkt?",
+        {"artykuly": rank("Czy {candidate} odpowiada na pytanie?",
+                          {"zwrot": "Procedura zwrotu", "status": "Śledzenie paczki"})},
+        trace=True, errors="per_question",
+    )
+    answer = result.answers["artykuly"]
+    if isinstance(answer, QuestionError):
+        print(answer.code, answer.error)
+    elif isinstance(answer, RankAnswer):
+        print(answer.top, answer.ranking)
+    print(result.trace)
 ```
 
-W TypeScript fabryki zachowują nazwane pola odpowiedzi:
-`client.decide(text, {category: classify('', {invoice:'Invoice', other:'Other'})})`.
-W .NET użyj `q.Classify(...)`/`q.Extract(...)` w fabryce; wynik jest w `.Result`.
-W Rust `questions!` przyjmuje `classify(..., ClassifyOptions::default())`,
-`verify`, `compress` i `extract`; `.answers()?.category` jest typowanym widokiem.
-Rust przechowuje wielkości schematu i wartości jako `serde_json::Value`.
+`ask_if` filtruje wynik na podstawie odpowiedzi na wskazane pytania.
+`depends_on` deklaruje zależności bez dopisywania odpowiedzi do promptu.
+Przy `errors: "per_question"` sprawdź błędy również po HTTP 200.
+`usage.errors` podaje identyfikatory błędnych pytań, `usage.skipped` pominiętych.
+Przy `trace: true` mapa `trace` podaje m.in. `action` i `reason` dla każdego ID.
+`review: true` w odpowiedzi oznacza, że serwer wybrał ją do kontroli przez człowieka.
 
-Surowe `Question.MaxError` w .NET ma typ `JsonNode?`: przyjmuje liczbę, np.
-`MaxError = 0.05`, oraz listę, np. `MaxError = new JsonArray(0.05, 0.1)`,
-dla `classify`/`verify`. Przy odczycie liczby użyj `GetValue<double>()`,
-a przy liście `AsArray()`. Typowane opcje zadań nadal przyjmują listy.
+| SDK | Pominięte pytanie | Błąd pytania |
+|---|---|---|
+| Python | `None` | `isinstance(answer, QuestionError)` |
+| TypeScript / JavaScript | `answer === null` | `isQuestionError(answer)` |
+| C# | `field.Skipped` | `field.Error`. Sprawdź przed odczytem `field.Result` |
+| Rust | `AnswerResult::Skipped` | `AnswerResult::Error(_)`. Odczytaj pojedynczy wynik przez `response.answer(id)?` |
 
-Te wersje są aktualizacją źródeł; nie oznacza to publikacji nowych paczek.
+Dla `choice`, `noul` i `score` podaj `coverage`, aby dostać `answer_set`.
+`max_error` to jedna liczba z przedziału (0, 1). W odpowiedzi sprawdź
+`abstain` przed automatycznym wykorzystaniem wyniku. `noul` i `score`
+przyjmują też `decision_rule`. Odczytaj `decision.key`, aby uzyskać wynik
+reguły. Dla `score` wartość oczekiwana poziomu nadal jest w polu `score`.
+
+```typescript
+import { BasalClient, choice, isQuestionError, noul } from "@itsoltech/basal-client";
+
+const client = new BasalClient();
+const result = await client.decide("Przesyłka dotarła uszkodzona. Proszę o wymianę.", {
+  damage: noul("Czy produkt był uszkodzony?", { decision_rule: "builtin:argmax-v1" }),
+  remedy: choice("Czego chce klient?", { refund: "Zwrot pieniędzy", replace: "Wymiana" },
+                 { ask_if: { damage: ["yes"] }, coverage: 0.9, max_error: 0.05 }),
+}, { trace: true, errors: "per_question" });
+
+const answer = result.answers.remedy;
+if (answer === null) console.log("Pominięto pytanie");
+else if (isQuestionError(answer)) console.error(answer.error);
+else if (answer.abstain || answer.review) console.log("Do sprawdzenia", answer.answer_set);
+else console.log(answer.choice);
+```
+
+Dla modelu z `multipart` w `request.media_upload` dołącz pliki przez
+`files`. SDK wyśle JSON w części `request` i powtarzane części `media`.
+Elementy `media` z JSON-u poprzedzają pliki. Łącznie obowiązuje limit
+ośmiu elementów. Wysyłaj media osobno od `rank` i `decision_rule`.
+Szczegóły oraz przykłady HTTP zawiera [opis API](SYSTEM_ONE.md#v1basal).
+
+Przy migracji C# sprawdź argumenty pozycyjne i dekonstrukcję `DecisionOptions`.
+Pole `Question.MaxError` ma teraz typ `double?`. Surowy wynik rankingu
+kandydatów odczytaj z `Answer.CandidateRanking`, a narzędzi z `Answer.Ranking`.
+W Rust wartości w `DecisionResponse.answers` mają typ `AnswerOutcome`.
+Warianty `Ranking::Candidates` i `Ranking::Tools` rozróżniają oba rodzaje rankingu.
 
 ## Python
 
 Wariant klasy daje dokładne typy nazwanych pól, bez osobnej klasy odpowiedzi:
 
 ```python
-from basal_client import BasalClient, Questions, choice, noul
+from basal_client import BasalClient, ChoiceAnswer, NoulAnswer, Questions, choice, noul
 
 routing = choice("Do którego działu skierować zgłoszenie?", {"returns": "Zwroty", "support": "Wsparcie techniczne"})
 
@@ -311,9 +352,12 @@ class TicketQuestions(Questions):
 
 with BasalClient("http://127.0.0.1:8000") as client:
     response = client.decide("Klient prosi o zwrot pieniędzy za uszkodzony telefon.", TicketQuestions)
-    print(response.answers.department.choice)
-    print(response.answers.second_department.choice)
-    print(response.answers.urgent.noul)
+    for field in (response.answers.department, response.answers.second_department):
+        if isinstance(field, ChoiceAnswer):
+            print(field.choice)
+    urgent = response.answers.urgent
+    if isinstance(urgent, NoulAnswer):
+        print(urgent.noul)
 ```
 
 Można też przekazać zwykły słownik z tymi samymi fabrykami:
@@ -328,9 +372,9 @@ with BasalClient() as client:
     print(response.answer("second_department"))
 ```
 
-Wariant słownika zwraca dataclasses pod kluczami requestu. Statyczny typ wartości to
-unia `AnswerResult`; można ją zawęzić przez `isinstance`. Wariant klasy pozwala od razu
-odczytać `.choice`/`.noul` itd. bez zawężania. Klasa jest przekazywana bez `()`; pola
+Wariant słownika zwraca wartości typu `AnswerResult` pod kluczami żądania.
+Klasa zawęża typ poprawnej odpowiedzi do typu pytania. W obu wariantach
+uwzględnij `None` i `QuestionError`. Klasę przekaż bez `()`. Pola
 można dziedziczyć, a nazwy zaczynające się od `_` są zarezerwowane. SDK nie wywołuje
 konstruktorów użytkownika przy tworzeniu odpowiedzi. Nazwy opcji choice pozostają
 w Pythonie typu `str`. Nie są wywnioskowanym literal union.
@@ -420,12 +464,12 @@ Musi działać synchronicznie; przygotowanie asynchroniczne wykonaj przed `Decid
 Fabryki zwracające `Task` albo `ValueTask` są odrzucane przez kompilator.
 Klucze requestu wynikają z nazw pól: tutaj `Department` i `Urgent`, z zachowaniem wielkości liter.
 Nie trzeba powtarzać nazwy w osobnym stringu. Fabryki `q.Choice`, `q.Noul`, `q.Score`,
-`q.Multi`, `q.Act` zwracają dokładnie typowane pola. Pola czyta się po `await`;
+`q.Multi`, `q.Act`, `q.Tool` i `q.Rank` zwracają dokładnie typowane pola. Pola czyta się po `await`;
 wszystkie stają się dostępne dopiero po poprawnej walidacji całej odpowiedzi.
 Tę samą definicję można przypisać przez `Department = q.Choice(routing)` i
 `SecondDepartment = q.Choice(routing)`; każde wywołanie tworzy odrębne pole odpowiedzi. Wariant słownika przez
 `Create(...)` albo `IReadOnlyDictionary<string, QuestionSpec>` daje
-`response.Answers["department"]` / `response.Answer("department")` typu `AnswerResult`,
+`response.Answers["department"]` / `response.Answer("department")` typu `AnswerResult?`,
 który można zawęzić przez pattern matching. Przykład własnej klasy i zasady
 lifecycle buildera: [README .NET](../sdk/csharp/README.md).
 W fabryce inline współdziel definicje pytań, ale twórz pola odpowiedzi od nowa przy każdym wywołaniu.
@@ -473,7 +517,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Ten wariant wymaga Rust SDK **0.2.0**. Dodaj runtime: `cargo add tokio --features macros,rt-multi-thread`.
+Makro jest dostępne od Rust SDK **0.2.0**. Dodaj runtime: `cargo add tokio --features macros,rt-multi-thread`.
 Makro `questions!` wyprowadza typy pól odpowiedzi; nazwy pól stają się kluczami requestu.
 Dla dynamicznych kluczy użyj `Questions::new().with("department", &department)?` i
 `response.choice("department")?.choice` albo dopasuj enum z `response.answer("department")?`.
@@ -486,7 +530,7 @@ pól nazwanych w strukturze. Przykład do kompilacji:
 
 Fabryki mają wspólny schemat: instrukcja, wymagane kryteria/poziomy/koszty oraz opcje
 konkretnego typu. Odpowiadają im klasy/typy ChoiceQuestion, NoulQuestion, ScoreQuestion,
-MultiQuestion, ActQuestion, ToolQuestion. Choice/score wymaga 2–255 opcji (limity starszych
+MultiQuestion, ActQuestion, ToolQuestion i RankQuestion. Choice/score wymaga 2–255 opcji (limity starszych
 modeli sprawdza serwer); multi co najmniej jednej.
 Opcje multi nie zawierają evidence. Act przyjmuje pełną macierz kosztów z wierszem
 na każdą akcję i kosztem dla każdego outcome; bez criteria używa true/false.
@@ -494,7 +538,7 @@ TypeScript wyprowadza klucze outcomes z criteria (domyślnie true/false), wymaga
 ich w każdym wierszu kosztów i ogranicza defer_action do kluczy akcji.
 Helpery obejmują tekstowe instrukcje i opisy; pełny JSON nadal obsługuje natywne rozszerzenia.
 
-Każdy typ pytania określa typ wyniku. W TS `response.answers.department.choice` jest
+Każdy typ pytania określa typ udanego wyniku. W TS `response.answers.department.choice` jest
 wywnioskowany jako union kluczy kryteriów, a `response.answers.urgent.noul` jako number.
 Python obsługuje dwa warianty: klasa `Questions` daje nazwane, dokładnie typowane
 pola w `response.answers`, a słownik daje mapę sprawdzonych odpowiedzi z typem-union.
@@ -502,16 +546,16 @@ C# zachowuje kształt obiektu z fabryki i daje np. `response.Answers.Department.
 pola wiążą się z kluczami, nie z tożsamością definicji. Rust od 0.2.0 zachowuje nazwane
 pola przez `questions!`: `response.answers()?.department.choice`. Dynamiczna mapa daje enum
 z `response.answer("department")?` lub sprawdzony widok z `response.choice("department")?`.
-Wyniki mają wymagane pola bez opcjonalnego choice/noul/score itd. W Rust końcowe `?`
+Warianty udanych odpowiedzi mają wymagane pola odpowiedniego typu. W Rust końcowe `?`
 propaguje błąd walidacji lub nieznanego klucza; nie jest unwrapem opcjonalnego pola.
 W Python wyniki są dataclass, w C# record, w Rust pożyczonymi widokami.
-Evidence w typowanych wynikach ma pustą kolekcję zamiast null, gdy nie zwrócono spanów.
+Evidence w obsługujących je wynikach ma pustą kolekcję zamiast null, gdy nie zwrócono spanów.
 Wyniki act w Python/C# udostępniają też opcjonalne `refused`/`max_error`
 (`Refused`/`MaxError`): komunikaty serwera o odmowie lub niedostępnym certyfikowanym progu.
 Wymagane pola wyniku pozostają nieopcjonalne. Dodatkowe pola pozostają w odpowiedzi raw;
 TS zachowuje ją w `response.raw`.
 
-Typowana ścieżka waliduje wymagane odpowiedzi przed ich zwróceniem; pominięty field,
+Typowana ścieżka waliduje wymagane pola udanych odpowiedzi. Brak pola,
 zły typ pytania albo nieznana choice/akcja daje błąd SDK. Nie zastępuje to walidacji
 capabilities, kalibracji ani jakości decyzji po stronie modelu. Nie zmienia liczb ani
 kolejności kryteriów. Wszystkie SDK (Rust od 0.2.0) pozwalają użyć jednej definicji pod
@@ -533,11 +577,10 @@ trasie poza `/health` i `/health/batches` (oraz domyślnie `/metrics`). Klucz tw
 `basal keys create`. Bez `auth.enabled` serwer ignoruje ten nagłówek, więc klient
 bez klucza działa jak dotychczas.
 
-Lokalne SDK Python/npm/C# **0.7.0** i Rust **0.8.0** przyjmują klucz jawnie:
-`api_key` w Pythonie (`BasalClient` i `AsyncBasalClient`), `apiKey` w
-`BasalClientOptions` TypeScriptu, nazwany parametr `apiKey` obu konstruktorów C#
-oraz `ClientOptions::api_key` w Rust. Ustawiony klucz trafia do każdego żądania
-inferencji i Batch/Files. SDK traktują klucz jako nieprzezroczysty napis: odrzucają
+Klucz przekaż jawnie przez `api_key` w Pythonie (`BasalClient` i `AsyncBasalClient`),
+`apiKey` w `BasalClientOptions` TypeScriptu, nazwany parametr `apiKey` obu konstruktorów C#
+lub `ClientOptions::api_key` w Rust. Klient dodaje go do żądań decyzji,
+metadanych i Batch/Files. SDK traktują klucz jako nieprzezroczysty napis: odrzucają
 tylko pustą wartość lub znaki nowej linii (Rust także bajty niedozwolone w nagłówku)
 i nie sprawdzają formatu. SDK nie czytają zmiennych środowiskowych; przykłady w
 README pobierają klucz jawnie z `BASAL_API_KEY`:
@@ -570,16 +613,17 @@ aktualizuj kontrakt i DTO we wszystkich czterech SDK.
 
 - `decide` / `DecideAsync`: `POST /v1/basal`, pełna odpowiedź `model`, `answers`, `usage`.
 - `models` / `ModelsAsync`: `GET /v1/models`.
+- `capabilities` / `CapabilitiesAsync` obsługuje `GET /v1/capabilities`.
 - Wymagane jest HTTPS. HTTP jest dopuszczalne dla loopback, np. lokalnego serwera lub
   tunelu SSH. URL nie może zawierać danych logowania, query ani fragmentu.
 - URL to root serwera, opcjonalnie z prefiksem proxy, np. `https://example.com/basal`.
-  SDK dopisuje `v1/basal` lub `v1/models`; nie podawaj końcowego `/v1`.
+  Pomiń końcowe `/v1`. SDK dopisuje ścieżkę zasobu, np. `v1/basal` lub `v1/capabilities`.
 - `model` jest opcjonalny. W basal-rs wybiera model po dokładnej nazwie z `/v1/models`;
   bez niego działa `default_model`. Oryginalny serwer upstream ignoruje to pole.
 - SDK wysyła stan jako JSON; renderowanie stanu, kalibracja i decyzje należą do serwera.
-- Typy pytań: `choice`, `noul`, `score`, `multi`, `act`, `tool`; obsługiwane są `facts` i `evidence`.
+- Dostępne typy pytań to `choice`, `noul`, `score`, `multi`, `act`, `tool` i `rank`.
   Natywne choice/score przyjmuje 2–255 opcji w formacie 2; limity starszych modeli sprawdza
-  serwer. Multi nie obsługuje evidence.
+  serwer. `multi` i `rank` nie obsługują `evidence`.
 - SDK zachowuje natywne prawdopodobieństwa i confidence. Dla choice/noul/score/act
   `confidence = max(p)`. Multi ma niezależne P(tak) i `set_confidence`.
 - Kolejność kryteriów wpływa na obliczenia. Nie sortuj kluczy. W JS numeryczne klucze

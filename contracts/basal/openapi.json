@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Native Basal HTTP API for basal-rs SDKs",
-    "version": "0.4.0",
-    "description": "Maintained description of canonical native requests, based on the basal-rs handlers, parser and answer builder. Additional native fields are allowed. This file is not generated from TypeSafe System One. Format-2 Basal 2.0/Omni choice/score accepts 2–255 options; older model capability limits are enforced by the server. Tool routing, multi selection objectives and inline image/audio inputs are supported. Media require an enabled Omni CUDA model; no tool execution or URL fetching is performed. Criterion order is significant. Evidence offsets count Unicode characters. The contract description version is independent of SDK package and engine versions. Upstream 2.1 experimental classify, verify, compress and extract tasks are supported. Extract may execute two decision rounds on the same model replica. Task automation is nullable and uses only task-specific thresholds; media tasks do not claim text-task certification. Source offsets and character counts are Unicode code points.",
+    "version": "0.5.0",
+    "description": "Canonical native basal-rs HTTP API, aligned with upstream 3.0.5. The /v1/systemone alias applies only in the upstream dialect. Model limits are available from /v1/capabilities. Criterion order matters. Evidence offsets count Unicode code points. The contract, engine and SDK packages are versioned independently.",
     "license": {
       "name": "Apache-2.0"
     }
@@ -17,7 +17,7 @@
     "/v1/basal": {
       "post": {
         "operationId": "decide",
-        "summary": "Evaluate independent typed questions over one state",
+        "summary": "Evaluate named questions over one shared state",
         "requestBody": {
           "required": true,
           "content": {
@@ -25,12 +25,32 @@
               "schema": {
                 "$ref": "#/components/schemas/DecisionRequest"
               }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "request": {"$ref": "#/components/schemas/DecisionRequest"},
+                  "media": {
+                    "type": "array",
+                    "items": {"type": "string", "format": "binary"},
+                    "maxItems": 8
+                  }
+                },
+                "required": ["request"],
+                "additionalProperties": false,
+                "description": "Exactly one JSON request part. Repeat the media part for each file. Files follow inline media in part order, up to 8 items in total. Requires a model with the corresponding media enabled."
+              },
+              "encoding": {
+                "request": {"contentType": "application/json"},
+                "media": {"contentType": "image/*, audio/*"}
+              }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Native answers. confidence=max(p) for choice/noul/score/act; multi uses set_confidence.",
+            "description": "Native answers keyed by question name. A skipped answer is null. Per-question errors are returned in this same map.",
             "content": {
               "application/json": {
                 "schema": {
@@ -125,16 +145,73 @@
           }
         }
       }
+    },
+    "/v1/systemone": {
+      "post": {
+        "operationId": "decideUpstream",
+        "summary": "Alias of /v1/basal only when systemone_dialect is upstream",
+        "description": "The default TypeSafe dialect has a separate contract and multipart format.",
+        "requestBody": {"$ref": "#/paths/~1v1~1basal/post/requestBody"},
+        "responses": {
+          "200": {"$ref": "#/paths/~1v1~1basal/post/responses/200"},
+          "422": {"$ref": "#/paths/~1v1~1basal/post/responses/422"},
+          "529": {"$ref": "#/paths/~1v1~1basal/post/responses/529"},
+          "500": {"$ref": "#/paths/~1v1~1basal/post/responses/500"},
+          "503": {"$ref": "#/paths/~1v1~1basal/post/responses/503"},
+          "413": {"$ref": "#/paths/~1v1~1basal/post/responses/413"}
+        }
+      }
+    },
+    "/v1/capabilities": {
+      "get": {
+        "operationId": "capabilities",
+        "summary": "Discover supported inputs and limits of a served model",
+        "parameters": [
+          {
+            "name": "model",
+            "in": "query",
+            "required": false,
+            "schema": {"type": "string"},
+            "description": "Exact served name from /v1/models. Omit for the default model."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Capabilities of the selected model and server.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Capabilities"}
+              }
+            }
+          },
+          "422": {
+            "description": "Unknown model.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Error"}
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
     "schemas": {
       "Question": {
+        "oneOf": [
+          {"$ref": "#/components/schemas/PrimitiveQuestion"},
+          {"$ref": "#/components/schemas/RankQuestion"}
+        ],
+        "description": "Question fields and option counts depend on the type and model. Keep the original order of criteria."
+      },
+      "PrimitiveQuestion": {
         "type": "object",
         "properties": {
           "type": {
             "type": "string",
-            "description": "Native types: choice, noul, score, multi, act, tool. Capabilities and option limits depend on the served model; the server validates them. Experimental tasks: classify, verify, compress, extract."
+            "enum": ["choice", "noul", "score", "multi", "act", "tool"],
+            "default": "choice"
           },
           "instructions": {},
           "criteria": {
@@ -196,19 +273,10 @@
             "type": "string"
           },
           "max_error": {
-            "oneOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "array",
-                "items": {
-                  "type": "number"
-                },
-                "maxItems": 64
-              }
-            ],
-            "description": "Scalar for primitives; scalar or list of requested error targets in (0,1) for classify/verify. A certificate may be unavailable."
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "exclusiveMaximum": 1,
+            "description": "Target error for choice, noul, score, act or single-tool selection. A certified threshold may be unavailable."
           },
           "objective": {
             "type": "string",
@@ -253,7 +321,8 @@
           },
           "rank": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "description": "Top k tools for a tool question. Use type rank to rank candidates."
           },
           "description_chars": {
             "type": "integer",
@@ -264,61 +333,140 @@
           "multi": {
             "type": "boolean"
           },
-          "labels": {
-            "oneOf": [
-              {
-                "type": "object",
-                "additionalProperties": {}
-              },
-              {
-                "type": "array",
-                "items": {}
-              }
-            ]
-          },
-          "multi_label": {
-            "type": "boolean"
-          },
-          "none": {
-            "type": "boolean"
-          },
-          "claims": {
-            "oneOf": [
-              {
-                "type": "object",
-                "additionalProperties": {}
-              },
-              {
-                "type": "array",
-                "items": {}
-              }
-            ]
-          },
-          "binary": {
-            "type": "boolean"
-          },
-          "unit": {
-            "enum": [
-              "sentence",
-              "line",
-              "paragraph"
-            ]
-          },
-          "keep_ratio": {
+          "coverage": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 1
+            "exclusiveMaximum": 1,
+            "description": "Requested conformal answer set coverage for choice, noul or score."
           },
-          "min_keep": {
-            "type": "integer",
-            "minimum": 0
+          "decision_rule": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Experimental text-only rule ID for noul or score. builtin:argmax-v1 requires no rules file."
           },
-          "schema": {
+          "ask_if": {
             "type": "object",
-            "description": "Nested object fields, enum/const alternatives, booleans, strings/numbers/integers, arrays of enum values. Text fields select source lines then spans; missing values are null."
+            "additionalProperties": {
+              "type": "array",
+              "items": {"type": ["string", "boolean", "number", "null"]},
+              "minItems": 1
+            },
+            "description": "All referenced answers must match one of the listed values. Keys for choice, yes/no or true/false for noul, level keys or unambiguous level texts for score. An unmet condition produces a null answer."
+          },
+          "depends_on": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Names of other questions. Dependencies and ask_if must be acyclic. No answers are inserted into prompts."
           }
         },
-        "additionalProperties": true
+        "additionalProperties": true,
+        "dependentSchemas": {
+          "decision_rule": {
+            "required": ["type"],
+            "properties": {
+              "type": {"enum": ["noul", "score"]}
+            }
+          },
+          "coverage": {
+            "properties": {
+              "type": {"enum": ["choice", "noul", "score"]}
+            }
+          },
+          "max_error": {
+            "properties": {
+              "type": {"enum": ["choice", "noul", "score", "act", "tool"]},
+              "multi": {"const": false}
+            }
+          }
+        }
+      },
+      "RankQuestion": {
+        "type": "object",
+        "properties": {
+          "type": {"const": "rank"},
+          "instructions": {
+            "type": "string",
+            "pattern": "\\{candidate\\}",
+            "description": "Yes/no question with the literal {candidate} placeholder."
+          },
+          "candidates": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": {},
+                "minProperties": 1
+              },
+              {
+                "type": "array",
+                "items": {
+                  "oneOf": [
+                    {
+                      "not": {"type": "object"}
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "key": {},
+                        "text": {},
+                        "group": {}
+                      },
+                      "required": ["text"]
+                    }
+                  ]
+                },
+                "minItems": 1
+              }
+            ],
+            "description": "Keys must be unique. An omitted key defaults to the zero-based list index. The server limits total candidates across all rank questions in a request."
+          },
+          "label": {"type": "string", "pattern": "\\S"},
+          "list_title": {
+            "type": ["string", "null"],
+            "pattern": "\\S",
+            "description": "Optional list heading."
+          },
+          "chunk": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000,
+            "default": 50,
+            "description": "Screening group size. Zero requests automatic sizing."
+          },
+          "top": {
+            "oneOf": [{"const": 0}, {"type": "integer", "minimum": 2, "maximum": 255}],
+            "description": "Number reranked by final choice. Defaults to the smaller of 20 and the model option limit. Zero disables final choice."
+          },
+          "choice_instructions": {"type": "string", "pattern": "\\S"},
+          "choice_context": {
+            "type": "string",
+            "enum": ["auto", "screen", "shortlist"],
+            "default": "auto",
+            "description": "screen requires all candidates to fit one screening request when final choice runs."
+          },
+          "order": {
+            "type": "string",
+            "enum": ["state_first", "candidates_first"],
+            "default": "state_first"
+          },
+          "prior": {
+            "type": ["object", "null"],
+            "additionalProperties": {"type": "number", "minimum": 0},
+            "description": "Nonnegative finite score multipliers keyed by candidate."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Return this many leading entries at most. Defaults to all candidates."
+          },
+          "ask_if": false,
+          "depends_on": false,
+          "max_error": false,
+          "coverage": false,
+          "evidence": false,
+          "decision_rule": false
+        },
+        "required": ["type", "instructions", "candidates"],
+        "description": "Experimental text-only ranking. No media or question gates."
       },
       "DecisionRequest": {
         "type": "object",
@@ -340,17 +488,10 @@
             "type": "string",
             "description": "basal-rs routing extension. Omitted: server default. The original upstream server ignores this field."
           },
-          "facts": {
-            "type": "string",
-            "enum": [
-              "off",
-              "auto"
-            ]
-          },
           "think": {
             "type": "string",
             "enum": ["off", "auto", "force"],
-            "description": "Omitted: auto with an enabled thinking backend, off otherwise. Null is invalid. Active modes require a thinking backend and do not support tasks."
+            "description": "Omitted: auto with an enabled thinking backend, off otherwise. Active modes require a thinking backend."
           },
           "think_text": {
             "type": "boolean",
@@ -373,7 +514,8 @@
               "$ref": "#/components/schemas/MediaInput"
             },
             "minItems": 1,
-            "maxItems": 8
+            "maxItems": 8,
+            "description": "Inline media precede any multipart files. No media with rank or decision_rule."
           },
           "detail": {
             "type": "string",
@@ -381,13 +523,25 @@
               "default",
               "high"
             ]
+          },
+          "trace": {
+            "type": "boolean",
+            "default": false,
+            "description": "Return a trace by question name beside answers."
+          },
+          "errors": {
+            "type": "string",
+            "enum": ["request", "per_question"],
+            "default": "request",
+            "description": "Isolate invalid questions in per_question mode. Request-level errors still fail the request."
           }
         },
         "required": [
           "state",
           "questions"
         ],
-        "additionalProperties": true
+        "additionalProperties": true,
+        "not": {"required": ["facts"]}
       },
       "EvidenceSpan": {
         "type": "object",
@@ -452,6 +606,21 @@
           },
           "media": {
             "$ref": "#/components/schemas/MediaUsage"
+          },
+          "skipped": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Questions skipped by ask_if."
+          },
+          "errors": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Invalid questions in request order."
+          },
+          "requests": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of internal requests when ranking."
           }
         },
         "required": [
@@ -520,7 +689,21 @@
             "additionalProperties": {
               "type": "number"
             }
-          }
+          },
+          "certified": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {"type": "number", "minimum": 0, "maximum": 1}
+            }
+          },
+          "decision_rules": {
+            "type": ["object", "null"],
+            "description": "Loaded rules metadata when available. The built-in rule also works without a rules file."
+          },
+          "context": {"type": ["object", "null"]},
+          "revision": {"type": ["string", "null"]},
+          "model_files": {"type": ["string", "null"]}
         },
         "required": [
           "name"
@@ -548,7 +731,8 @@
           "error": {
             "type": "string"
           },
-          "detail": {}
+          "detail": {},
+          "decision_rules_code": {"type": "string"}
         },
         "required": [
           "error"
@@ -586,6 +770,22 @@
               "unvalidated",
               "text"
             ]
+          },
+          "coverage": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+          "answer_set": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "description": "Keys in descending probability order. Always includes the most probable key."
+          },
+          "coverage_note": {
+            "type": "string",
+            "description": "Explains fallback to every option when a conformal threshold is unavailable."
+          },
+          "abstain": {"type": "boolean"},
+          "max_error": {
+            "type": "string",
+            "description": "Explanation when no threshold is certified for the requested target."
           }
         },
         "required": [
@@ -627,7 +827,24 @@
               "unvalidated",
               "text"
             ]
-          }
+          },
+          "coverage": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+          "answer_set": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "description": "Keys in descending probability order. Always includes the most probable key."
+          },
+          "coverage_note": {
+            "type": "string",
+            "description": "Explains fallback to every option when a conformal threshold is unavailable."
+          },
+          "abstain": {"type": "boolean"},
+          "max_error": {
+            "type": "string",
+            "description": "Explanation when no threshold is certified for the requested target."
+          },
+          "decision": {"$ref": "#/components/schemas/RuleDecision"}
         },
         "required": [
           "type",
@@ -674,7 +891,24 @@
               "unvalidated",
               "text"
             ]
-          }
+          },
+          "coverage": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+          "answer_set": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "description": "Keys in descending probability order. Always includes the most probable key."
+          },
+          "coverage_note": {
+            "type": "string",
+            "description": "Explains fallback to every option when a conformal threshold is unavailable."
+          },
+          "abstain": {"type": "boolean"},
+          "max_error": {
+            "type": "string",
+            "description": "Explanation when no threshold is certified for the requested target."
+          },
+          "decision": {"$ref": "#/components/schemas/RuleDecision"}
         },
         "required": [
           "type",
@@ -845,43 +1079,34 @@
         "type": "object",
         "properties": {
           "think": { "$ref": "#/components/schemas/AnswerThink" },
-          "meta": { "$ref": "#/components/schemas/AnswerMeta" }
+          "meta": { "$ref": "#/components/schemas/AnswerMeta" },
+          "review": {
+            "const": true,
+            "description": "The server sampled this automated answer for human review."
+          }
         },
         "oneOf": [
-          {
-            "$ref": "#/components/schemas/ChoiceAnswer"
-          },
-          {
-            "$ref": "#/components/schemas/NoulAnswer"
-          },
-          {
-            "$ref": "#/components/schemas/ScoreAnswer"
-          },
-          {
-            "$ref": "#/components/schemas/MultiAnswer"
-          },
-          {
-            "$ref": "#/components/schemas/ActAnswer"
-          },
-          {
-            "$ref": "#/components/schemas/ToolAnswer"
-          },
-          {
-            "$ref": "#/components/schemas/ClassifyAnswer"
-          },
-          {
-            "$ref": "#/components/schemas/VerifyAnswer"
-          },
-          {
-            "$ref": "#/components/schemas/CompressAnswer"
-          },
-          {
-            "$ref": "#/components/schemas/ExtractAnswer"
-          }
+          {"$ref": "#/components/schemas/ChoiceAnswer"},
+          {"$ref": "#/components/schemas/NoulAnswer"},
+          {"$ref": "#/components/schemas/ScoreAnswer"},
+          {"$ref": "#/components/schemas/MultiAnswer"},
+          {"$ref": "#/components/schemas/ActAnswer"},
+          {"$ref": "#/components/schemas/ToolAnswer"},
+          {"$ref": "#/components/schemas/RankAnswer"}
         ],
         "discriminator": {
-          "propertyName": "type"
-        }
+          "propertyName": "type",
+          "mapping": {
+            "choice": "#/components/schemas/ChoiceAnswer",
+            "noul": "#/components/schemas/NoulAnswer",
+            "score": "#/components/schemas/ScoreAnswer",
+            "multi": "#/components/schemas/MultiAnswer",
+            "act": "#/components/schemas/ActAnswer",
+            "tool": "#/components/schemas/ToolAnswer",
+            "rank": "#/components/schemas/RankAnswer"
+          }
+        },
+        "required": ["type"]
       },
       "Truncation": {
         "type": "object",
@@ -965,7 +1190,7 @@
           }
         },
         "additionalProperties": true,
-        "description": "Enabled thinking emits meta.think even when off, ineligible, skipped or a task; otherwise do not synthesize it."
+        "description": "An enabled thinking backend reports meta.think even for ineligible questions."
       },
       "DecisionResponse": {
         "type": "object",
@@ -976,11 +1201,19 @@
           "answers": {
             "type": "object",
             "additionalProperties": {
-              "$ref": "#/components/schemas/Answer"
+              "oneOf": [
+                {"$ref": "#/components/schemas/Answer"},
+                {"$ref": "#/components/schemas/QuestionError"},
+                {"type": "null", "description": "Skipped by ask_if."}
+              ]
             }
           },
           "usage": {
             "$ref": "#/components/schemas/Usage"
+          },
+          "trace": {
+            "type": "object",
+            "additionalProperties": {"$ref": "#/components/schemas/QuestionTrace"}
           }
         },
         "required": [
@@ -1212,330 +1445,239 @@
           }
         ]
       },
-      "Automation": {
-        "type": "object",
-        "additionalProperties": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "description": "Task-specific certification for each requested error target. Null means unavailable; do not interpret null as false or true."
-      },
-      "ClaimResult": {
+      "RuleDecision": {
         "type": "object",
         "properties": {
-          "verdict": {
-            "enum": [
-              "supported",
-              "contradicted",
-              "not_stated",
-              "not_supported"
-            ]
+          "key": {"type": "string"},
+          "index": {"type": "integer", "minimum": 0},
+          "method": {"type": "string", "enum": ["argmax", "baseline", "threshold", "round"]},
+          "rule_id": {"type": "string"},
+          "rules_id": {"type": ["string", "null"]},
+          "rules_sha256": {"type": ["string", "null"]},
+          "probability": {"type": "number", "minimum": 0, "maximum": 1},
+          "certification": {
+            "type": "string",
+            "enum": ["map", "none"],
+            "description": "Only map is covered by the most-probable-key thresholds."
           },
-          "probabilities": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 1
-            }
-          },
-          "confidence": {
-            "type": "number",
-            "minimum": 0,
-            "maximum": 1
-          },
-          "automated": {
-            "$ref": "#/components/schemas/Automation"
-          }
+          "experimental": {"const": true}
         },
         "required": [
-          "verdict",
-          "probabilities",
-          "confidence",
-          "automated"
-        ],
-        "additionalProperties": true
-      },
-      "CompressionUnit": {
-        "type": "object",
-        "properties": {
-          "start": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "end": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "probability": {
-            "type": "number",
-            "minimum": 0,
-            "maximum": 1
-          }
-        },
-        "required": [
-          "start",
-          "end",
-          "probability"
-        ],
-        "additionalProperties": true,
-        "description": "Original source unit; inclusive start and exclusive end count Unicode code points."
-      },
-      "ExtractField": {
-        "type": "object",
-        "properties": {
-          "value": {},
-          "confidence": {
-            "type": "number",
-            "minimum": 0,
-            "maximum": 1
-          },
-          "source": {
-            "enum": [
-              "choice",
-              "span"
-            ]
-          },
-          "calibration": {
-            "enum": [
-              "validated",
-              "per decision"
-            ]
-          },
-          "probabilities": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 1
-            }
-          },
-          "present_probability": {
-            "type": "number",
-            "minimum": 0,
-            "maximum": 1
-          },
-          "text": {
-            "type": "string"
-          },
-          "start": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "end": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "line_probability": {
-            "type": "number",
-            "minimum": 0,
-            "maximum": 1
-          },
-          "span_probability": {
-            "type": "number",
-            "minimum": 0,
-            "maximum": 1
-          },
-          "error": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "value",
-          "confidence",
-          "source",
-          "calibration"
-        ],
-        "additionalProperties": true,
-        "description": "Null values preserve missingness. Span confidence is a product of separately calibrated line/span probabilities, not a certified field confidence."
-      },
-      "ClassifyAnswer": {
-        "type": "object",
-        "properties": {
-          "type": {
-            "const": "classify"
-          },
-          "experimental": {
-            "const": true
-          },
-          "scores": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 1
-            }
-          },
-          "label": {
-            "type": "string"
-          },
-          "top_label": {
-            "type": "string"
-          },
-          "confidence": {
-            "type": "number",
-            "minimum": 0,
-            "maximum": 1
-          },
-          "automated": {
-            "$ref": "#/components/schemas/Automation"
-          },
-          "labels": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "set_confidence": {
-            "type": "number",
-            "minimum": 0,
-            "maximum": 1
-          }
-        },
-        "required": [
-          "type",
-          "experimental",
-          "scores"
-        ],
-        "additionalProperties": true,
-        "oneOf": [
-          {
-            "required": [
-              "label",
-              "top_label",
-              "confidence",
-              "automated"
-            ]
-          },
-          {
-            "required": [
-              "labels",
-              "set_confidence"
-            ]
-          }
+          "key",
+          "index",
+          "method",
+          "rule_id",
+          "rules_id",
+          "rules_sha256",
+          "probability",
+          "certification",
+          "experimental"
         ]
       },
-      "VerifyAnswer": {
+      "RankAnswer": {
         "type": "object",
         "properties": {
-          "type": {
-            "const": "verify"
-          },
-          "experimental": {
-            "const": true
-          },
-          "claims": {
-            "type": "object",
-            "additionalProperties": {
-              "$ref": "#/components/schemas/ClaimResult"
-            }
-          },
-          "all_supported": {
-            "type": "boolean"
-          },
-          "not_supported": {
+          "type": {"const": "rank"},
+          "ranking": {
             "type": "array",
             "items": {
-              "type": "string"
-            }
-          }
+              "type": "object",
+              "properties": {
+                "key": {"type": "string"},
+                "score": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "Screening probability multiplied by the prior weight."
+                },
+                "choice": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1,
+                  "description": "Final choice probability for a shortlisted candidate."
+                },
+                "yes": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1,
+                  "description": "Screening probability before a prior weight."
+                }
+              },
+              "required": ["key", "score"]
+            },
+            "minItems": 1,
+            "description": "Best first. At most limit entries."
+          },
+          "top": {"type": "string"},
+          "candidates": {"type": "integer", "minimum": 1},
+          "requests": {"type": "integer", "minimum": 1},
+          "experimental": {"const": true}
         },
-        "required": [
-          "type",
-          "experimental",
-          "claims",
-          "all_supported",
-          "not_supported"
-        ],
-        "additionalProperties": true
+        "required": ["type", "ranking", "top", "candidates", "requests", "experimental"]
       },
-      "CompressAnswer": {
+      "QuestionError": {
         "type": "object",
         "properties": {
-          "type": {
-            "const": "compress"
+          "error": {"type": "string"},
+          "code": {"const": "INVALID_REQUEST"},
+          "decision_rules_code": {"type": "string"}
+        },
+        "required": ["error", "code"],
+        "not": {"required": ["type"]}
+      },
+      "QuestionTrace": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["answer", "abstain", "defer", "act", "select", "skip", "error"]
           },
-          "experimental": {
-            "const": true
+          "reason": {"type": "string"},
+          "candidates": {
+            "type": ["array", "null"],
+            "items": {"type": "string"}
           },
-          "compressed": {
-            "type": "string"
+          "probabilities": {
+            "type": ["object", "null"],
+            "additionalProperties": {"type": "number", "minimum": 0, "maximum": 1}
           },
-          "kept": {
+          "chosen": {
+            "type": ["string", "array", "number", "boolean", "null"],
+            "items": {"type": "string"}
+          },
+          "threshold": {"type": ["number", "null"]}
+        },
+        "required": ["action", "reason"]
+      },
+      "Capabilities": {
+        "type": "object",
+        "properties": {
+          "version": {"type": "string"},
+          "model": {"type": "string"},
+          "mode": {"type": "string"},
+          "endpoints": {
             "type": "array",
-            "items": {
-              "type": "integer",
-              "minimum": 0
-            }
+            "items": {"type": "string"}
           },
-          "units": {
+          "question_types": {
             "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/CompressionUnit"
-            }
+            "items": {"type": "string"}
           },
-          "unit": {
-            "enum": [
-              "sentence",
-              "line",
-              "paragraph"
+          "decisions_question_types": {
+            "type": "array",
+            "items": {"type": "string"}
+          },
+          "options": {
+            "type": "object",
+            "properties": {
+              "min": {"type": "integer", "minimum": 1},
+              "max": {"type": "integer", "minimum": 1}
+            },
+            "required": ["min", "max"]
+          },
+          "request": {
+            "type": "object",
+            "properties": {
+              "lang": {
+                "type": "array",
+                "items": {"type": "string"}
+              },
+              "media": {
+                "type": "array",
+                "items": {"type": "string"}
+              },
+              "detail": {
+                "type": "array",
+                "items": {"type": "string"}
+              },
+              "media_upload": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["base64", "multipart"]}
+              },
+              "think": {
+                "type": "array",
+                "items": {"type": "string"}
+              },
+              "early_exit": {
+                "type": "array",
+                "items": {"type": "string"}
+              },
+              "evidence": {"type": "boolean"},
+              "coverage": {
+                "type": "array",
+                "items": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
+              },
+              "max_error": {
+                "type": "array",
+                "items": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}
+              },
+              "trace": {
+                "type": "array",
+                "items": {"type": "boolean"}
+              },
+              "errors": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["request", "per_question"]}
+              }
+            },
+            "required": [
+              "lang",
+              "media",
+              "detail",
+              "media_upload",
+              "think",
+              "early_exit",
+              "evidence",
+              "coverage",
+              "max_error",
+              "trace",
+              "errors"
             ]
           },
-          "original_chars": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "compressed_chars": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "ratio": {
-            "type": "number",
-            "minimum": 0
-          }
-        },
-        "required": [
-          "type",
-          "experimental",
-          "compressed",
-          "kept",
-          "units",
-          "unit",
-          "original_chars",
-          "compressed_chars",
-          "ratio"
-        ],
-        "additionalProperties": true
-      },
-      "ExtractAnswer": {
-        "type": "object",
-        "properties": {
-          "type": {
-            "const": "extract"
-          },
-          "experimental": {
-            "const": true
-          },
-          "data": {
+          "limits": {
             "type": "object",
-            "additionalProperties": {}
+            "properties": {
+              "max_branches": {"type": "integer", "minimum": 0},
+              "max_body_bytes": {"type": "integer", "minimum": 0},
+              "max_prompt_bytes": {"type": "integer", "minimum": 0},
+              "max_requests": {"type": "integer", "minimum": 0},
+              "request_timeout_s": {"type": ["number", "null"]},
+              "rank_max_candidates": {"type": "integer", "minimum": 0},
+              "context_tokens": {"type": ["integer", "null"]},
+              "max_depth": {"type": "integer", "minimum": 0},
+              "decisions_max_questions": {"type": "integer", "minimum": 0},
+              "response_cache": {
+                "type": ["object", "null"],
+                "properties": {
+                  "max_bytes": {"type": "integer", "minimum": 0},
+                  "ttl_s": {"type": "number"}
+                }
+              }
+            },
+            "required": ["rank_max_candidates"]
           },
-          "fields": {
-            "type": "object",
-            "additionalProperties": {
-              "$ref": "#/components/schemas/ExtractField"
+          "state_cache": {
+            "type": ["object", "null"],
+            "properties": {
+              "budget_bytes": {"type": "integer", "minimum": 0},
+              "disk": {
+                "type": ["object", "null"],
+                "properties": {
+                  "budget_bytes": {"type": "integer", "minimum": 0}
+                }
+              }
             }
           }
         },
         "required": [
-          "type",
-          "experimental",
-          "data",
-          "fields"
-        ],
-        "additionalProperties": true
+          "version",
+          "model",
+          "mode",
+          "endpoints",
+          "question_types",
+          "options",
+          "request",
+          "limits"
+        ]
       }
     }
   }

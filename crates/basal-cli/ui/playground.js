@@ -10,13 +10,13 @@ import { TEMPLATES } from './templates.js';
 
 const STORAGE_KEY = 'basal-ui.playground.v1';
 const ENDPOINTS = [
-  ['/v1/systemone', '/v1/systemone (TypeSafe)'],
+  ['/v1/systemone', '/v1/systemone (server dialect)'],
   ['/v1/basal', '/v1/basal (native)'],
 ];
 const TYPES = {
   noul: { label: 'True / False', blurb: 'Probability that a statement is true. Optional descriptions of the true and false cases.' },
-  choice: { label: 'Pick from list', blurb: 'Exactly one of 1–255 options, each a key with a description.' },
-  score: { label: 'Scale with rubric', blurb: 'Ordered levels 0…n-1 (1–10), each described. Returns the expected level.' },
+  choice: { label: 'Pick from list', blurb: 'Exactly one option. Native models take 2–10 or 2–255 options.' },
+  score: { label: 'Scale with rubric', blurb: 'Expected level on an ordered scale starting at 0. The model sets the level limit.' },
   multi: { label: 'Multi-select', blurb: 'Any subset of labels; each label is a yes/no decision against a threshold.' },
   act: { label: 'Action', blurb: 'Reads a true/false or list decision, then picks the action with the lowest expected cost.' },
 };
@@ -154,7 +154,7 @@ function toQuestion(form, id, errors) {
       number('max', form.max, 'Max');
       break;
     case 'score':
-      if (form.levels.length < 1 || form.levels.length > 10) err('a scale needs 1–10 levels.');
+      if (form.levels.length < 1 || form.levels.length > 255) err('a scale needs 1–255 levels.');
       form.levels.forEach((l, i) => !l.trim() && err(`level ${i} has no description.`));
       q.criteria = [...form.levels];
       break;
@@ -223,8 +223,8 @@ function draftFromRequest(req, base) {
 }
 
 function templateDraft(t, base) {
-  return draftFromRequest({ state: t.state, instructions: t.instructions, questions: t.questions }, {
-    ...base, rawMode: false, rawText: '',
+  return draftFromRequest({ state: t.state, instructions: t.instructions, questions: t.questions, ...t.options }, {
+    ...base, endpoint: t.endpoint ?? base.endpoint, rawMode: false, rawText: '',
   });
 }
 
@@ -390,6 +390,7 @@ export async function renderPlayground(root, ctx) {
     TEMPLATES.map((t) => h('button', {
       type: 'button', class: 'chip', title: t.description, onclick: () => {
         draft = templateDraft(t, draft);
+        endpointSelect.value = draft.endpoint;
         rawToggle.checked = false;
         save();
         renderEditor();
@@ -685,10 +686,10 @@ export async function renderPlayground(root, ctx) {
     const add = button('+ Add level', () => {
       f.levels.push('');
       rerender(item, `[data-focus="lvl-${f.levels.length - 1}"]`);
-    }, { small: true, disabled: f.levels.length >= 10 });
+    }, { small: true, disabled: f.levels.length >= 255 });
     add.classList.add('add-level');
     return h('fieldset', { class: 'options' },
-      h('legend', null, 'Levels (lowest first) ', h('span', { class: 'muted small' }, `${f.levels.length} / 10`)), rows, add);
+      h('legend', null, 'Levels (lowest first) ', h('span', { class: 'muted small' }, String(f.levels.length))), rows, add);
   }
 
   function openBuilder() {
@@ -747,13 +748,16 @@ export async function renderPlayground(root, ctx) {
     if (ctx.auth) lines.push('  -H "Authorization: Bearer $BASAL_API_KEY"');
     lines.push("  --data-binary @- <<'JSON'");
     const curl = `${lines.join(' \\\n')}\n${json}\nJSON`;
-    const batchLine = JSON.stringify({ custom_id: 'request-1', method: 'POST', url: '/v1/basal', body });
+    const onlineOnly = Object.values(body.questions ?? {}).some((q) =>
+      q?.type === 'rank' || (q?.decision_rule != null && q.decision_rule !== 'builtin:argmax-v1'));
     return h('div', null,
       codeBlock(curl),
       ctx.auth ? h('p', { class: 'hint' }, 'Set BASAL_API_KEY to one of your API keys (My keys).') : null,
       h('h3', { class: 'section-title' }, 'Batch input line'),
-      h('p', { class: 'hint' }, 'One JSONL record for the Batch API. Batch records always use the native /v1/basal contract; give every line a unique custom_id.'),
-      codeBlock(batchLine));
+      onlineOnly ? callout('warn', 'Ranking and fitted decision rules require an online request.') : [
+        h('p', { class: 'hint' }, 'Batch records use the native /v1/basal contract. Give every line a unique custom_id.'),
+        codeBlock(JSON.stringify({ custom_id: 'request-1', method: 'POST', url: '/v1/basal', body })),
+      ]);
   }
 
   function renderResult() {
@@ -782,7 +786,7 @@ export async function renderPlayground(root, ctx) {
     return h('div', { class: 'answers' },
       h('div', { class: 'stats' }, stats.map(([k, v]) => h('div', { class: 'stat' }, h('span', { class: 'stat-label' }, k), h('span', { class: 'stat-value' }, v)))),
       isObject(usage.truncated) ? callout('warn', `The state was truncated: ${fmtNum(usage.truncated.dropped_tokens)} tokens dropped.`) : null,
-      Object.entries(data.answers).map(([id, ans]) => answerCard(id, ans, questions[id])),
+      Object.entries(data.answers).map(([id, ans]) => answerCard(id, ans, questions[id], data.trace?.[id])),
       genericFields(data, new Set(['model', 'answers', 'usage'])));
   }
 
@@ -865,8 +869,16 @@ function text(v) {
   return typeof v === 'string' ? v : JSON.stringify(v);
 }
 
-function answerCard(id, ans, question) {
-  if (!isObject(ans)) return h('article', { class: 'answer' }, h('h3', null, id), h('pre', { class: 'code-block' }, pretty(ans)));
+function answerCard(id, ans, question, trace) {
+  const card = (badges, ...content) => h('article', { class: 'answer', 'aria-label': `Answer ${id}` },
+    h('div', { class: 'answer-head' }, h('h3', null, id), badges), content);
+  const reason = trace?.reason ? h('p', { class: 'hint' }, trace.reason) : null;
+  if (ans === null) return card(pill('Skipped', 'muted'), reason);
+  if (!isObject(ans)) return card(null, h('pre', { class: 'code-block' }, pretty(ans)));
+  if (typeof ans.error === 'string') {
+    return card(pill(ans.code ?? 'Error', 'err'), callout('error', ans.error),
+      ans.decision_rules_code ? h('code', null, ans.decision_rules_code) : null);
+  }
   const type = ans.type;
   const handled = new Set(['type', 'calibration']);
   const crit = question && question.criteria;
@@ -875,7 +887,13 @@ function answerCard(id, ans, question) {
   const headline = (label, value, sub) => h('div', { class: 'headline' },
     h('span', { class: 'headline-label' }, label), h('span', { class: 'headline-value' }, value), sub ? h('span', { class: 'headline-sub' }, sub) : null);
 
-  if (type === 'choice' && 'choice' in ans) {
+  if (type === 'rank' && Array.isArray(ans.ranking)) {
+    handled.add('top');
+    const preview = ans.ranking.slice(0, 10).filter(isObject);
+    parts.push(headline('Top candidate', ans.top, ans.ranking.length > 10 ? 'First 10 shown' : null));
+    parts.push(h('ol', null, preview.map((entry) =>
+      h('li', null, entry.key, ' · score ', fmtNum(entry.score, 4), entry.choice != null ? ` · choice ${fmtPct(entry.choice)}` : null))));
+  } else if (type === 'choice' && 'choice' in ans) {
     handled.add('choice');
     chosen.add(String(ans.choice));
     const desc = isObject(crit) && typeof crit[ans.choice] === 'string' ? crit[ans.choice] : null;
@@ -905,6 +923,18 @@ function answerCard(id, ans, question) {
     parts.push(headline('Action', String(ans.action), notes || null));
   }
 
+  if (isObject(ans.decision)) {
+    chosen.clear();
+    chosen.add(ans.decision.key);
+    parts.push(headline('Rule decision', ans.decision.key, ans.decision.rule_id));
+  }
+  if (Array.isArray(ans.answer_set)) {
+    handled.add('answer_set').add('coverage');
+    parts.push(headline('Answer set', ans.answer_set.join(', '), `Requested coverage ${fmtPct(ans.coverage)}`));
+  }
+  if (ans.review) handled.add('review');
+  if (ans.abstain) handled.add('abstain');
+
   for (const [key, label] of [['confidence', 'Confidence'], ['set_confidence', 'Set confidence']]) {
     if (typeof ans[key] === 'number') {
       handled.add(key);
@@ -932,10 +962,12 @@ function answerCard(id, ans, question) {
         h('span', { class: 'prob-label' }, k), bar(v / maxCost, { highlight: k === ans.action }), h('span', { class: 'prob-val' }, fmtNum(v, 3))))));
   }
 
-  return h('article', { class: 'answer', 'aria-label': `Answer ${id}` },
-    h('div', { class: 'answer-head' }, h('h3', null, id), type ? pill(type, 'info') : null,
-      ans.calibration ? pill(`calibration: ${ans.calibration}`, ans.calibration === 'validated' ? 'ok' : 'muted') : null),
-    parts, genericFields(ans, handled));
+  return card([
+    type ? pill(type, 'info') : null,
+    ans.abstain ? pill('Abstained', 'warn') : null,
+    ans.review ? pill('Human review', 'warn') : null,
+    ans.calibration ? pill(`calibration: ${ans.calibration}`, ans.calibration === 'validated' ? 'ok' : 'muted') : null,
+  ], parts, reason, genericFields(ans, handled));
 }
 
 /** Remaining fields: scalars inline, structures in a collapsible JSON block. */

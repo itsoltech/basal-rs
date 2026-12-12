@@ -7,6 +7,29 @@ Wymaga binarki zawierającej polecenie `client` (`basal client --help`). Przykł
 repozytorium. Serwer uruchamiasz osobno przez `basal serve`; na maszynie wykonującej klienta HTTP GPU nie jest potrzebne.
 Przykłady z `jq` wymagają jego instalacji. Modele i semantyka decyzji: [SYSTEM_ONE.md](SYSTEM_ONE.md).
 
+## Wybór interfejsu
+
+Klient HTTP wysyła JSON na `/v1/systemone` i oczekuje domyślnego dialektu
+TypeSafe. Również `--request` oznacza pełne żądanie System One. Do natywnych
+decyzji 3.0.5 użyj [SDK](SDK.md#api-305) albo `POST /v1/basal`. Tryb
+`--systemone-dialect upstream` zmienia kontrakt serwera na `/v1/systemone`.
+
+Możliwości domyślnego modelu odczytasz przez `GET /v1/capabilities`.
+Parametr `?model=` przyjmuje dokładną nazwę z `/v1/models`. Poniższe polecenie
+zakłada lokalny serwer bez uwierzytelniania.
+
+```bash
+curl -fsS http://127.0.0.1:8000/v1/capabilities | jq '{model, question_types, options, request, limits}'
+```
+
+W natywnym API `rank` porządkuje kandydatów, `ask_if` warunkuje odpowiedź,
+a `depends_on` deklaruje zależności. Przy `errors: "per_question"` sprawdź
+`usage.errors` również po HTTP 200. `usage.skipped` wskazuje odpowiedzi
+`null`. Do diagnostyki służy `trace: true`. [Opis odpowiedzi i wysyłania
+mediów multipart](SYSTEM_ONE.md#v1basal) obejmuje także `coverage`,
+`max_error`, `decision_rule` i `review`. Starsze integracje wymagają
+[migracji](TASKS.md).
+
 ## 1. Jedno pytanie bez pliku JSON
 
 Bez opcji odpowiedzi `--ask` tworzy pytanie `noul` i zwraca prawdopodobieństwo odpowiedzi „tak”.
@@ -194,7 +217,7 @@ cat requests.jsonl | basal client --request - --input jsonl --jobs 8
 `--request` domyślnie czyta `json`, dopuszcza też `jsonl`. Nie łącz go z `--ask`, `--template` ani `--state-pointer`.
 
 Lokalny model ładuje się przy pierwszym poprawnym rekordzie i zostaje w pamięci do EOF. Domyślnie wybierany jest
-ten sam model co przy `basal serve` (4.5B), chyba że podano `--model`, `BASAL_MODEL` lub model w request/szablonie.
+ten sam model co przy `basal serve` (`basal-2.0-4.5B`), chyba że podano `--model`, `BASAL_MODEL` lub model w request/szablonie.
 Pierwszy start może pobrać wagi i przygotować tabelę GEMM. Dla wielu rekordów ładowanie następuje tylko raz.
 Błąd ładowania modelu zatrzymuje cały lokalny proces także z `--keep-going`, zamiast ponawiać ładowanie dla każdego rekordu.
 
@@ -245,8 +268,8 @@ do `NO_PROXY` (np. `127.0.0.1,localhost`), aby requesty nie przechodziły przez 
   (do 16 MiB) oraz sparsowany rekord wejściowy, jeśli trafia on do koperty. JSON po sparsowaniu zajmuje zwykle
   więcej niż jego tekst. Przy `--jobs 1` klient działa na jednym wątku runtime Tokio.
 
-Zamknięcie dalszego etapu pipe (np. `head`) kończy klienta bez tracebacku, kodem 0. Buforowane HTTP taski są
-anulowane, lecz request już przyjęty przez serwer może dokończyć inferencję. Ctrl-C HTTP przerywa oczekiwanie na
+Zamknięcie dalszego etapu pipe (np. `head`) kończy klienta bez tracebacku, kodem 0. Klient anuluje oczekujące
+żądania HTTP, lecz request już przyjęty przez serwer może dokończyć inferencję. Ctrl-C HTTP przerywa oczekiwanie na
 stdin/requesty; lokalny proces podlega zwykłej obsłudze sygnałów systemowych. Przekierowania HTTP nie są śledzone.
 
 ## Granica weryfikacji

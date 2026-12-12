@@ -1,6 +1,4 @@
-// One-click Playground examples. Each fills the state (text, or JSON when an object), the instructions and the
-// questions; the shapes follow the /v1/systemone contract (docs/SYSTEM_ONE.md). `multi` and `act` are basal-1.5
-// extensions of that contract.
+// One-click Playground examples. Native-only examples select /v1/basal explicitly.
 
 export const TEMPLATES = [
   {
@@ -139,8 +137,8 @@ export const TEMPLATES = [
   },
   {
     id: 'all-types',
-    name: 'All question types',
-    description: 'One question of every type, including multi-select and action.',
+    name: 'Mixed questions',
+    description: 'Five question types, including multi-select and action.',
     state: 'The phone arrived with a cracked screen two days late. I want my money back.',
     instructions: '',
     questions: {
@@ -175,6 +173,38 @@ export const TEMPLATES = [
           human: { true: 2, false: 2 },
         },
         defer_action: 'human',
+      },
+    },
+  },
+  {
+    id: 'rank',
+    name: 'Rank articles',
+    description: 'Use /v1/basal to rank help articles and trace a conditional question.',
+    endpoint: '/v1/basal',
+    options: { trace: true, errors: 'per_question' },
+    state: 'My headphones arrived damaged. How can I send them back?',
+    questions: {
+      articles: {
+        type: 'rank',
+        instructions: 'Does {candidate} explain how to resolve the customer’s problem?',
+        candidates: {
+          delivery: 'Tracking a package in transit',
+          returns: 'Returning damaged goods by mail',
+          setup: 'Pairing Bluetooth headphones',
+        },
+      },
+      damage: {
+        type: 'noul',
+        instructions: 'Did the item arrive damaged?',
+        decision_rule: 'builtin:argmax-v1',
+      },
+      remedy: {
+        type: 'choice',
+        instructions: 'What does the customer want?',
+        criteria: { return: 'Send the item back', repair: 'Have the item repaired', other: 'Other or unclear' },
+        ask_if: { damage: ['yes'] },
+        coverage: 0.9,
+        max_error: 0.05,
       },
     },
   },
