@@ -1083,7 +1083,8 @@ const TREE_MAXU: usize = 128;
 
 /// One work unit of [`attention_tree`]: the queries `q_off..q_off + q_len` (one block of a packed row, compact token
 /// indices) and their keys: `np` prefix keys (`pk`, `pv`: device addresses of f32 `[NKV, np, HD]`, 0 when `np == 0`)
-/// followed by the token ranges `ranges` (ancestor blocks from the root down, then the own block, causal).
+/// followed by the token ranges `ranges` (ancestor blocks from the root down, then the own block). A two-way
+/// prompt occupies one whole unit without a prefix and every query sees all its keys.
 #[cfg(feature = "cuda")]
 #[derive(Clone, Debug, Default)]
 pub struct TreeUnit {
@@ -1095,6 +1096,7 @@ pub struct TreeUnit {
     pub np: usize,
     pub q_off: usize,
     pub q_len: usize,
+    pub two_way: bool,
     pub ranges: Vec<(usize, usize)>,
 }
 
@@ -1111,7 +1113,7 @@ struct TreeUnitC {
     q_len: u32,
     tile0: u32,
     nr: u32,
-    pad: u32,
+    two_way: u32,
     r_off: [u32; TREE_MAXR],
     r_len: [u32; TREE_MAXR],
 }
@@ -1287,6 +1289,7 @@ impl CustomOp3 for AttentionTree<'_> {
                     q_len: s.q_len as u32,
                     tile0: tiles,
                     nr: s.ranges.len() as u32,
+                    two_way: u32::from(s.two_way),
                     ..Default::default()
                 };
                 for (i, &(o, l)) in s.ranges.iter().enumerate() {
@@ -1424,13 +1427,15 @@ pub fn attention_tree(
 
 /// One work unit of [`attention_tree_metal`]: the queries `q_off..q_off + q_len` (one block of a packed row, compact
 /// token indices) and their keys: the precomputed prefix `past` (an index into the `pasts` of the call) followed by
-/// the token ranges `ranges` (ancestor blocks from the root down, then the own block, causal).
+/// the token ranges `ranges` (ancestor blocks from the root down, then the own block). A two-way unit is
+/// a whole prompt without a prefix.
 #[cfg(target_os = "macos")]
 #[derive(Clone, Debug)]
 pub struct MetalTreeUnit {
     pub past: Option<usize>,
     pub q_off: usize,
     pub q_len: usize,
+    pub two_way: bool,
     pub ranges: Vec<(usize, usize)>,
 }
 
@@ -1444,7 +1449,8 @@ struct MetalTreeUnitC {
     q_len: u32,
     tile0: u32,
     nr: u32,
-    pad: [u32; 3],
+    two_way: u32,
+    pad: [u32; 2],
     r_off: [u32; 8],
     r_len: [u32; 8],
 }
@@ -1527,6 +1533,7 @@ impl CustomOp1 for AttentionTreeMetal<'_> {
                         q_len: u.q_len as u32,
                         tile0: tiles,
                         nr: u.ranges.len() as u32,
+                        two_way: u32::from(u.two_way),
                         ..Default::default()
                     };
                     for (i, &(o, l)) in u.ranges.iter().enumerate() {

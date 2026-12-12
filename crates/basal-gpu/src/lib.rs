@@ -23,7 +23,7 @@ use std::time::Instant;
 use anyhow::{bail, ensure, Context, Result};
 use basal_core::execution::{BackgroundSupport, ExecutionError, Interrupted, StopToken, WorkClass};
 use basal_core::gate::{Gate, GateGuard};
-use basal_core::manifest::LlamaConfig;
+use basal_core::manifest::{LlamaConfig, TwoWay};
 use basal_core::pack::Packed;
 use basal_core::{Backend, DeviceHealth};
 use candle_core::safetensors::MmapedSafetensors;
@@ -214,12 +214,32 @@ struct Segment<'a> {
 struct Unit {
     q_off: usize,
     q_len: usize,
+    two_way: bool,
     ranges: Vec<(usize, usize)>,
+}
+
+impl Unit {
+    fn plain(len: usize, two_way: bool) -> Self {
+        Self { q_off: 0, q_len: len, two_way, ranges: vec![(0, len)] }
+    }
+}
+
+/// Dense causal masks need the block ancestry table. Two-way prompts have no branches to mask.
+fn visible_blocks(p: &Packed) -> Vec<bool> {
+    if p.two_way {
+        return Vec::new();
+    }
+    let nodes = p.parent.len();
+    (0..nodes * nodes).map(|k| p.is_ancestor_or_self((k / nodes) as u32, (k % nodes) as u32)).collect()
 }
 
 /// Attention units of a packed row whose first `np` tokens come from a precomputed prefix (they lie in the root
 /// block). Every block must be one contiguous range of the row.
 fn row_units(p: &Packed, np: usize) -> Result<Vec<Unit>> {
+    if p.two_way {
+        ensure!(np == 0, "two-way attention requires the whole prompt");
+        return Ok(vec![Unit::plain(p.ids.len(), true)]);
+    }
     let nodes = p.parent.len();
     let mut span = vec![(usize::MAX, 0usize, 0usize); nodes]; // first, last + 1, count
     for (t, &b) in p.node.iter().enumerate() {
@@ -254,7 +274,7 @@ fn row_units(p: &Packed, np: usize) -> Result<Vec<Unit>> {
             }
         }
         ranges.push(own);
-        units.push(Unit { q_off: own.0, q_len: own.1, ranges });
+        units.push(Unit { q_off: own.0, q_len: own.1, two_way: false, ranges });
     }
     Ok(units)
 }
@@ -539,6 +559,8 @@ pub struct GpuBackend {
     /// Precomputed prefixes (prompt template up to the state, and with a state cache the shared prefix of recent
     /// single-row forwards); a row that starts with one of them skips its tokens.
     prefixes: Vec<PrefixKv>,
+    /// Two-way models never share prompt K/V, including on rows that fall back to causal attention.
+    two_way_model: bool,
     /// One causal generation only; never searched by ordinary forwards or copied to a fork.
     generation: Option<PrefixKv>,
     /// Byte budget of non-pinned prefixes (0 = no state cache).
@@ -1801,6 +1823,7 @@ impl GpuBackend {
     ) -> Result<Self> {
         let t0 = Instant::now();
         ensure!(!plan.is_empty(), "a model needs at least one stage");
+        let two_way_model = TwoWay::load(model_dir)?.is_some();
         let split = plan.len() > 1;
         let devs = plan
             .iter()
@@ -2145,6 +2168,7 @@ impl GpuBackend {
             lineage,
             transfers,
             prefixes: Vec::new(),
+            two_way_model,
             generation: None,
             state_cache_bytes: 0,
             clock: 0,
@@ -2481,6 +2505,7 @@ impl GpuBackend {
                             np: sg.np(),
                             q_off: sg.off + u.q_off,
                             q_len: u.q_len,
+                            two_way: u.two_way,
                             ranges: u.ranges.iter().map(|&(o, l)| (sg.off + o, l)).collect(),
                             ..Default::default()
                         };
@@ -2507,6 +2532,7 @@ impl GpuBackend {
                     past,
                     q_off: sg.off + u.q_off,
                     q_len: u.q_len,
+                    two_way: u.two_way,
                     ranges: u.ranges.iter().map(|&(o, l)| (sg.off + o, l)).collect(),
                 }));
             }
@@ -2983,7 +3009,7 @@ impl GpuBackend {
                 mask[t * lk..t * lk + np + t + 1].fill(0.0); // the past prefix and causal
             }
         }
-        let units = vec![Unit { q_off: 0, q_len: l, ranges: vec![(0, l)] }];
+        let units = vec![Unit::plain(l, false)];
         let seg = Segment { off: 0, len: l, past: past.map(|i| &self.prefixes[i]), mask, units };
         let (_, parts) = self.forward_ragged(gates, &ids[np..], &cs, &[seg], &[], Some(bind))?;
         Ok(parts)
@@ -3016,13 +3042,7 @@ impl GpuBackend {
             let (cos, sin) = cs.split_at_mut(n * half);
             self.rope_row((np + t) as f64, &mut cos[t * half..(t + 1) * half], &mut sin[t * half..(t + 1) * half]);
         }
-        let seg = Segment {
-            off: 0,
-            len: n,
-            past,
-            mask: Vec::new(),
-            units: vec![Unit { q_off: 0, q_len: n, ranges: vec![(0, n)] }],
-        };
+        let seg = Segment { off: 0, len: n, past, mask: Vec::new(), units: vec![Unit::plain(n, false)] };
         let owners = self.gate_owners();
         let mut gates = StageGates::new(&owners);
         let result = (|| {
@@ -3119,8 +3139,7 @@ impl GpuBackend {
             let n = p.ids.len();
             ids[r * l..r * l + n].copy_from_slice(&p.ids);
             let nodes = p.parent.len();
-            let visible: Vec<bool> =
-                (0..nodes * nodes).map(|k| p.is_ancestor_or_self((k / nodes) as u32, (k % nodes) as u32)).collect();
+            let visible = visible_blocks(p);
             for t in 0..l {
                 let pos = if t < n { p.pos[t] as f64 } else { t as f64 };
                 let (cos, sin) = cs.split_at_mut(b * l * half);
@@ -3128,7 +3147,9 @@ impl GpuBackend {
                 self.rope_row(pos, &mut cos[c0..c0 + half], &mut sin[c0..c0 + half]);
                 let row = &mut mask[(r * l + t) * l..(r * l + t + 1) * l];
                 row[t] = 0.0; // padding tokens see only themselves
-                if t < n {
+                if t < n && p.two_way {
+                    row[..n].fill(0.0);
+                } else if t < n {
                     let ni = p.node[t] as usize;
                     for (s, m) in row.iter_mut().enumerate().take(t) {
                         if visible[p.node[s] as usize * nodes + ni] {
@@ -3413,6 +3434,18 @@ impl GpuBackend {
         let b = rows.len();
         let l = rows.iter().map(|r| r.ids.len()).max().unwrap_or(0);
         ensure!(l > 0, "empty batch");
+        ensure!(b == letters.len(), "letter batch size mismatch");
+        for (row, codes) in rows.iter().zip(letters) {
+            ensure!(row.last.len() == codes.len(), "letter readout count mismatch");
+            if row.two_way {
+                let n = row.ids.len();
+                ensure!(
+                    n > 0 && row.last == [n - 1] && row.state_len == 0 && row.pos.iter().map(|&p| p as usize).eq(0..n),
+                    "two-way attention requires one whole prompt with one final readout"
+                );
+                ensure!(row.ids.iter().all(|&id| (id as usize) < self.cfg.vocab), "two-way token outside vocabulary");
+            }
+        }
         // positions restart in every branch of a tree row: the limit applies to the longest prompt, not the row
         let max_pos = rows.iter().flat_map(|r| r.pos.iter()).copied().max().unwrap_or(0) as usize;
         ensure!(
@@ -3426,6 +3459,7 @@ impl GpuBackend {
         let mut uniq: Vec<u32> = letters.iter().flat_map(|g| g.iter().flatten().copied()).collect();
         uniq.sort_unstable();
         uniq.dedup();
+        ensure!(uniq.last().is_some_and(|&id| (id as usize) < self.cfg.vocab), "empty or invalid letter readout");
         // Readout scope of the last stage: the final hidden states and every tensor below live on its GPU, with its
         // context current and (with a gate) its gate held. Nothing enters or binds another stage until they are gone
         // at the end of this block, also on `Err` and while unwinding, so before the gates are finished or aborted.
@@ -3435,11 +3469,16 @@ impl GpuBackend {
                 let t1 = Instant::now();
                 (self.forward_padded(&ids, &cs, &mask, b, l, &read)?, t1)
             } else {
-                // Every row uses its own longest precomputed prefix; a single-row forward may add its state to the
-                // cache.
+                // Every token of a two-way prompt depends on its suffix. Never look up or capture its prefix,
+                // even in a batch that also contains causal rows.
                 self.clock += 1;
-                let mut past: Vec<Option<usize>> = rows.iter().map(|r| self.best_prefix(r)).collect();
-                for &p in &past {
+                let mut past = Vec::with_capacity(b);
+                for row in rows {
+                    if self.two_way_model || row.two_way {
+                        past.push(None);
+                        continue;
+                    }
+                    let mut p = self.best_prefix(row);
                     let state = p.is_some_and(|i| !self.prefixes[i].pinned);
                     if let Some(i) = p {
                         self.prefixes[i].last_use = self.clock;
@@ -3452,9 +3491,10 @@ impl GpuBackend {
                     if !state && self.state_cache_bytes > 0 {
                         self.state_cache_misses += 1;
                     }
-                }
-                if b == 1 && past[0].is_none_or(|i| self.prefixes[i].pinned) {
-                    past[0] = self.cache_state(gates, rows[0], past[0])?;
+                    if b == 1 && !state {
+                        p = self.cache_state(gates, row, p)?;
+                    }
+                    past.push(p);
                 }
                 let total: usize = rows
                     .iter()
@@ -3471,12 +3511,9 @@ impl GpuBackend {
                     let n = p.ids.len() - np;
                     ids.extend_from_slice(&p.ids[np..]);
                     let nodes = p.parent.len();
-                    // visible[a * nodes + b]: block a is block b or one of its ancestors
-                    let visible: Vec<bool> = (0..nodes * nodes)
-                        .map(|k| p.is_ancestor_or_self((k / nodes) as u32, (k % nodes) as u32))
-                        .collect();
                     let lk = np + n;
                     let tree = self.tree_attention();
+                    let visible = if tree { Vec::new() } else { visible_blocks(p) };
                     let mut mask = if tree { Vec::new() } else { vec![MASKED; n * lk] };
                     for t in 0..n {
                         let (cos, sin) = cs.split_at_mut(total * half);
@@ -3486,6 +3523,10 @@ impl GpuBackend {
                             continue;
                         }
                         let row = &mut mask[t * lk..(t + 1) * lk];
+                        if p.two_way {
+                            row.fill(0.0);
+                            continue;
+                        }
                         row[..np].fill(0.0); // the precomputed prefix is visible to every token
                         row[np + t] = 0.0;
                         let ni = p.node[np + t] as usize;
@@ -3598,7 +3639,7 @@ impl GpuBackend {
                 mask[t * n..t * n + t + 1].fill(0.0);
             }
         }
-        let units = vec![Unit { q_off: 0, q_len: n, ranges: vec![(0, n)] }];
+        let units = vec![Unit::plain(n, false)];
         let seg = Segment { off: 0, len: n, past: None, mask, units };
         let read: Vec<u32> = (t0 as u32..t1 as u32).chain(std::iter::once(n as u32 - 1)).collect();
         // readout scope of the last stage: `h`, its f32 copy and the head's intermediates are on its GPU and die
@@ -3840,6 +3881,7 @@ impl Backend for GpuBackend {
         ensure!(!self.lineage.health.is_lost(), LOST);
         ensure!(!rows.is_empty() && rows.len() == letters.len(), "invalid exit batch");
         for (row, codes) in rows.iter().zip(letters) {
+            ensure!(!row.two_way, "trained exits do not support two-way attention");
             ensure!(!row.ids.is_empty() && row.last.len() == codes.len(), "invalid exit readout shape");
             ensure!(
                 row.pos.iter().all(|&p| (p as usize) < self.cfg.max_positions),
@@ -3871,6 +3913,7 @@ impl Backend for GpuBackend {
                 last: vec![],
                 prefix_len: 0,
                 state_len: 0,
+                two_way: false,
             };
             let mut padded = rows.to_vec();
             padded.resize(b, &empty);
@@ -3991,6 +4034,7 @@ impl Backend for GpuBackend {
             lineage: self.lineage.clone(),
             transfers: self.transfers.clone(),
             prefixes: self.prefixes.iter().filter(|p| p.pinned).cloned().collect(),
+            two_way_model: self.two_way_model,
             generation: None,
             state_cache_bytes: self.state_cache_bytes,
             clock: 0,
@@ -4144,7 +4188,11 @@ impl Backend for GpuBackend {
     }
 
     fn add_prefix(&mut self, ids: &[u32]) -> Result<()> {
-        if self.kernels != Kernels::Fused || ids.is_empty() || self.prefixes.iter().any(|p| p.ids == ids) {
+        if self.two_way_model
+            || self.kernels != Kernels::Fused
+            || ids.is_empty()
+            || self.prefixes.iter().any(|p| p.ids == ids)
+        {
             return Ok(());
         }
         ensure!(!self.lineage.health.is_lost(), LOST);

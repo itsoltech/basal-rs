@@ -617,7 +617,7 @@ INSTANTIATE_READOUT(__nv_bfloat16, bf16)
 
 // Tree attention (f32, flash style), invariant to how questions are packed: the work unit is one block (node) of a
 // packed row. Its keys are, in this order, the precomputed prefix (np keys, pk/pv = [NKV, np, HD]), the token ranges
-// of its ancestor blocks from the root down and its own range (last range, causal). Keys are tiled by their ordinal
+// of its ancestor blocks from the root down and its own range (last range). Keys are tiled by their ordinal
 // in that sequence, so a query's sums do not depend on what else shares the row or the forward: the same question
 // asked alone, in a tree with other questions or with a cached state gives bitwise the same result. qkv / out as in
 // attn_ragged_f32. Grid: x = sum over units of ceil(rep * q_len / ATT_BM), y = NKV.
@@ -628,13 +628,19 @@ INSTANTIATE_READOUT(__nv_bfloat16, bf16)
 // the tensor-core kernel
 struct TreeUnit {
     unsigned long long pk, pv, pkh, pvh;
-    unsigned np, q_off, q_len, tile0, nr, pad;
+    unsigned np, q_off, q_len, tile0, nr, two_way;
     unsigned r_off[TREE_MAXR], r_len[TREE_MAXR];
 };
 struct TreeTable {
     TreeUnit u[TREE_MAXU];
     unsigned n, pad;
 };
+
+// Inclusive key ordinal within this unit, shared by the attention mask and tile pruning.
+// A two-way unit is one whole prompt. Causal units read ancestors and their own block up to the query.
+__device__ __forceinline__ unsigned tree_last_key(const TreeUnit &u, unsigned lk, unsigned row) {
+    return u.two_way ? lk - 1 : lk - u.r_len[u.nr - 1] + row % u.q_len;
+}
 
 // unit of a thread block: the last unit whose first tile is <= x (binary search over tile0)
 __device__ __forceinline__ unsigned tree_unit_of(const TreeTable &tab, unsigned x) {
@@ -658,7 +664,6 @@ extern "C" __global__ void __launch_bounds__(ATT_THREADS)
     const unsigned rows = rep * U.q_len, r0 = (blockIdx.x - U.tile0) * ATT_BM;
     unsigned lk = U.np;
     for (unsigned i = 0; i < U.nr; i++) lk += U.r_len[i];
-    const unsigned base_own = lk - U.r_len[U.nr - 1];  // ordinal of the first key of the own block
     const float *q = qkv, *k = qkv + (size_t)NH * T * ATT_HD, *v = k + (size_t)NKV * T * ATT_HD;
     const float *pk = (const float *)U.pk, *pv = (const float *)U.pv;
     for (unsigned i = tid; i < ATT_BM * ATT_HD / 4; i += ATT_THREADS) {
@@ -672,8 +677,7 @@ extern "C" __global__ void __launch_bounds__(ATT_THREADS)
     const unsigned rg = tid / 16, cg = tid % 16, ra = 2 * rg;
     const unsigned rA = r0 + ra, rB = rA + 1;
     const bool ok[2] = {rA < rows, rB < rows};
-    // last visible key ordinal of each of the thread's rows (causal within the own block)
-    const unsigned lim[2] = {ok[0] ? base_own + rA % U.q_len : 0, ok[1] ? base_own + rB % U.q_len : 0};
+    const unsigned lim[2] = {ok[0] ? tree_last_key(U, lk, rA) : 0, ok[1] ? tree_last_key(U, lk, rB) : 0};
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f}, acc[2][8];
 #pragma unroll
     for (int c = 0; c < 8; c++) acc[0][c] = acc[1][c] = 0.f;
@@ -869,7 +873,6 @@ __device__ __forceinline__ void attn_tree_tc_body(const float *qkv, const __half
     const unsigned rows = rep * U.q_len, r0 = (blockIdx.x - U.tile0) * BM;
     unsigned lk = U.np;
     for (unsigned i = 0; i < U.nr; i++) lk += U.r_len[i];
-    const unsigned base_own = lk - U.r_len[U.nr - 1];
     const size_t nkv_all = (size_t)NKV * T * ATT_HD, nkv_past = (size_t)NKV * U.np * ATT_HD;
     const __half *pkh = (const __half *)U.pkh, *pvh = (const __half *)U.pvh;
     const float *q = qkv;
@@ -898,7 +901,7 @@ __device__ __forceinline__ void attn_tree_tc_body(const float *qkv, const __half
     for (int a = 0; a < 2; a++) {
         unsigned r = r0 + rr2[a];
         ok[a] = r < rows;
-        lim[a] = ok[a] ? base_own + r % U.q_len : 0;
+        lim[a] = ok[a] ? tree_last_key(U, lk, r) : 0;
     }
     float o[ATT_HD / 8][4];
 #pragma unroll
@@ -1158,7 +1161,6 @@ __device__ __forceinline__ void attn_tree_wg_body(const float *qkv, const __half
     const unsigned rows = rep * U.q_len, r0 = (blockIdx.x - U.tile0) * BM;
     unsigned lk = U.np;
     for (unsigned i = 0; i < U.nr; i++) lk += U.r_len[i];
-    const unsigned base_own = lk - U.r_len[U.nr - 1];
     const size_t nkv_all = (size_t)NKV * T * ATT_HD, nkv_past = (size_t)NKV * U.np * ATT_HD;
     const __half *pkh = (const __half *)U.pkh, *pvh = (const __half *)U.pvh;
     const float *q = qkv;
@@ -1177,7 +1179,7 @@ __device__ __forceinline__ void attn_tree_wg_body(const float *qkv, const __half
     for (int a = 0; a < 2; a++) {
         unsigned r = r0 + rr2[a];
         ok[a] = r < rows;
-        lim[a] = ok[a] ? base_own + r % U.q_len : 0;
+        lim[a] = ok[a] ? tree_last_key(U, lk, r) : 0;
     }
     float o[ATT_HD / 8][4];
 #pragma unroll
@@ -1472,7 +1474,6 @@ __device__ __forceinline__ void attn_tree_tc_pipe_body(const float *qkv, const _
     const unsigned rows = rep * U.q_len, r0 = (blockIdx.x - U.tile0) * TC_BM;
     unsigned lk = U.np;
     for (unsigned i = 0; i < U.nr; i++) lk += U.r_len[i];
-    const unsigned base_own = lk - U.r_len[U.nr - 1];
     const size_t nkv_all = (size_t)NKV * T * ATT_HD, nkv_past = (size_t)NKV * U.np * ATT_HD;
     const __half *pkh = (const __half *)U.pkh, *pvh = (const __half *)U.pvh;
     const float *q = qkv;
@@ -1501,7 +1502,7 @@ __device__ __forceinline__ void attn_tree_tc_pipe_body(const float *qkv, const _
     for (int a = 0; a < 2; a++) {
         unsigned r = r0 + rr2[a];
         ok[a] = r < rows;
-        lim[a] = ok[a] ? base_own + r % U.q_len : 0;
+        lim[a] = ok[a] ? tree_last_key(U, lk, r) : 0;
     }
     float o[ATT_HD / 8][4];
 #pragma unroll
@@ -1512,7 +1513,7 @@ __device__ __forceinline__ void attn_tree_tc_pipe_body(const float *qkv, const _
     // tiles to visit: those with a key visible to some row of the block (as the early exit of attn_tree_tc)
     unsigned maxlim = 0;
     for (unsigned rr = 0; rr < TC_BM; rr++)
-        if (r0 + rr < rows) maxlim = max(maxlim, base_own + (r0 + rr) % U.q_len);
+        if (r0 + rr < rows) maxlim = max(maxlim, tree_last_key(U, lk, r0 + rr));
     const unsigned ntiles = maxlim / TC_BN + 1;
     // address of the chunk c8 of key j (and the offset of its lo plane); false past the last key
     auto key_src = [&](unsigned j, unsigned c8, const __half *&ks, const __half *&vs, size_t &plane) {
