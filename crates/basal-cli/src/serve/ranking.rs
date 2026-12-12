@@ -29,11 +29,11 @@ async fn submit(
     app: &App,
     route: &Route,
     body: Value,
-    part: Part,
+    small: bool,
     permits: JobPermits,
     review: Option<&super::decisions::Review>,
     info: Option<Value>,
-) -> Result<(Part, Result<Value, DecideError>), DispatchError> {
+) -> Result<Result<Value, DecideError>, DispatchError> {
     let (body, permits, log) = if let (Some(log), Some(parent)) = (&app.decisions, review) {
         let (body, permits, mut hash) = permits.hash(log, body).await?;
         hash.inherit(parent, info);
@@ -41,12 +41,12 @@ async fn submit(
     } else {
         (body, permits, None)
     };
-    let (result, _) = route.request(body, Dialect::Upstream, Instant::now(), permits, None).await?;
-    let result = match (result, log) {
+    let (result, _) =
+        route.request(body, Dialect::Upstream, Instant::now(), permits, super::Submission::Rank { small }).await?;
+    Ok(match (result, log) {
         (Ok(response), Some((log, hash))) => log.record(hash, response).await.map_err(DecideError::Internal),
         (result, _) => result,
-    };
-    Ok((part, result))
+    })
 }
 
 pub(super) async fn execute(
@@ -102,12 +102,13 @@ pub(super) async fn execute(
                 media: if matches!(part, Part::Ordinary) { permits.media.take() } else { None },
             };
             let info = review.and_then(|_| session.log_part(part));
-            pending.push(async move { (submit(app, route, body, part, child, review, info).await, size) });
+            const SMALL_RANK_BYTES: usize = 16 * 1024;
+            let small = !matches!(part, Part::Ordinary) && size <= SMALL_RANK_BYTES;
+            pending.push(async move { (part, submit(app, route, body, small, child, review, info).await, size) });
         }
-        let Some((result, size)) = pending.next().await else { break };
+        let Some((part, result, size)) = pending.next().await else { break };
         bytes -= size;
-        let (part, reply) = result?;
-        session.accept(part, reply)?;
+        session.accept(part, result?)?;
     }
     // The cache is task-local. A probe can require admission even when all
     // dispatched parts fit the small window or failed in per-question mode.
