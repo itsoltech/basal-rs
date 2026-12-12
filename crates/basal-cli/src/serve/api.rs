@@ -124,14 +124,14 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
     entry["device"] = config["backend"].clone();
     entry["dtype"] = config.get("precision").unwrap_or(&config["activations"]).clone();
     entry["quant"] = config.get("quantization").unwrap_or(&config["weights"]).clone();
-    // Both fields belong to upstream's signature. A new top-level field would be dropped by the fitter.
+    // The upstream fitter keeps attn and think in the signature and drops unknown top-level fields.
     let plan = manifest.execution_plan_sha256.as_deref().context("missing serving execution plan identity")?;
     entry["attn"] = json!({
         "kernel": config["attention_kernel"], "gemm": config["gemm"], "ops": config["kernels"],
         "readout": config["readout"], "fused": config["fused_rope"], "products": config["attention_products"],
         "execution_plan_sha256": plan,
     });
-    if entry.get("think").is_some() {
+    if entry["think"].is_object() {
         let mut thinking = engine.thinking_profile();
         let identity = thinking.pointer_mut("/sources/execution_plan").context("missing thinking execution plan")?;
         entry["think"]["execution_plan_sha256"] = crate::model_options::execution_plan_sha256(identity.take())?.into();
@@ -166,7 +166,7 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
     if config["gemma_fp8"] == "row" || config["u1_gemm"] == "fused" {
         entry["quant"] = json!({"weights":entry["quant"],"fp8":config["gemma_fp8"],"u1_gemm":config["u1_gemm"]});
     }
-    if config.get("varloop").is_some() {
+    if config["varloop"].is_object() {
         let point = manifest.varloop.as_ref().context("missing VarLoop operating point")?;
         ensure!(manifest.matches_projection_mode(&config), "VarLoop projection mode differs from the loaded backend");
         entry["varloop_passes"] = point.passes.into();

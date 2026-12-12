@@ -60,7 +60,7 @@ pub(crate) struct ModelOptions {
     #[arg(long, conflicts_with = "calibration")]
     #[serde(default)]
     pub no_calibration: bool,
-    /// Refuse explicit calibration fitted on another model or known HF revision (otherwise warn)
+    /// Refuse mismatched calibration (otherwise keep temperatures and discard unverified limits)
     #[arg(long)]
     #[serde(default)]
     pub strict_calibration: bool,
@@ -475,7 +475,8 @@ fn content_hash(bytes: &[u8]) -> String {
 /// Keep GPU models, stage order, overrides, GEMM table digest and fallback, but omit replica-local ordinals.
 /// Only the digest reaches public metadata, never raw environment overrides.
 pub(crate) fn execution_plan_sha256(mut identity: Value) -> Result<String> {
-    for gpu in identity["gpus"].as_array_mut().context("execution plan without GPU stages")? {
+    let gpus = identity.get_mut("gpus").and_then(Value::as_array_mut).context("execution plan without GPU stages")?;
+    for gpu in gpus {
         gpu.as_object_mut().context("invalid execution plan GPU stage")?.remove("device");
     }
     Ok(content_hash(&serde_json::to_vec(&identity)?))
@@ -503,7 +504,8 @@ fn file_hash(path: &Path) -> Result<String> {
 }
 
 /// Effective prompt, calibration and adaptive-order settings that change results (batch fingerprints, benchmark
-/// reports): the calibration by exact content hash, never by path or identity. Absent hash without `off`: no file.
+/// reports). The same file can supply temperatures alone or also certified limits. Record that distinction
+/// and the exact content hash, without any path or model identifier.
 pub(crate) fn record_effective_settings(
     target: &mut Value,
     manifest: &ModelManifest,

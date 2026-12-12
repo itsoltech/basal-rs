@@ -244,10 +244,10 @@ fn fitted_orders(data: &Value) -> Result<Option<OptionOrders>> {
 }
 
 /// Prefer the requested layout, then canonical. Return whether LlamaGraph fell back to another engine.
-fn automatic_file(dir: &Path, layout: PromptLayout, engine: Option<&str>) -> Result<(PathBuf, bool)> {
+fn automatic_file(dir: &Path, layout: PromptLayout, engine: &str) -> Result<(PathBuf, bool)> {
     let variants: &[&str] = match engine {
-        Some("llamagraph") => &[".llamagraph", ""],
-        Some("fp8") => &[".fp8", ""],
+        "llamagraph" => &[".llamagraph", ""],
+        "fp8" => &[".fp8", ""],
         _ => &[""],
     };
     let requested = (layout != PromptLayout::Canonical).then(|| format!(".{layout}"));
@@ -255,7 +255,7 @@ fn automatic_file(dir: &Path, layout: PromptLayout, engine: Option<&str>) -> Res
         for (index, variant) in variants.iter().enumerate() {
             let path = dir.join(format!("CALIBRATION{variant}{suffix}.json"));
             if path.try_exists()? {
-                let fallback = index != 0 && engine == Some("llamagraph");
+                let fallback = index != 0 && engine == "llamagraph";
                 return Ok((path, fallback));
             }
         }
@@ -327,7 +327,7 @@ fn snapshot_files_id(dir: &Path) -> Option<String> {
     snapshot_identity(dir)?;
     let blobs = dir.parent()?.parent()?.join("blobs").canonicalize().ok()?;
     let files = model_files(dir).ok()??;
-    if !files.iter().any(|name| name.ends_with(".safetensors")) {
+    if !has_checkpoint(&files) {
         return None;
     }
     let mut digest = Sha256::new();
@@ -367,6 +367,11 @@ fn unbound_weights(dir: &Path) -> Result<bool> {
     Ok(files.iter().any(|name| name.ends_with(".safetensors")))
 }
 
+fn has_checkpoint(files: &[String]) -> bool {
+    files.iter().any(|name| !name.contains('/') && name.ends_with(".safetensors"))
+        && files.iter().any(|name| matches!(name.as_str(), "model.safetensors" | "model.safetensors.index.json"))
+}
+
 /// Upstream 3.0.5 server.model_content_id and model_weights_id for native checkpoints. Read whole files,
 /// including tokenizer, configuration and sidecars. Metadata alone does not identify a model.
 pub fn model_content_id(dir: &Path) -> Result<Option<String>> {
@@ -376,9 +381,7 @@ pub fn model_content_id(dir: &Path) -> Result<Option<String>> {
 fn model_content_sha256(dir: &Path) -> Result<Option<String>> {
     use std::io::Read;
     let Some(files) = model_files(dir)? else { return Ok(None) };
-    if !files.iter().any(|name| !name.contains('/') && name.ends_with(".safetensors"))
-        || !files.iter().any(|name| matches!(name.as_str(), "model.safetensors" | "model.safetensors.index.json"))
-    {
+    if !has_checkpoint(&files) {
         return Ok(None);
     }
     let mut buffer = vec![0; 4 << 20];
@@ -428,12 +431,11 @@ impl<'a> Profile<'a> {
     pub(crate) fn new(
         dir: &Path,
         model: &'a str,
-        cfg: &Value,
-        two_way: bool,
+        llama_graph: bool,
         options: ModelLoadOptions<'_>,
         gauge: Option<&Value>,
     ) -> Result<Self> {
-        let engine = if two_way && cfg["model_type"] == "llama" {
+        let engine = if llama_graph {
             "llamagraph"
         } else if options.row_fp8 || gauge.is_some_and(|g| g["physical_compact"] != true) {
             "fp8"
@@ -443,15 +445,16 @@ impl<'a> Profile<'a> {
         let path = dir.join("varloop.json");
         let varloop = if path.try_exists()? {
             let config = read_json(&path)?;
-            let mut point = Self::varloop_options(gauge);
+            let mut varloop_options = Self::varloop_options(gauge);
             // Edge's published FP8 profile is distinct even from our default dequantized projections.
             if engine == "fp8" || options.fused_u1 {
-                point["basal_rs"] = serde_json::json!({"row_fp8":options.row_fp8, "fused_u1":options.fused_u1});
+                varloop_options["basal_rs"] =
+                    serde_json::json!({"row_fp8": options.row_fp8, "fused_u1": options.fused_u1});
             }
             Some(VarLoopPoint {
                 passes: config["default_passes"].as_u64().context("varloop.json: missing default_passes")?,
                 exit_tau: config["default_exit_tau"].as_f64().context("varloop.json: missing default_exit_tau")?,
-                options: point,
+                options: varloop_options,
             })
         } else {
             None
@@ -507,10 +510,12 @@ impl<'a> Profile<'a> {
             }
         }
         // Only a fit bound to the checkpoint and this native projection mode can certify its thresholds.
-        if self.varloop.as_ref().is_some_and(|v| v.options.get("basal_rs").is_some())
-            && (bindings[0].is_none() || fitted["varloop_options"].get("basal_rs").is_none())
-        {
-            return Ok(Some("native FP8/U1 projections require a calibration fitted on this execution mode".into()));
+        if let Some(native) = self.varloop.as_ref().and_then(|v| v.options.get("basal_rs")) {
+            if fitted["model_content"].is_null() || fitted["varloop_options"].get("basal_rs") != Some(native) {
+                return Ok(Some(
+                    "native FP8/U1 projections require a calibration fitted on this execution mode".into(),
+                ));
+            }
         }
         if bindings.iter().any(Option::is_some) {
             let content = provenance.model_content_id(dir)?;
@@ -564,7 +569,7 @@ pub(crate) fn load(
     let off = matches!(options.calibration, CalibrationSource::Off);
     let (mut path, graph_fallback) = match options.calibration {
         CalibrationSource::File(path) => (path.to_path_buf(), false),
-        CalibrationSource::Automatic => automatic_file(dir, layout, Some(profile.engine))?,
+        CalibrationSource::Automatic => automatic_file(dir, layout, profile.engine)?,
         CalibrationSource::Off => (PathBuf::new(), false),
     };
     let (mut data, mut hash) = if !off && (explicit || path.try_exists()?) {

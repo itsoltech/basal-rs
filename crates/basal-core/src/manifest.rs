@@ -449,7 +449,8 @@ impl ModelManifest {
             crate::calibration::Profile::thinking(name)
         } else {
             let model = options.served_identity.map_or(name, |identity| identity.model);
-            crate::calibration::Profile::new(dir, model, &cfg, two_way.is_some(), options, gauge.as_ref())?
+            let llama_graph = two_way.is_some() && chat_style == ChatStyle::Llama;
+            crate::calibration::Profile::new(dir, model, llama_graph, options, gauge.as_ref())?
         };
         let (mut calibration, calibration_provenance, calibration_unvalidated) =
             crate::calibration::load(dir, options, layout, orders, &profile)?;
