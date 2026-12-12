@@ -1,11 +1,16 @@
 //! Validate question dependencies before inference and apply `ask_if` to the final answers.
 //! `depends_on` orders questions but never changes a prompt or suppresses an answer.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use indexmap::IndexSet;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
+use crate::budget::MAX_BRANCHES;
+use crate::options::question_error;
 use crate::pyjson::text;
 use crate::request::{Item, QType};
 use crate::trace::{argmax, quote, repr};
@@ -14,17 +19,18 @@ use crate::trace::{argmax, quote, repr};
 struct Condition {
     name: String,
     kind: QType,
-    allowed: HashSet<String>,
+    allowed: HashSet<Arc<str>>,
 }
 
 impl Condition {
     fn accepts(&self, answer: &Value) -> bool {
         let matches = |key: &Value| match key {
-            Value::String(s) => self.allowed.contains(s),
-            other => self.allowed.contains(&text(other)),
+            Value::String(s) => self.allowed.contains(s.as_str()),
+            other => self.allowed.contains(text(other).as_str()),
         };
         match answer["decision"].get("key") {
             Some(key) => matches(key),
+            None if self.kind == QType::Choice => answer.get("choice").is_some_and(matches),
             None => argmax(self.kind.as_str(), answer).as_ref().is_some_and(matches),
         }
     }
@@ -47,17 +53,28 @@ impl Gates {
     }
 }
 
+/// A short score alias may identify a very long key. Share the canonical key
+/// across all conditions, and build the sorted diagnostic only on the first error.
+struct Source<'a> {
+    item: &'a Item,
+    ids: OnceCell<BTreeMap<&'a str, Arc<str>>>,
+    hint: OnceCell<String>,
+}
+
 /// The request's key is canonical. A score's displayed text is also accepted unless
 /// it names two levels, including a collision with another level's key.
-fn answer_ids(item: &Item) -> BTreeMap<&str, &str> {
+fn answer_ids(item: &Item) -> BTreeMap<&str, Arc<str>> {
     if item.kind == QType::Noul {
-        return BTreeMap::from([("yes", "true"), ("true", "true"), ("no", "false"), ("false", "false")]);
+        let yes = Arc::<str>::from("true");
+        let no = Arc::<str>::from("false");
+        return BTreeMap::from([("yes", Arc::clone(&yes)), ("true", yes), ("no", Arc::clone(&no)), ("false", no)]);
     }
-    let mut ids: BTreeMap<_, _> = item.keys.iter().map(|k| (k.as_str(), k.as_str())).collect();
+    let mut ids: BTreeMap<_, _> = item.keys.iter().map(|k| (k.as_str(), Arc::<str>::from(k.as_str()))).collect();
     if item.kind == QType::Score {
         let mut ambiguous = Vec::new();
         for (key, option) in item.keys.iter().zip(&item.options) {
-            if *ids.entry(option).or_insert(key) != key {
+            let id = Arc::clone(&ids[key.as_str()]);
+            if ids.entry(option).or_insert(id).as_ref() != key {
                 ambiguous.push(option);
             }
         }
@@ -68,27 +85,49 @@ fn answer_ids(item: &Item) -> BTreeMap<&str, &str> {
     ids
 }
 
-fn condition(name: &str, values: &Value, item: &Item) -> Result<Condition, String> {
-    let ids = answer_ids(item);
+// The same answer list can occur in every per-question error and its trace.
+// Bound the extra text per error before quoting a potentially large key.
+fn answer_hint(ids: &BTreeMap<&str, Arc<str>>) -> String {
+    const LIMIT: usize = 1024;
+    let mut hint = String::new();
+    for key in ids.keys() {
+        if !hint.is_empty() {
+            hint.push_str(", ");
+        }
+        let remaining = LIMIT.saturating_sub(hint.len());
+        let Some(quoted) = (key.len() <= remaining).then(|| quote(key)).filter(|q| q.len() <= remaining) else {
+            hint.push_str("...");
+            break;
+        };
+        hint.push_str(&quoted);
+    }
+    hint
+}
+
+fn condition(name: &str, values: &Value, source: &Source<'_>) -> Result<Condition, String> {
+    let ids = source.ids.get_or_init(|| answer_ids(source.item));
     let mut allowed = HashSet::new();
     let mut bad = Vec::new();
     for value in values.as_array().into_iter().flatten() {
-        if value.is_array() || value.is_object() {
-            bad.push(repr(value));
-        } else {
-            let key = text(value);
-            if let Some(id) = ids.get(key.as_str()) {
-                allowed.insert((*id).to_owned());
-            } else {
-                bad.push(quote(&key));
+        let key = match value {
+            Value::String(s) => Cow::Borrowed(s.as_str()),
+            Value::Array(_) | Value::Object(_) => {
+                bad.push(repr(value));
+                continue;
             }
+            _ => Cow::Owned(text(value)),
+        };
+        if let Some(id) = ids.get(key.as_ref()) {
+            allowed.insert(Arc::clone(id));
+        } else {
+            bad.push(quote(&key));
         }
     }
     if !bad.is_empty() {
-        let options = ids.keys().map(|k| quote(k)).collect::<Vec<_>>().join(", ");
+        let options = source.hint.get_or_init(|| answer_hint(ids));
         return Err(format!("ask_if values [{}] for {} must be among [{options}]", bad.join(", "), quote(name)));
     }
-    Ok(Condition { name: name.to_owned(), kind: item.kind, allowed })
+    Ok(Condition { name: name.to_owned(), kind: source.item.kind, allowed })
 }
 
 fn wrong_type(name: &str) -> String {
@@ -103,16 +142,25 @@ fn dependencies(q: &Value) -> impl Iterator<Item = &str> {
     q["depends_on"].as_array().into_iter().flatten().filter_map(Value::as_str)
 }
 
-fn check_shape(q: &Value, questions: &Map<String, Value>) -> Result<(), String> {
-    if q["type"] == "rank" {
-        for field in ["ask_if", "depends_on"] {
-            if !q[field].is_null() {
-                return Err(format!("{field} is not available on a rank question"));
+/// Count distinct names per question (including unknown ones) before allocating
+/// the graph or splitting rank requests. Repeated names consume just one edge.
+pub(crate) fn check_limit(questions: &Map<String, Value>) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    let mut remaining = MAX_BRANCHES;
+    for q in questions.values() {
+        seen.clear();
+        for parent in ask_names(q).chain(dependencies(q)) {
+            if seen.insert(parent) {
+                remaining = remaining.checked_sub(1).ok_or_else(|| {
+                    format!("depends_on / ask_if: more than {MAX_BRANCHES} dependencies (--max-branches)")
+                })?;
             }
         }
-        return Ok(());
     }
+    Ok(())
+}
 
+fn check_shape(q: &Value, questions: &Map<String, Value>) -> Result<(), String> {
     let dep = q["depends_on"].as_array();
     let ask = q["ask_if"].as_object();
     if !q["depends_on"].is_null() && !dep.is_some_and(|d| d.iter().all(Value::is_string)) {
@@ -132,7 +180,7 @@ fn conditions(
     name: &str,
     q: &Value,
     questions: &Map<String, Value>,
-    plain: &HashMap<&str, &Item>,
+    plain: &HashMap<&str, Source<'_>>,
 ) -> Result<Vec<Condition>, String> {
     for x in dependencies(q).chain(ask_names(q)) {
         if x == name || !questions.contains_key(x) {
@@ -144,8 +192,8 @@ fn conditions(
         .into_iter()
         .flatten()
         .map(|(x, values)| {
-            let item = plain.get(x.as_str()).ok_or_else(|| wrong_type(x))?;
-            condition(x, values, item)
+            let source = plain.get(x.as_str()).ok_or_else(|| wrong_type(x))?;
+            condition(x, values, source)
         })
         .collect()
 }
@@ -182,10 +230,6 @@ fn graph(questions: &Map<String, Value>) -> Vec<Node<'_>> {
     nodes
 }
 
-fn invalid(message: String) -> Value {
-    json!({"error": message, "code": "INVALID_REQUEST"})
-}
-
 /// Equivalent to scanning in request order until no new error appears. Each failure
 /// reaches later questions in the same pass, earlier ones in the next. The first
 /// failed name in ask_if then depends_on determines the message, even on a tie.
@@ -213,7 +257,7 @@ fn propagate(nodes: &[Node<'_>], errors: &mut Map<String, Value>) {
                 quote(node.name),
                 quote(nodes[parent].name)
             );
-            errors.insert(node.name.to_owned(), invalid(message));
+            errors.insert(node.name.to_owned(), question_error(message));
         }
         for &j in &node.children {
             if !errors.contains_key(nodes[j].name) {
@@ -228,11 +272,10 @@ fn ordered(mut nodes: Vec<Node<'_>>, errors: &Map<String, Value>) -> Result<Gate
     let mut left = vec![0; nodes.len()];
     let mut ready = Vec::new();
     for (i, node) in nodes.iter().enumerate() {
-        if errors.contains_key(node.name) || node.question["type"] == "rank" {
+        if errors.contains_key(node.name) {
             continue;
         }
-        // Rank runs separately. Its name is legal in depends_on but adds no layer.
-        left[i] = node.parents.iter().filter(|&&j| nodes[j].question["type"] != "rank").count();
+        left[i] = node.parents.len();
         if left[i] == 0 {
             ready.push(i);
         }
@@ -266,30 +309,12 @@ fn ordered(mut nodes: Vec<Node<'_>>, errors: &Map<String, Value>) -> Result<Gate
     Ok(gates)
 }
 
-pub(crate) fn build(
-    questions: &Map<String, Value>,
-    items: &[Item],
+fn validate<'a>(
+    questions: &'a Map<String, Value>,
     errors: &mut Map<String, Value>,
     per_question: bool,
-) -> Result<Gates, String> {
-    if questions.values().all(|q| q["ask_if"].is_null() && q["depends_on"].is_null()) {
-        return Ok(Gates::default());
-    }
-    // In a mixed request rank.admit checks rank fields, then all gate shapes,
-    // before ordinary validation (which otherwise checks one question at a time).
-    let mixed = !per_question && questions.values().any(|q| q["type"] == "rank");
-    if mixed {
-        for rank in [true, false] {
-            for (name, q) in questions.iter().filter(|(_, q)| (q["type"] == "rank") == rank) {
-                check_shape(q, questions).map_err(|why| format!("question {}: {why}", quote(name)))?;
-            }
-        }
-    }
-    let plain = items
-        .iter()
-        .filter(|i| matches!(i.kind, QType::Choice | QType::Noul | QType::Score))
-        .map(|i| (i.name.as_str(), i))
-        .collect();
+    plain: Option<&HashMap<&str, Source<'_>>>,
+) -> Result<Vec<Node<'a>>, String> {
     let mut nodes = graph(questions);
     // A reference to an invalid question fails before validating the gate itself.
     propagate(&nodes, errors);
@@ -297,18 +322,72 @@ pub(crate) fn build(
         if errors.contains_key(node.name) {
             continue;
         }
-        let shape = if mixed { Ok(()) } else { check_shape(node.question, questions) };
-        match shape.and_then(|()| conditions(node.name, node.question, questions, &plain)) {
+        let shape = check_shape(node.question, questions);
+        match shape.and_then(|()| match plain {
+            Some(plain) => conditions(node.name, node.question, questions, plain),
+            None => Ok(Vec::new()),
+        }) {
             Ok(conditions) => node.conditions = conditions,
             Err(reason) => {
                 let message = format!("question {}: {reason}", quote(node.name));
                 if !per_question {
                     return Err(message);
                 }
-                errors.insert(node.name.to_owned(), invalid(message));
+                errors.insert(node.name.to_owned(), question_error(message));
             }
         }
     }
     propagate(&nodes, errors);
+    Ok(nodes)
+}
+
+fn gated(questions: &Map<String, Value>) -> bool {
+    questions.values().any(|q| !q["ask_if"].is_null() || !q["depends_on"].is_null())
+}
+
+/// Keep every name until rank failures have propagated. A successful rank
+/// satisfies depends_on, but cannot supply an answer to ask_if.
+pub(crate) fn resolve_ranks(
+    questions: &mut Map<String, Value>,
+    errors: &mut Map<String, Value>,
+    per_question: bool,
+) -> Result<(), String> {
+    if !gated(questions) {
+        questions.retain(|_, q| q["type"] != "rank");
+        return Ok(());
+    }
+    validate(questions, errors, per_question, None)?;
+    let mut ranks = HashSet::new();
+    questions.retain(|name, q| {
+        if q["type"] == "rank" {
+            ranks.insert(name.clone());
+            return false;
+        }
+        !errors.contains_key(name)
+    });
+    for q in questions.values_mut() {
+        if let Some(names) = q.get_mut("depends_on").and_then(Value::as_array_mut) {
+            names.retain(|n| !n.as_str().is_some_and(|s| ranks.contains(s)));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn build(
+    questions: &Map<String, Value>,
+    items: &[Item],
+    errors: &mut Map<String, Value>,
+    per_question: bool,
+) -> Result<Gates, String> {
+    if !gated(questions) {
+        return Ok(Gates::default());
+    }
+    check_limit(questions)?;
+    let plain = items
+        .iter()
+        .filter(|i| matches!(i.kind, QType::Choice | QType::Noul | QType::Score))
+        .map(|item| (item.name.as_str(), Source { item, ids: OnceCell::new(), hint: OnceCell::new() }))
+        .collect();
+    let nodes = validate(questions, errors, per_question, Some(&plain))?;
     ordered(nodes, errors)
 }

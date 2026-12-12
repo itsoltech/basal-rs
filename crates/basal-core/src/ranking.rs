@@ -1,17 +1,29 @@
 //! Lazy rank execution shared by the synchronous engine and the online queue.
 //! A session owns one copy of the input, plus the scores of completed chunks.
 use serde_json::{json, Map, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::options::{invalid, question_error};
-use crate::prompt::{lang_of, Lang};
+use crate::prompt::{lang_of, Lang, OptionOrders};
 use crate::rank::Rank;
-use crate::request::{prepared_input_bytes, DecideError};
+use crate::request::{prepared_input_bytes, DecideError, Dialect};
 use crate::tokenize::BasalTokenizer;
 
 pub fn contains_rank(body: &Value) -> bool {
     body.get("questions").and_then(Value::as_object).is_some_and(|qs| qs.values().any(|q| q["type"] == "rank"))
+}
+
+/// With media, per-question isolation rejects every rank before inference.
+/// Keep these requests on the ordinary media queue, including its admission limits.
+pub fn needs_session(body: &Value) -> bool {
+    contains_rank(body) && !(body["errors"] == "per_question" && has_media(body))
+}
+
+pub(crate) const NO_MEDIA: &str = "rank questions do not take media";
+
+pub(crate) fn has_media(body: &Value) -> bool {
+    ["media", "images", "assets"].iter().any(|key| !body[*key].is_null())
 }
 
 #[derive(Clone)]
@@ -20,18 +32,36 @@ pub struct Settings {
     pub(crate) max_options: usize,
     pub(crate) context: usize,
     pub(crate) tokenizer: Arc<BasalTokenizer>,
-    pub(crate) thinking: bool,
-    pub(crate) early_exit: Vec<String>,
+    pub(crate) thinking: Option<crate::thinking::ThinkCaps>,
+    pub(crate) early_exit: Option<crate::early_exit::ExitCaps>,
+    pub(crate) orders: OptionOrders,
+    pub(crate) max_prompt_bytes: usize,
 }
 
 impl Settings {
     fn fits(&self, whole: &Value, instructions: &str) -> bool {
-        if prepared_input_bytes(whole).is_err() {
+        let Some(state) = whole["state"].as_str() else { return false };
+        let Some(questions) = whole["questions"].as_object() else { return false };
+        // rank.fits counts the first pass of the generated noul prompts, in
+        // Unicode characters. Every prompt includes the whole candidate list.
+        let lang = match whole["lang"].as_str() {
+            Some("pl") => Some(Lang::Pl),
+            Some("en") => Some(Lang::En),
+            _ => (lang_of(state) == Lang::Pl).then_some(Lang::Pl),
+        };
+        let shared = state.chars().count();
+        let text = questions.values().fold(0usize, |total, q| {
+            let question = q["instructions"].as_str().unwrap_or_default();
+            let options = match lang.unwrap_or_else(|| lang_of(question)) {
+                Lang::Pl => "Tak".len() + "Nie".len(),
+                Lang::En => "Yes".len() + "No".len(),
+            };
+            total.saturating_add(shared + question.chars().count() + options)
+        });
+        if text.saturating_mul(self.orders.count(2)) > self.max_prompt_bytes || prepared_input_bytes(whole).is_err() {
             return false;
         }
-        let (Ok(state), Ok(question)) =
-            (self.tokenizer.encode(whole["state"].as_str().unwrap_or_default()), self.tokenizer.encode(instructions))
-        else {
+        let (Ok(state), Ok(question)) = (self.tokenizer.encode(state), self.tokenizer.encode(instructions)) else {
             return false;
         };
         state.len() <= 16384 && state.len() + question.len() + 96 <= self.context
@@ -40,17 +70,17 @@ impl Settings {
     pub fn start(&self, mut body: Value, cap: usize) -> Result<Session, DecideError> {
         let per_question = crate::options::validate(&body)?;
         let trace = body["trace"] == true;
+        let thinking = crate::thinking::ThinkRequest::parse(&body, self.thinking.as_ref())?.enabled;
+        crate::early_exit::request_policy(&body, self.early_exit.as_ref(), Dialect::Upstream)?;
         if body.get("state").is_none() {
             return Err(invalid("state", "missing field 'state'"));
         }
         if body.get("facts").is_some() {
             return Err(invalid("facts", crate::request::FACTS_REMOVED));
         }
-        if !body["media"].is_null() || !body["images"].is_null() || !body["assets"].is_null() {
-            return Err(invalid("media", "rank questions do not take media"));
-        }
-        if !body["early_exit"].is_null() && !self.early_exit.iter().any(|x| body["early_exit"] == *x) {
-            return Err(invalid("early_exit", "early_exit policy unavailable"));
+        let media = has_media(&body);
+        if media && !per_question {
+            return Err(invalid("media", NO_MEDIA));
         }
         prepared_input_bytes(&body)?;
         let state = if body["state"].is_null() { String::new() } else { crate::pyjson::text(&body["state"]) };
@@ -66,7 +96,7 @@ impl Settings {
                 fields.insert(key.into(), value.clone());
             }
         }
-        if self.thinking {
+        if thinking {
             fields.insert("think".into(), "off".into());
         }
         let fields = Value::Object(fields);
@@ -74,22 +104,26 @@ impl Settings {
             .get_mut("questions")
             .and_then(Value::as_object_mut)
             .ok_or_else(|| invalid("questions", "questions must be an object"))?;
+        crate::gates::check_limit(qs).map_err(|why| invalid("questions", why))?;
         let order = qs.keys().cloned().collect();
         let mut total = 0usize;
         let mut ranks = VecDeque::new();
-        let mut answers = Map::new();
-        let mut valid = HashSet::new();
-        for (name, q) in qs.iter().filter(|(_, q)| q["type"] == "rank") {
-            if let Err(refusal) = crate::rules::check_selector(name, q) {
+        let mut errors = Map::new();
+        // In per_question mode the ordinary planner owns the whole media
+        // request, including validation and isolation of unsupported ranks.
+        for (name, q) in qs.iter_mut().filter(|(_, q)| !media && q["type"] == "rank") {
+            // Only the name and type are needed for dependency resolution.
+            let q = std::mem::replace(q, json!({"type":"rank"}));
+            if let Err(refusal) = crate::rules::check_selector(name, &q) {
                 if !per_question {
                     return Err(crate::options::refusal_error(name, refusal));
                 }
-                let mut error = question_error(&refusal.message);
+                let mut error = question_error(refusal.message);
                 error["decision_rules_code"] = refusal.code.into();
-                answers.insert(name.clone(), error);
+                errors.insert(name.clone(), error);
                 continue;
             }
-            let parsed = Rank::parse(name, q, self.max_options, lang, cap).and_then(|mut rank| {
+            let parsed = Rank::parse(name, &q, self.max_options, lang, cap).and_then(|mut rank| {
                 rank.prepare(&state, &fields, crate::budget::MAX_BRANCHES, |whole| {
                     self.fits(whole, q["instructions"].as_str().unwrap_or_default())
                 })?;
@@ -99,44 +133,35 @@ impl Settings {
                 Ok(rank) => {
                     total = total.saturating_add(rank.len());
                     if total > cap {
-                        return Err(invalid("questions",format!("{total} rank candidates in this request, more than the {cap} this server takes per request (basal-serve --rank-max-candidates)")));
+                        return Err(invalid("questions", format!(
+                            "{total} rank candidates in this request, more than the {cap} this server takes per request \
+                             (basal-serve --rank-max-candidates)"
+                        )));
                     }
-                    valid.insert(name.clone());
                     ranks.push_back((name.clone(), rank));
                 }
                 Err(message) if per_question => {
-                    answers.insert(name.clone(), question_error(&message));
+                    errors.insert(name.clone(), question_error(message));
                 }
                 Err(message) => return Err(invalid("questions", message)),
             }
         }
-        // Keep ordinary questions in one forward. Successful rank questions may be
-        // dependencies but cannot provide a condition for ask_if.
-        qs.retain(|name, q| {
-            if q["type"] == "rank" {
-                return false;
-            }
-            if let Some(names) = q.get_mut("depends_on").and_then(Value::as_array_mut) {
-                names.retain(|n| !n.as_str().is_some_and(|n| valid.contains(n)));
-            }
-            !answers.contains_key(name)
-        });
-        let other = !qs.is_empty();
-        let mut response = json!({"model":self.model,"usage":{"questions":0,"branches":0,"requests":0,"input_tokens":0,"output_tokens":0,"longest_prompt_tokens":0}});
-        if self.thinking {
-            response["usage"]["think_questions"] = 0.into();
-        }
+        let other = qs.len() > ranks.len() + errors.len();
+        let response =
+            json!({"model":self.model,"usage":{"questions":0,"branches":0,"input_tokens":0,"output_tokens":0}});
         Ok(Session {
             state,
             fields,
             ranks,
             order,
-            answers,
+            answers: Map::new(),
+            errors,
             other: other.then_some(body),
             trace,
-            thinking: self.thinking,
+            thinking,
             per_question,
             response,
+            rank_usage: Value::Null,
             traces: Map::new(),
             cursor: 0,
             pending: 0,
@@ -151,9 +176,11 @@ pub struct Session {
     ranks: VecDeque<(String, Rank)>,
     order: Vec<String>,
     answers: Map<String, Value>,
+    errors: Map<String, Value>,
     traces: Map<String, Value>,
     other: Option<Value>,
     response: Value,
+    rank_usage: Value,
     trace: bool,
     thinking: bool,
     per_question: bool,
@@ -169,6 +196,19 @@ pub enum Part {
     Choice,
 }
 
+fn add_usage(total: &mut Value, usage: &Value) {
+    for key in
+        ["input_tokens", "output_tokens", "branches", "think_questions", "reasoning_tokens", "longest_prompt_tokens"]
+    {
+        if let Some(n) = usage[key].as_u64() {
+            let old = total[key].as_u64().unwrap_or_default();
+            total[key] = if key == "longest_prompt_tokens" { n.max(old) } else { n.saturating_add(old) }.into();
+        }
+    }
+    let requests = total["requests"].as_u64().unwrap_or_default();
+    total["requests"] = requests.saturating_add(usage["requests"].as_u64().unwrap_or(1)).into();
+}
+
 impl Session {
     /// Metadata for the review log, before the next screen may advance the session.
     pub fn log_part(&self, part: Part) -> Option<Value> {
@@ -182,9 +222,19 @@ impl Session {
 
     /// Returns None at a barrier (pending scores) or after the final answer.
     pub fn work(&mut self) -> Result<Option<(Part, Value)>, DecideError> {
-        if let Some(other) = self.other.take() {
-            self.pending = 1;
-            return Ok(Some((Part::Ordinary, other)));
+        // A rank can fail in any screen or in its final choice. In per_question
+        // mode wait for all outcomes before submitting dependent questions.
+        if let Some(mut other) = self.other.take_if(|_| !self.per_question || self.ranks.is_empty()) {
+            let media = has_media(&other);
+            let qs = other["questions"].as_object_mut().ok_or_else(|| anyhow::anyhow!("missing ordinary questions"))?;
+            if !media {
+                crate::gates::resolve_ranks(qs, &mut self.errors, self.per_question)
+                    .map_err(|why| invalid("questions", why))?;
+            }
+            if !qs.is_empty() {
+                self.pending = 1;
+                return Ok(Some((Part::Ordinary, other)));
+            }
         }
         let Some((_, rank)) = self.ranks.front() else { return Ok(None) };
         if self.cursor == 0 && self.pending > 0 || self.failed {
@@ -221,21 +271,6 @@ impl Session {
         if self.failed {
             return self.fail("rank request failed");
         }
-        let usage = &mut self.response["usage"];
-        for key in [
-            "input_tokens",
-            "output_tokens",
-            "branches",
-            "think_questions",
-            "reasoning_tokens",
-            "longest_prompt_tokens",
-        ] {
-            if let Some(n) = sub["usage"][key].as_u64() {
-                let old = usage[key].as_u64().unwrap_or_default();
-                usage[key] = if key == "longest_prompt_tokens" { n.max(old) } else { n.saturating_add(old) }.into();
-            }
-        }
-        usage["requests"] = (usage["requests"].as_u64().unwrap_or_default() + 1).into();
         if matches!(part, Part::Ordinary) {
             if let Value::Object(m) = sub["answers"].take() {
                 self.answers.extend(m);
@@ -243,13 +278,24 @@ impl Session {
             if let Some(Value::Object(m)) = sub.get_mut("trace").map(Value::take) {
                 self.traces = m;
             }
-            for key in ["skipped", "truncated"] {
-                if let Some(v) = sub["usage"].get_mut(key) {
-                    usage[key] = v.take();
+            let usage = &mut self.response["usage"];
+            if self.ranks.is_empty() && usage.get("requests").is_none() {
+                // No successful ranks left. This is the ordinary request's full
+                // usage, including media and adaptive order counts.
+                *usage = sub["usage"].take();
+            } else if sub["usage"]["questions"] != 0 {
+                add_usage(usage, &sub["usage"]);
+                for key in ["skipped", "truncated"] {
+                    if let Some(v) = sub["usage"].get_mut(key) {
+                        usage[key] = v.take();
+                    }
                 }
             }
             return Ok(());
         }
+        // Stage counts locally until every screen and the optional choice
+        // succeed. A failed rank contributes nothing, whatever finished first.
+        add_usage(&mut self.rank_usage, &sub["usage"]);
         let (name, rank) = self.ranks.front_mut().ok_or_else(|| anyhow::anyhow!("missing rank question"))?;
         let result = match part {
             Part::Screen(i) => rank.record(i, &sub).and_then(|()| {
@@ -268,6 +314,7 @@ impl Session {
                     answer["meta"] = json!({"think":{"used":false,"tokens":0}});
                 }
                 self.answers.insert(name.clone(), answer);
+                add_usage(&mut self.response["usage"], &self.rank_usage);
                 self.advance();
             }
             Ok(None) => {}
@@ -278,9 +325,11 @@ impl Session {
     }
 
     fn fail(&mut self, message: &str) -> Result<(), DecideError> {
-        let (name, _) = self.ranks.front().ok_or_else(|| anyhow::anyhow!("missing failed rank question"))?;
-        self.answers.entry(name.clone()).or_insert_with(|| question_error(message));
-        self.failed = true;
+        if !self.failed {
+            let (name, _) = self.ranks.front().ok_or_else(|| anyhow::anyhow!("missing failed rank question"))?;
+            self.errors.insert(name.clone(), question_error(message));
+            self.failed = true;
+        }
         if self.pending == 0 {
             self.advance();
         }
@@ -289,22 +338,29 @@ impl Session {
 
     fn advance(&mut self) {
         self.ranks.pop_front();
+        self.rank_usage = Value::Null;
         self.cursor = 0;
         self.failed = false;
     }
 
     pub fn finish(mut self) -> Result<Value, DecideError> {
+        if self.pending != 0 || !self.ranks.is_empty() || self.other.is_some() {
+            return Err(anyhow::anyhow!("rank session is incomplete").into());
+        }
         let mut ordered = Map::with_capacity(self.order.len());
         let mut trace = Map::new();
         let mut errors = Vec::new();
         for name in self.order {
-            let a = self.answers.remove(&name).ok_or_else(|| anyhow::anyhow!("missing rank answer"))?;
+            let a = self
+                .answers
+                .remove(&name)
+                .or_else(|| self.errors.remove(&name))
+                .ok_or_else(|| anyhow::anyhow!("missing rank answer"))?;
             if !a["error"].is_null() {
                 errors.push(Value::String(name.clone()));
             }
             if self.trace {
-                let t =
-                    self.traces.remove(&name).unwrap_or_else(|| crate::trace::one(&json!({"type":"rank"}), &a, None));
+                let t = self.traces.remove(&name).unwrap_or_else(|| crate::trace::one(&Value::Null, &a, None));
                 trace.insert(name.clone(), t);
             }
             ordered.insert(name, a);

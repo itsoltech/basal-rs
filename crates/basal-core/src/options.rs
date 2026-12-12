@@ -24,8 +24,11 @@ pub(crate) fn validate(body: &Value) -> Result<bool, DecideError> {
     }
 }
 
-pub(crate) fn question_error(message: &str) -> Value {
-    json!({"error":message, "code":"INVALID_REQUEST"})
+pub(crate) fn question_error(message: impl Into<String>) -> Value {
+    Value::Object(Map::from_iter([
+        ("error".into(), Value::String(message.into())),
+        ("code".into(), "INVALID_REQUEST".into()),
+    ]))
 }
 
 pub(crate) fn refusal_error(name: &str, refusal: crate::rules::Refusal) -> DecideError {
@@ -74,6 +77,15 @@ impl Options {
     ) -> Result<Option<Box<Self>>, DecideError> {
         let Some(questions) = body.get("questions").and_then(Value::as_object) else { return Ok(None) };
         let trace = body["trace"] == true;
+        // The ordinary planner validates the media even when every question
+        // failed. Its parser cannot lower rank, so retain the precise refusal.
+        if per_question && crate::ranking::has_media(body) {
+            for (name, error) in errors.iter_mut() {
+                if questions[name]["type"] == "rank" && error.get("decision_rules_code").is_none() {
+                    *error = question_error(crate::ranking::NO_MEDIA);
+                }
+            }
+        }
         let mut policies = HashMap::new();
         let mut gated = false;
         for item in items.iter() {
@@ -86,14 +98,14 @@ impl Options {
             let mut policy = match Policy::parse(q, item, manifest) {
                 Ok(p) => p,
                 Err(msg) if per_question => {
-                    errors.insert(name.clone(), question_error(&msg));
+                    errors.insert(name.clone(), question_error(msg));
                     continue;
                 }
                 Err(msg) => return Err(invalid("questions", msg)),
             };
             if let Err(refusal) = policy.bind_request(body, item, manifest, thinking) {
                 if per_question {
-                    let mut err = question_error(&refusal.message);
+                    let mut err = question_error(refusal.message);
                     err["decision_rules_code"] = refusal.code.into();
                     errors.insert(name.clone(), err);
                     continue;
@@ -112,13 +124,10 @@ impl Options {
             items.retain(|i| !errors.contains_key(&i.name));
             questions.keys().cloned().collect()
         };
-        Ok(Some(Box::new(Self {
-            policies,
-            gates,
-            trace: trace.then(|| questions.clone()),
-            order,
-            ..Default::default()
-        })))
+        // An error trace only reads the message. In particular, never retain a
+        // rejected rank's candidate list until the media forward finishes.
+        let trace = trace.then(|| items.iter().map(|i| (i.name.clone(), questions[&i.name].clone())).collect());
+        Ok(Some(Box::new(Self { policies, gates, trace, order, ..Default::default() })))
     }
 
     pub(crate) fn finish(&mut self, errors: Map<String, Value>, retained: u64) {
@@ -161,7 +170,7 @@ impl Options {
                 );
             }
             for name in self.errors.keys() {
-                trace.insert(name.clone(), crate::trace::one(&questions[name], &answers[name], None));
+                trace.insert(name.clone(), crate::trace::one(&Value::Null, &answers[name], None));
             }
             if !self.order.is_empty() {
                 trace = self.order.iter().map(|name| (name.clone(), trace.remove(name).unwrap_or_default())).collect();
