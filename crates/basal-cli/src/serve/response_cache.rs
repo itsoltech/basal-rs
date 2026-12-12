@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::{
-    batches::store::OwnerId, openai, ui::api::UiSession, App, BodyLimits, Dialect, DispatchError, Inflight,
+    batches::store::OwnerId, native, openai, ui::api::UiSession, App, BodyLimits, Dialect, DispatchError, Inflight,
     LargeBodyPermit, RequestModel, SystemOneDecodePermit, SystemOneDialect,
 };
 
@@ -246,7 +246,7 @@ async fn body_key(mut hash: Sha256, raw: Bytes, multipart: Option<HeaderValue>) 
                 hash.update(field.len().to_le_bytes());
                 hash.update(field);
             }
-            let bytes = field.bytes().await.ok()?;
+            let bytes = native::part_bytes(field).await.ok()?;
             hash.update(bytes.len().to_le_bytes());
             hash.update(bytes);
         }
@@ -263,22 +263,15 @@ async fn key(
     job: OwnedSemaphorePermit,
 ) -> Result<(Option<Key>, OwnedSemaphorePermit), tokio::task::JoinError> {
     let Some(mut hash) = prefix(parts) else { return Ok((None, job)) };
-    let multipart = parts
-        .headers
-        .get(header::CONTENT_TYPE)
-        .filter(|v| {
-            v.to_str()
-                .ok()
-                .and_then(|s| s.split(';').next())
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case("multipart/form-data"))
-        })
-        .cloned();
-    if multipart.is_none() {
-        if let Some(value) = parts.headers.get(header::CONTENT_TYPE) {
+    let multipart = match parts.headers.get(header::CONTENT_TYPE) {
+        Some(value) if native::is_multipart_type(value) => Some(value.clone()),
+        Some(value) => {
             hash.update(value.len().to_le_bytes());
             hash.update(value);
+            None
         }
-    }
+        None => None,
+    };
     if raw.len() <= 128 * 1024 {
         return Ok((body_key(hash, raw.clone(), multipart).await, job));
     }

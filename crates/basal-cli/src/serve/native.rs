@@ -2,20 +2,21 @@
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request};
-use axum::http::{header, HeaderMap};
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::Response;
 use basal_core::media::{MAX_BYTES, MAX_ITEMS};
 use basal_core::request::{api_usage_error, DecideError, Dialect};
 use base64::Engine;
 use serde_json::{json, Value};
 
-use super::{error_body, LargeBodyPermit};
+use super::{error_body, App, LargeBodyPermit};
 
 pub(super) fn is_multipart(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| essence(s).eq_ignore_ascii_case("multipart/form-data"))
+    headers.get(header::CONTENT_TYPE).is_some_and(is_multipart_type)
+}
+
+pub(super) fn is_multipart_type(value: &HeaderValue) -> bool {
+    value.to_str().is_ok_and(|s| essence(s).eq_ignore_ascii_case("multipart/form-data"))
 }
 
 fn essence(s: &str) -> &str {
@@ -23,17 +24,19 @@ fn essence(s: &str) -> &str {
 }
 
 pub(super) async fn decode(
+    app: &App,
     body: Bytes,
     headers: HeaderMap,
-    permit: Option<LargeBodyPermit>,
+    large: Option<LargeBodyPermit>,
 ) -> Result<Value, Response> {
     let invalid = |message: String| error_body(Dialect::Upstream, api_usage_error(message));
     let form = is_multipart(&headers);
     if form || body.len() > 1024 * 1024 {
-        // Keep the entire scan, parse and base64 encoding on one worker, with the allocation
-        // permit even if the client disconnects. The multipart extractor only reads in-memory bytes.
+        // Even a small multipart request can reach the blocking pool before job admission.
+        // The worker retains both permits through parsing and base64 encoding on disconnect.
+        let decoding = app.reserve_decoder().map_err(|error| error.response(Dialect::Upstream))?;
         return tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _permits = (decoding, large);
             let value = if form {
                 tokio::runtime::Handle::current().block_on(multipart(body, headers))?
             } else {
@@ -111,7 +114,7 @@ fn normalize_images(mut body: Value) -> Result<Value, String> {
 }
 
 /// A field usually arrives in one slice of the buffered request. Only join chunks if split.
-async fn part_bytes(mut field: axum::extract::multipart::Field<'_>) -> Result<Bytes, &'static str> {
+pub(super) async fn part_bytes(mut field: axum::extract::multipart::Field<'_>) -> Result<Bytes, &'static str> {
     let bad = |_| "malformed multipart field";
     let Some(first) = field.chunk().await.map_err(bad)? else { return Ok(Bytes::new()) };
     let Some(second) = field.chunk().await.map_err(bad)? else { return Ok(first) };

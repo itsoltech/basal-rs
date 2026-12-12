@@ -20,9 +20,9 @@ use basal_core::pyjson;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit};
+use tokio::sync::{mpsc, oneshot};
 
-use super::{batches::config::hex, response_cache, LargeBodyPermit};
+use super::{batches::config::hex, response_cache, JobPermits, LargeBodyPermit};
 
 const ANSWER_FIELDS: &[&str] =
     &["type", "choice", "action", "selected", "tool", "tools", "probabilities", "confidence", "error", "code"];
@@ -392,22 +392,10 @@ pub(super) struct DecisionLog {
     log_requests: bool,
 }
 
-pub(super) struct HashedRequest {
-    pub(super) body: Value,
-    pub(super) hash: Review,
-    pub(super) job: OwnedSemaphorePermit,
-    pub(super) large: Option<LargeBodyPermit>,
-}
-
 impl DecisionLog {
     /// Move the incoming body and its permits through the blocking pool. Cancellation does not release the
     /// permits until hashing finishes. With sampling alone skip the stored request and the ordered join key.
-    pub(super) async fn hash_request(
-        &self,
-        body: Value,
-        job: OwnedSemaphorePermit,
-        large: Option<LargeBodyPermit>,
-    ) -> Result<HashedRequest> {
+    pub(super) async fn hash_request(&self, body: Value, permits: JobPermits) -> Result<(Value, JobPermits, Review)> {
         let id = current_id();
         let sample = self.sample.clone();
         let logging = self.tx.is_some();
@@ -441,9 +429,9 @@ impl DecisionLog {
                 drawn,
                 actions: defer_actions(&body),
                 fields,
-                _large: if keep { large.clone() } else { None },
+                _large: if keep { permits.large.clone() } else { None },
             };
-            Ok(HashedRequest { body, hash, job, large })
+            Ok((body, permits, hash))
         })
         .await
         .context("decision log request hashing worker stopped")?

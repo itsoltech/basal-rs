@@ -158,6 +158,7 @@ type Reply = (std::result::Result<Value, DecideError>, Option<Timing>);
 
 /// Keep queued or running work and its allocations bounded even after a client disconnects.
 struct JobPermits {
+    #[expect(dead_code, reason = "The job slot is held until the last worker drops these permits")]
     job: OwnedSemaphorePermit,
     media: Option<OwnedSemaphorePermit>,
     large: Option<LargeBodyPermit>,
@@ -367,11 +368,22 @@ struct App {
     large_bodies: Arc<Semaphore>,
     jobs: Arc<Semaphore>,
     media_requests: Arc<Semaphore>,
-    systemone_decoders: Arc<Semaphore>,
+    decoders: Arc<Semaphore>,
     default_model: String,
     load: Arc<Mutex<LoadCounts>>,
     max_inflight: usize,
     release_date: String,
+}
+
+impl App {
+    fn reserve_decoder(&self) -> Result<OwnedSemaphorePermit, DispatchError> {
+        self.decoders.clone().try_acquire_owned().map_err(|_| {
+            DispatchError::overloaded(
+                "Too many System One requests decoding. Retry after a short delay.",
+                "overloaded: too many requests decoding",
+            )
+        })
+    }
 }
 
 /// Concrete MCP access to the same online dispatcher as the HTTP adapters.
@@ -698,7 +710,7 @@ async fn basal(
 ) -> Response {
     let arrived = Instant::now();
     let large = large.map(|Extension(permit)| permit);
-    match native::decode(body, headers, large.clone()).await {
+    match native::decode(&app, body, headers, large.clone()).await {
         Ok(v) => decide(app, v, Dialect::Upstream, arrived, label.map(|Extension(l)| l), large).await,
         Err(response) => response,
     }
@@ -939,17 +951,13 @@ impl BodyLimits {
 }
 
 impl JobPermits {
-    /// Cancelled blocking hash workers retain both the job and its large body permit until they exit.
+    /// Keep all job permits with the hashing worker even if the client disconnects.
     async fn hash(
         self,
         log: &decisions::DecisionLog,
         body: Value,
     ) -> Result<(Value, Self, decisions::Review), DispatchError> {
-        let hashed = log
-            .hash_request(body, self.job, self.large)
-            .await
-            .map_err(|error| DispatchError::Api(DecideError::Internal(error)))?;
-        Ok((hashed.body, Self { job: hashed.job, large: hashed.large, media: self.media }, hashed.hash))
+        log.hash_request(body, self).await.map_err(|error| DispatchError::Api(DecideError::Internal(error)))
     }
 }
 
@@ -1121,19 +1129,13 @@ async fn large_body_admission(State(app): State<Arc<App>>, mut request: Request,
     let typesafe =
         request.uri().path() == "/v1/systemone" && matches!(app.systemone_dialect, SystemOneDialect::TypeSafe);
     if typesafe || mcp || openai {
-        let permit = match app.systemone_decoders.clone().try_acquire_owned() {
+        let permit = match app.reserve_decoder() {
             Ok(permit) => permit,
             Err(_) if openai => {
                 return openai::Error::overloaded("Too many requests decoding. Retry after a short delay.")
                     .into_response()
             }
-            Err(_) => {
-                return overloaded(
-                    if typesafe { Dialect::TypeSafe } else { Dialect::Upstream },
-                    "Too many System One requests decoding. Retry after a short delay.",
-                    "overloaded: too many requests decoding",
-                )
-            }
+            Err(error) => return error.response(if typesafe { Dialect::TypeSafe } else { Dialect::Upstream }),
         };
         request.extensions_mut().insert(SystemOneDecodePermit(Arc::new(permit)));
     }
@@ -1622,7 +1624,7 @@ fn serve_inner<B: Backend + Send + 'static>(
             large_bodies: Arc::new(Semaphore::new(opts.max_large_inflight)),
             jobs: Arc::new(Semaphore::new(opts.max_inflight)),
             media_requests: Arc::new(Semaphore::new(4)),
-            systemone_decoders: Arc::new(Semaphore::new(opts.max_inflight)),
+            decoders: Arc::new(Semaphore::new(opts.max_inflight)),
             default_model,
             load: Arc::new(Mutex::new(LoadCounts::default())),
             max_inflight: opts.max_inflight,
