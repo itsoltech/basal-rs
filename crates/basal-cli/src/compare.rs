@@ -4,6 +4,8 @@
 //! flip. Quality against gold labels. System One: errors and answers of both sides.
 //! `basal check-prompts` runs only the exact part against this runtime's preparation, without a model.
 
+mod answers;
+
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -91,12 +93,12 @@ fn prepared_json(p: &Prepared, masks: &mut impl Iterator<Item = bool>) -> Value 
     json!({"name": p.item.name, "orders": orders, "pack": pack_json(p)})
 }
 
-fn error_of(case: &Value) -> Option<Value> {
-    case.get("upstream_error").or_else(|| case.get("error")).filter(|v| !v.is_null()).cloned()
+fn error_of(case: &Value) -> Option<&Value> {
+    case.get("upstream_error").filter(|v| !v.is_null()).or_else(|| case.get("error").filter(|v| !v.is_null()))
 }
 
-fn answer_of(case: &Value) -> Option<&Value> {
-    case.get("upstream_answer").or_else(|| case.get("answer")).filter(|v| !v.is_null())
+fn answer_of(case: &Value) -> &Value {
+    case.get("upstream_answer").filter(|v| !v.is_null()).unwrap_or(&case["answer"])
 }
 
 fn item_named<'a>(case: &'a Value, name: &str) -> Option<&'a Value> {
@@ -194,73 +196,6 @@ impl Numeric {
     }
 }
 
-/// Differences of two System One answers for the same question (probabilities, value, choice). The confidence fields
-/// are listed but not differenced: upstream uses max(p), this runtime the TypeSafe definitions.
-fn answer_diff(a: &Value, b: &Value) -> Value {
-    let mut out = json!({"type_a": a["type"], "type_b": b["type"]});
-    for field in ["decision", "abstain", "answer_set", "action", "selected", "top", "tool", "tools", "code"] {
-        if a.get(field).is_some() || b.get(field).is_some() {
-            out[format!("{field}_same")] = (a.get(field) == b.get(field)).into();
-        }
-    }
-    let max_prob = a["probabilities"].as_object().map(|pa| {
-        pa.iter()
-            .filter_map(|(k, v)| Some((v.as_f64()? - b["probabilities"].get(k)?.as_f64()?).abs()))
-            .fold(0.0, f64::max)
-    });
-    out["max_abs_prob_diff"] = json!(max_prob);
-    for f in ["noul", "score"] {
-        if let (Some(x), Some(y)) = (a[f].as_f64(), b[f].as_f64()) {
-            out[format!("{f}_diff")] = json!(y - x);
-        }
-    }
-    if a["choice"].is_string() || b["choice"].is_string() {
-        out["choice_a"] = a["choice"].clone();
-        out["choice_b"] = b["choice"].clone();
-        out["choice_same"] = json!(a["choice"] == b["choice"]);
-    }
-    out["confidence_a"] = a["confidence"].clone();
-    out["confidence_b"] = b["confidence"].clone();
-    if let (Some(x), Some(y)) = (a["confidence"].as_f64(), b["confidence"].as_f64()) {
-        out["confidence_diff"] = json!(y - x);
-    }
-    let fields = |v: &Value| v.as_object().map(|o| o.keys().cloned().collect::<std::collections::BTreeSet<_>>());
-    out["fields_same"] = json!(fields(a) == fields(b));
-    if !a["legend"].is_null() || !b["legend"].is_null() {
-        out["legend_same"] = json!(a["legend"] == b["legend"]);
-    }
-    out["type_same"] = json!(a["type"] == b["type"]);
-    // multi / act (basal-1.5 extensions)
-    for f in ["selected", "action", "refused", "answer", "calibration", "max_error", "threshold"] {
-        if !a[f].is_null() || !b[f].is_null() {
-            out[format!("{f}_same")] = json!(a[f] == b[f]);
-        }
-    }
-    if let (Some(ea), Some(eb)) = (a["evidence"].as_array(), b["evidence"].as_array()) {
-        let span = |x: &Value| (x["start"].clone(), x["end"].clone(), x["text"].clone());
-        out["evidence_spans_same"] = json!(ea.len() == eb.len() && ea.iter().zip(eb).all(|(x, y)| span(x) == span(y)));
-        out["evidence_first_same"] = json!(ea.first().map(span) == eb.first().map(span));
-        out["evidence_max_abs_probability_diff"] = json!(ea
-            .iter()
-            .zip(eb)
-            .filter_map(|(x, y)| Some((x["probability"].as_f64()? - y["probability"].as_f64()?).abs()))
-            .fold(0.0, f64::max));
-        out["evidence_a"] = json!(ea.iter().map(span).collect::<Vec<_>>());
-        out["evidence_b"] = json!(eb.iter().map(span).collect::<Vec<_>>());
-    } else if !a["evidence"].is_null() || !b["evidence"].is_null() {
-        out["evidence_spans_same"] = json!(false);
-    }
-    if let (Some(x), Some(y)) = (a["set_confidence"].as_f64(), b["set_confidence"].as_f64()) {
-        out["set_confidence_diff"] = json!(y - x);
-    }
-    if let (Some(ea), Some(eb)) = (a["expected_costs"].as_object(), b["expected_costs"].as_object()) {
-        out["expected_costs_keys_same"] = json!(ea.keys().eq(eb.keys()));
-        out["expected_costs_max_abs_diff"] =
-            json!(ea.iter().filter_map(|(k, v)| Some((v.as_f64()? - eb.get(k)?.as_f64()?).abs())).fold(0.0, f64::max));
-    }
-    out
-}
-
 pub fn compare(a_dir: &Path, b_dir: &Path) -> Result<Value> {
     let mut tc = TokenCheck::default();
     let a_bench = read_jsonl(&a_dir.join("bench.jsonl"))?;
@@ -299,11 +234,15 @@ pub fn compare(a_dir: &Path, b_dir: &Path) -> Result<Value> {
             missing.push(id);
             continue;
         };
+        let primary_a = answer_of(&a);
+        let primary_b = answer_of(b);
+        let mut diffs = answers::questions(primary_a, primary_b, &a["request"], &b["request"]);
         let mut items = Vec::new();
         for bi in b["items"].as_array().into_iter().flatten() {
             let name = str_of(bi, "name");
+            let answer = diffs.remove(name);
             let Some(ai) = item_named(&a, name) else {
-                items.push(json!({"item": name, "note": "only in b"}));
+                items.push(json!({"item": name, "note": "only in b", "answer": answer}));
                 continue;
             };
             let tag = format!("systemone/{id}/{name}");
@@ -311,39 +250,38 @@ pub fn compare(a_dir: &Path, b_dir: &Path) -> Result<Value> {
             if same {
                 so_num.add(&tag, ai, bi);
             }
-            let answer = match (
-                answer_of(&a).and_then(|x| x["answers"].get(name)),
-                answer_of(b).and_then(|x| x["answers"].get(name)),
-            ) {
-                (Some(x), Some(y)) => answer_diff(x, y),
-                _ => Value::Null,
-            };
             items.push(json!({"item": name, "tokens_identical": same, "tv_cal": tv(&f64s(&ai["p_cal"]), &f64s(&bi["p_cal"])), "answer": answer}));
         }
-        cases.push(json!({"id": id, "error_a": error_of(&a), "error_b": error_of(b), "deviation": known_deviation(&id, ""), "items": items}));
-        // upstream-compatible endpoint: its answer against upstream Server.decide
+        // Some questions (rank, multi, per-question errors) have no same-named raw item.
+        // Include each served answer once, without inventing token or TV measurements.
+        for (name, diff) in diffs {
+            items.push(json!({"item": name, "answer": diff}));
+        }
+        let mut case = json!({"id": id, "error_a": error_of(&a), "error_b": error_of(b),
+                              "deviation": known_deviation(&id, ""), "items": items});
+        answers::usage(&mut case, primary_a, primary_b);
+        cases.push(case);
+
+        // Compare /v1/basal against Server.decide or the same endpoint of another runtime export.
         if let Some(ub) = b.get("answer_upstream") {
-            let ua = answer_of(&a);
-            let err_a = a.get("upstream_error").filter(|v| !v.is_null());
-            let err_b = ub.get("error");
+            let (ua, err_a) = match a.get("answer_upstream") {
+                Some(response) => (response, error_of(response)),
+                None => (primary_a, error_of(&a)),
+            };
+            let err_b = error_of(ub);
             let mut qs = Vec::new();
-            if let (Some(ua), None) = (ua, err_b) {
-                let names: std::collections::BTreeSet<&String> = ua["answers"]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .chain(ub["answers"].as_object().into_iter().flatten())
-                    .map(|(k, _)| k)
-                    .collect();
-                for n in names {
-                    qs.push(match (ua["answers"].get(n), ub["answers"].get(n)) {
-                        (Some(x), Some(y)) => json!({"question": n, "diff": answer_diff(x, y)}),
-                        _ => json!({"question": n, "only_in_one": true}),
-                    });
+            for (name, diff) in answers::questions(ua, ub, &a["request"], &b["request"]) {
+                let mut question = json!({"question": name});
+                if diff["present_same"] == false {
+                    question["only_in_one"] = true.into();
                 }
+                question["diff"] = diff;
+                qs.push(question);
             }
-            upstream_cases.push(json!({"id": id, "error_upstream": err_a, "error_ours": err_b,
-                                       "errors_agree": err_a.is_some() == err_b.is_some(), "questions": qs}));
+            let mut case = json!({"id": id, "error_upstream": err_a, "error_ours": err_b,
+                                  "errors_agree": err_a.is_some() == err_b.is_some(), "questions": qs});
+            answers::usage(&mut case, ua, ub);
+            upstream_cases.push(case);
         }
     }
 
