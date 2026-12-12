@@ -1213,8 +1213,8 @@ impl<'a> PlanContext<'a> {
                         let names: Vec<_> = keys
                             .iter()
                             .map(|k| match k {
-                                Value::Bool(_) | Value::Null => crate::trace::repr(k),
-                                _ => crate::pyjson::text(k),
+                                Value::String(s) => s.clone(),
+                                _ => crate::trace::repr(k),
                             })
                             .collect();
                         crate::sets::label_set_id(&names, &m.labels, &keys[fallback])?

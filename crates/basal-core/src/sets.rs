@@ -1,4 +1,4 @@
-//! Port of upstream v2 `basal/sets.py`: independent label sets and their constraints.
+//! Port of upstream `basal/sets.py`: independent label sets and their constraints.
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -57,8 +57,19 @@ pub fn label_set_id(
     use sha2::{Digest, Sha256};
     let mut pairs: Vec<_> = keys.iter().zip(labels).collect();
     pairs.sort_unstable();
-    let bytes = serde_json::to_vec(&(pairs, fallback))?;
-    Ok(format!("{:x}", Sha256::digest(bytes))[..16].to_string())
+    let mut hash = Sha256::new();
+    hash.update(b"[");
+    serde_json::to_writer(&mut hash, &pairs)?;
+    hash.update(b",");
+    // arbitrary_precision retains the input spelling (1.00), whereas Python hashes the parsed number (1.0).
+    let fallback = serde_json::to_value(fallback)?;
+    if fallback.is_number() {
+        hash.update(crate::pyjson::dumps(&fallback));
+    } else {
+        serde_json::to_writer(&mut hash, &fallback)?;
+    }
+    hash.update(b"]");
+    Ok(format!("{:x}", hash.finalize())[..16].to_string())
 }
 
 /// Gauss-Legendre nodes and weights on [0, 1]; enough nodes integrate the score polynomials exactly up to rounding.
@@ -91,18 +102,19 @@ fn nodes(m: usize) -> Vec<(f64, f64)> {
 pub fn expected_scores(p: &[f64], objective: Objective) -> Vec<f64> {
     let n = p.len();
     let mut out = vec![0.0; n + 1];
-    out[0] = p.iter().map(|v| 1.0 - v).product();
     if objective == Objective::Exact {
-        let mut prefix = vec![1.0; n + 1];
-        let mut suffix = vec![1.0; n + 1];
         for i in 0..n {
-            prefix[i + 1] = prefix[i] * p[i];
+            out[i + 1] = out[i] + p[i].clamp(0.0, 1.0).ln();
         }
+        let mut suffix = 0.0;
+        out[n] = out[n].exp();
         for i in (0..n).rev() {
-            suffix[i] = suffix[i + 1] * (1.0 - p[i]);
+            suffix += (-p[i].clamp(0.0, 1.0)).ln_1p();
+            out[i] = (out[i] + suffix).exp();
         }
-        return prefix.iter().zip(suffix).map(|(a, b)| a * b).collect();
+        return out;
     }
+    out[0] = p.iter().map(|v| 1.0 - v).product();
     if n == 0 {
         return out;
     }
@@ -146,6 +158,49 @@ pub fn expected_scores(p: &[f64], objective: Objective) -> Vec<f64> {
     out
 }
 
+/// Like upstream math.fsum, keep non-overlapping partials so equal sets of factors tie in any order.
+fn exact_log_score(labels: impl Iterator<Item = (f64, bool)>) -> f64 {
+    let mut partials = Vec::<f64>::new();
+    for (p, selected) in labels {
+        let p = p.clamp(0.0, 1.0);
+        let mut x = if selected { p.ln() } else { (-p).ln_1p() };
+        if x == f64::NEG_INFINITY {
+            return x;
+        }
+        partials.retain_mut(|partial| {
+            let mut y = *partial;
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            // FastTwoSum: the rounding error of x + y becomes the new smaller partial.
+            let sum = x + y;
+            *partial = y - (sum - x);
+            x = sum;
+            *partial != 0.0
+        });
+        if x != 0.0 {
+            partials.push(x);
+        }
+    }
+    let mut sum = partials.pop().unwrap_or_default();
+    while let Some(y) = partials.pop() {
+        let next = sum + y;
+        let error = y - (next - sum);
+        sum = next;
+        if error != 0.0 {
+            // Resolve a halfway case when smaller partials carry the result across the midpoint.
+            if partials.last().is_some_and(|x| x.is_sign_positive() == error.is_sign_positive()) {
+                let rounded = sum + 2.0 * error;
+                if rounded - sum == 2.0 * error {
+                    sum = rounded;
+                }
+            }
+            break;
+        }
+    }
+    sum
+}
+
 pub(crate) struct Selection {
     pub indices: Vec<usize>,
     pub score: Option<f64>,
@@ -163,7 +218,8 @@ pub(crate) fn select(keys: &[String], p: &[f64], spec: &crate::request::MultiSpe
     }
     let alone: Vec<usize> = excluded.iter().copied().filter(|i| Some(*i) != rules.fallback).collect();
     let mut order: Vec<usize> = (0..p.len()).filter(|i| !excluded.contains(i)).collect();
-    order.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
+    // Signed zeros compare equal in Python. Keep their input order even when min forces a zero.
+    order.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap_or_else(|| p[b].total_cmp(&p[a])));
     let one_ok = spec.min.unwrap_or(0) <= 1 && spec.max.is_none_or(|n| n >= 1);
     let mut chosen = "labels";
     let mut forced_one = false;
@@ -183,21 +239,27 @@ pub(crate) fn select(keys: &[String], p: &[f64], spec: &crate::request::MultiSpe
     } else {
         let lo = (spec.min.unwrap_or(0).max(0) as usize).min(order.len());
         let hi = spec.max.map_or(order.len(), |n| n.max(0) as usize).min(order.len());
-        let all: Vec<f64> = order.iter().chain(&excluded).map(|&i| p[i]).collect();
-        let scores = expected_scores(&all, rules.objective);
-        let mut best = lo;
+        let all = order.iter().chain(&excluded).map(|&i| p[i]);
         if rules.objective == Objective::Exact {
-            best = order.iter().filter(|&&i| p[i] >= 0.5).count().clamp(lo.min(hi), hi);
+            let best = order.partition_point(|&i| p[i] >= 0.5).clamp(lo.min(hi), hi);
+            let log_score = exact_log_score(all.enumerate().map(|(rank, p)| (p, rank < best)));
+            (order[..best].to_vec(), Some(log_score))
         } else {
+            let probabilities: Vec<_> = all.collect();
+            let scores = expected_scores(&probabilities, rules.objective);
+            let mut best = lo;
             for k in lo..=hi {
                 if scores[k] > scores[best] {
                     best = k;
                 }
             }
+            (order[..best].to_vec(), Some(scores[best]))
         }
-        (order[..best].to_vec(), Some(scores[best]))
     };
     let solo_score = |i| {
+        if rules.objective == Objective::Exact {
+            return exact_log_score(p.iter().enumerate().map(|(j, &p)| (p, j == i)));
+        }
         let probabilities: Vec<_> =
             std::iter::once(p[i]).chain(p.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, v)| *v)).collect();
         expected_scores(&probabilities, rules.objective)[1]
@@ -216,34 +278,34 @@ pub(crate) fn select(keys: &[String], p: &[f64], spec: &crate::request::MultiSpe
                     chosen = "exclusive";
                 }
             }
-        } else {
+        } else if let Some(best) = &mut score {
             for &i in &alone {
                 let s = solo_score(i);
-                if s > score.unwrap_or(0.0) {
-                    indices = vec![i];
-                    score = Some(s);
+                if s > *best {
+                    indices.clear();
+                    indices.push(i);
+                    *best = s;
                     chosen = "exclusive";
                 }
             }
         }
-        if let Some(i) = rules.fallback {
-            if indices.is_empty() {
-                let take = if let Some(t) = rules.fallback_threshold {
-                    p[i] >= t
-                } else if rules.objective == Objective::Threshold {
-                    p[i] >= spec.threshold
-                } else {
-                    solo_score(i) > score.unwrap_or(0.0)
-                };
-                if take {
-                    indices = vec![i];
-                    if score.is_some() {
-                        score = Some(solo_score(i));
-                    }
-                    chosen = "fallback";
-                }
+        if let Some(i) = rules.fallback.filter(|_| indices.is_empty()) {
+            let candidate = score.map(|_| solo_score(i));
+            let take = match (rules.fallback_threshold, candidate.zip(score)) {
+                (Some(t), _) => p[i] >= t,
+                (None, Some((s, best))) => s > best,
+                (None, None) => p[i] >= spec.threshold,
+            };
+            if take {
+                indices.push(i);
+                score = candidate;
+                chosen = "fallback";
             }
         }
+    }
+    // Exponentiate only the winner. Even distinct likelihoods can both underflow to zero.
+    if rules.objective == Objective::Exact {
+        score = score.map(f64::exp);
     }
     let constraints = (!excluded.is_empty()).then(|| {
         let mut value = json!({"exclusive": alone.iter().map(|&i| &keys[i]).collect::<Vec<_>>(), "fallback": rules.fallback.map(|i| &keys[i]), "chosen": if indices.is_empty() { "empty" } else { chosen }});
