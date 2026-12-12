@@ -346,6 +346,7 @@ dependencies = [
  "symphonia",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
+ "unicode-normalization",
 ]
 
 [[package]]

@@ -27,6 +27,61 @@ pub struct LlamaConfig {
     pub bias: bool,
 }
 
+/// Limits on bidirectional attention, in tokens. The record counts the common prefix once.
+#[derive(Clone, Copy, Debug)]
+pub struct TwoWay {
+    pub max_prompt: usize,
+    pub max_record: usize,
+}
+
+impl Default for TwoWay {
+    fn default() -> Self {
+        Self { max_prompt: 4096, max_record: 8192 }
+    }
+}
+
+impl TwoWay {
+    /// Read the attention contract for backends that load without a full model manifest.
+    pub fn load(dir: &Path) -> Result<Option<Self>> {
+        let path = dir.join("basal.json");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        Self::parse(&read_json(&path)?)
+    }
+
+    fn parse(basal: &Value) -> Result<Option<Self>> {
+        ensure!(basal.is_object(), "basal.json must be an object");
+        for key in ["prefix_bidir", "dual", "option_isolation"] {
+            ensure!(
+                matches!(basal.get(key), None | Some(Value::Null | Value::Bool(false))),
+                "basal.json: {key} is not supported"
+            );
+        }
+        ensure!(basal.get("bidir_layers").is_none_or(Value::is_null), "basal.json: bidir_layers is not supported");
+        let mut limits = Self::default();
+        let fields = match basal.get("two_way") {
+            None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
+            Some(Value::Bool(true)) => return Ok(Some(limits)),
+            Some(Value::Object(fields)) => fields,
+            _ => bail!("basal.json: two_way must be a boolean or an object"),
+        };
+        for (key, value) in fields {
+            let limit = match key.as_str() {
+                "max_prompt" => &mut limits.max_prompt,
+                "max_record" => &mut limits.max_record,
+                _ => bail!("basal.json: unknown two_way field {key:?}"),
+            };
+            *limit = value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .with_context(|| format!("basal.json: two_way.{key} must be a positive integer"))?;
+        }
+        Ok(Some(limits))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelManifest {
     pub dir: PathBuf,
@@ -34,6 +89,7 @@ pub struct ModelManifest {
     pub version: String,
     pub config: crate::architecture::Architecture,
     pub chat_style: ChatStyle,
+    pub two_way: Option<TwoWay>,
     pub temperatures: HashMap<QType, f64>,
     /// CALIBRATION.json `thresholds` (certified confidence per target error, keyed by Python `str()` of the target).
     pub thresholds: serde_json::Map<String, Value>,
@@ -70,7 +126,7 @@ pub struct ModelLoadOptions<'a> {
     pub served_identity: Option<ServedIdentity<'a>>,
 }
 
-fn read_json(path: &Path) -> Result<Value> {
+pub(crate) fn read_json(path: &Path) -> Result<Value> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))
 }
@@ -154,13 +210,16 @@ impl ModelManifest {
     }
 
     pub fn load_with_options(dir: &Path, options: ModelLoadOptions<'_>) -> Result<Self> {
-        let config = crate::architecture::Architecture::parse(&read_json(&dir.join("config.json"))?)?;
+        let cfg = read_json(&dir.join("config.json"))?;
+        let config = crate::architecture::Architecture::parse(&cfg)?;
         let mut chat_style = match &config {
             crate::architecture::Architecture::Llama(_) => ChatStyle::Llama,
             crate::architecture::Architecture::Gemma4(_) => ChatStyle::Gemma4,
             crate::architecture::Architecture::Qwen35(_) => ChatStyle::Qwen35,
         };
         let basal = read_json(&dir.join("basal.json"))?;
+        let two_way = TwoWay::parse(&basal)?;
+        ensure!(two_way.is_none() || chat_style != ChatStyle::Qwen35, "Qwen3.5 does not support two-way attention");
         let prompt_format = match basal.get("prompt") {
             None => PromptFormat::One,
             Some(v) => PromptFormat::parse(v.as_u64().context("basal.json: prompt must be an integer")?)?,
@@ -264,14 +323,22 @@ impl ModelManifest {
         } else {
             tcfg.get("bos_token").and_then(Value::as_str).context("tokenizer_config.json: bos_token")?.to_string()
         };
-        let (calibration, calibration_provenance, calibration_unvalidated) = crate::calibration::load(
-            dir,
-            options.calibration,
-            layout,
-            orders,
-            options.strict_calibration,
-            options.served_identity,
-        )?;
+        if two_way.is_some() {
+            let (class, bos) =
+                if chat_style == ChatStyle::Llama { ("LlamaTokenizer", "<s>") } else { ("GemmaTokenizer", "<bos>") };
+            ensure!(
+                tcfg.get("tokenizer_class").is_none_or(|value| value == class) && bos_token == bos,
+                "tokenizer_config.json: expected {class} with BOS {bos}"
+            );
+        }
+        let name = basal.get("name").and_then(Value::as_str).context("basal.json: name")?;
+        let profile = if two_way.is_some() && !matches!(options.calibration, CalibrationSource::Off) {
+            Some(crate::calibration::TwoWayProfile::load(dir, name, &cfg)?)
+        } else {
+            None
+        };
+        let (calibration, calibration_provenance, calibration_unvalidated) =
+            crate::calibration::load(dir, options, layout, orders, profile.as_ref())?;
         let calibration_prompt = match calibration.get("prompt") {
             None => prompt_format,
             Some(v) => PromptFormat::parse(v.as_u64().context("CALIBRATION.json: prompt must be an integer")?)?,
@@ -328,10 +395,11 @@ impl ModelManifest {
         let multi_calibration = if calibration_unvalidated.is_none() { map("multi")? } else { Default::default() };
         Ok(Self {
             dir: dir.to_path_buf(),
-            name: basal.get("name").and_then(Value::as_str).context("basal.json: name")?.to_string(),
+            name: name.to_string(),
             version: basal.get("version").and_then(Value::as_str).unwrap_or("").to_string(),
             config,
             chat_style,
+            two_way,
             temperatures,
             thresholds,
             task_thresholds,
