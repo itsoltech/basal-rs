@@ -1,5 +1,5 @@
 //! Cortex U1 A16 v1. Gauge changes are already folded into the checkpoint, including
-//! its ordinary BF16 weights. Only the group scale and inverse Had.16.3 remain here.
+//! its ordinary BF16 weights. Apply Had.16.3 to weights or, for fused GEMM, to activations.
 
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read};
@@ -15,13 +15,25 @@ use serde::Deserialize;
 #[cfg(feature = "cuda")]
 mod cuda;
 
-/// A CUDA U1 projection owns just the checkpoint bytes between calls to `materialize`.
+/// Scratch for one immutable input on the current lane. Only the active format allocates a buffer.
+#[derive(Default)]
+pub(super) struct SharedInput {
+    #[cfg(feature = "cuda")]
+    fp8: super::fp8::Activation,
+    #[cfg(feature = "cuda")]
+    u1: cuda::Activation,
+}
+
+/// A CUDA U1 projection keeps only the packed checkpoint data between calls.
 pub(super) enum Matrix {
     Dense(Tensor),
+    #[cfg(feature = "cuda")]
+    Fp8(Box<super::fp8::Weight>),
     #[cfg(feature = "cuda")]
     U1 {
         shape: (usize, usize),
         weights: Box<cuda::Packed>,
+        fused: Option<cuda::Fused>,
     },
 }
 
@@ -31,11 +43,26 @@ impl Matrix {
     }
 
     #[cfg(feature = "cuda")]
-    pub(super) fn dims2(&self) -> Result<(usize, usize)> {
+    pub(super) fn gemm_table_shape(&self) -> Option<(usize, usize)> {
         match self {
-            Self::Dense(weight) => Ok(weight.dims2()?),
-            Self::U1 { shape, .. } => Ok(*shape),
+            Self::Dense(weight) => weight.dims2().ok(),
+            Self::U1 { shape, fused: None, .. } => Some(*shape),
+            Self::Fp8(_) | Self::U1 { .. } => None,
         }
+    }
+
+    pub(super) fn quantized_gemm(&self, x: &Tensor, shared: Option<&mut SharedInput>) -> Result<Option<Tensor>> {
+        #[cfg(feature = "cuda")]
+        if let Self::U1 { shape, weights, fused: Some(mode) } = self {
+            return weights.gemm(*shape, x, *mode, shared.map(|s| &mut s.u1)).map(Some);
+        }
+        #[cfg(feature = "cuda")]
+        if let Self::Fp8(weight) = self {
+            return weight.project(x, shared.map(|s| &mut s.fp8)).map(Some);
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = (x, shared);
+        Ok(None)
     }
 
     /// Keep the returned tensor only for the duration of one projection.
@@ -43,7 +70,9 @@ impl Matrix {
         match self {
             Self::Dense(weight) => Ok(weight.clone()),
             #[cfg(feature = "cuda")]
-            Self::U1 { shape, weights } => weights.unpack(*shape),
+            Self::U1 { shape, weights, .. } => weights.unpack(*shape),
+            #[cfg(feature = "cuda")]
+            Self::Fp8(_) => bail!("row FP8 weights require native FP8 projection"),
         }
     }
 }
@@ -66,6 +95,8 @@ struct Gauge {
 pub(super) struct PackedWeights {
     gauge: Gauge,
     shards: Vec<Shard>,
+    #[cfg(feature = "cuda")]
+    fused: Option<cuda::Fused>,
 }
 
 struct Shard {
@@ -124,6 +155,17 @@ enum Part {
 }
 
 impl PackedWeights {
+    #[cfg(feature = "cuda")]
+    pub(super) fn physical_compact(&self) -> bool {
+        self.gauge.physical_compact
+    }
+
+    /// U1 reserves every decoder projection in the layer before dense FP8 selection.
+    #[cfg(feature = "cuda")]
+    pub(super) fn is_u1_layer(&self, layer: usize) -> bool {
+        self.gauge.u1_layers.contains(&layer)
+    }
+
     pub(super) fn open(dir: &Path, cfg: &GemmaConfig) -> Result<Option<Self>> {
         let path = dir.join("u1a16_gauge_meta.json");
         let file = match File::open(&path) {
@@ -150,7 +192,18 @@ impl PackedWeights {
             ensure!(gauge.compact_format.is_none(), "compact_format requires physical_compact");
             vec![Shard::edge(dir, &gauge)?]
         };
-        Ok(Some(Self { gauge, shards }))
+        Ok(Some(Self {
+            #[cfg(feature = "cuda")]
+            fused: match std::env::var_os("BASAL_U1_GEMM") {
+                None => None,
+                Some(mode) if mode == "fused" => {
+                    Some(if gauge.physical_compact { cuda::Fused::Compact } else { cuda::Fused::Edge })
+                }
+                Some(_) => bail!("BASAL_U1_GEMM accepts only 'fused' or must be unset"),
+            },
+            gauge,
+            shards,
+        }))
     }
 
     fn keys(&self, name: &str) -> Option<(String, String, Part)> {
@@ -199,6 +252,8 @@ impl PackedWeights {
     }
 
     pub(super) fn projection(&self, name: &str, shape: &[usize], dtype: DType, dev: &Device) -> Result<Option<Matrix>> {
+        #[cfg(feature = "cuda")]
+        ensure!(self.fused.is_none() || dtype == DType::BF16, "BASAL_U1_GEMM=fused requires BF16 compute precision");
         let Some((q, scales, part)) = self.keys(name) else {
             return Ok(None);
         };
@@ -220,7 +275,7 @@ impl PackedWeights {
         #[cfg(feature = "cuda")]
         if let (Device::Cuda(device), DType::BF16 | DType::F16 | DType::F32) = (dev, dtype) {
             let weights = cuda::Packed::upload(&source, dtype, device).with_context(|| format!("loading {name}"))?;
-            return Ok(Some(Matrix::U1 { shape: (rows, cols), weights: Box::new(weights) }));
+            return Ok(Some(Matrix::U1 { shape: (rows, cols), weights: Box::new(weights), fused: self.fused }));
         }
         let weight = source.dense(shape, dtype, dev).with_context(|| format!("loading {name}"))?;
         Ok(Some(Matrix::dense(weight)))

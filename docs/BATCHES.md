@@ -1,17 +1,23 @@
 # Batch i Files API
 
-Od serwera 0.1.13 wszystkie endpointy API działają bez uwierzytelniania kluczem API.
-Batch/Files udostępniają wspólne zasoby wszystkim klientom.
+Batch API jest domyślnie wyłączone. Po włączeniu udostępnia trwałe zlecenia JSONL,
+Files API i `/health/batches`. Bez uwierzytelniania klienci współdzielą pliki
+i batche. Po włączeniu [kluczy API](AUTH.md) każdy użytkownik ma własną
+przestrzeń danych.
 
-Funkcja jest domyślnie wyłączona. Po włączeniu udostępnia trwałe zlecenia JSONL,
-Files API i `/health/batches`. Format rekordu i lifecycle nawiązują do OpenAI Batch API;
-obsługiwanym endpointem rekordu jest obecnie wyłącznie `POST /v1/basal`.
-`/v1/systemone` w batchu zwraca jawny błąd. Kontrakt maszynowy:
-[contracts/batches/openapi.json](../contracts/batches/openapi.json).
+[Format rekordu i cykl życia zlecenia](../contracts/batches/openapi.json)
+nawiązują do OpenAI Batch API. Rekordy obsługują wyłącznie `POST /v1/basal`.
+`/v1/systemone` w batchu zwraca błąd. Przykłady obsługi plików i zleceń
+zawiera [dokumentacja czterech SDK dla API 3.0.5](SDK.md#batch-i-files-api).
 
-Klienty Python, TypeScript/JavaScript i C# od 0.4.0 oraz Rust od 0.5.0
-udostępniają Batch/Files API. Przepływ aplikacji i przykłady:
-[SDK — Batch i Files](SDK.md#batch-i-files-api).
+Przed aktualizacją sprawdź [wersję planera w katalogu modeli](#zmiana-wersji-planera).
+W plikach JSONL zastosuj te same [zmiany pytań](TASKS.md) co w API online.
+Batch nie obsługuje pytań typu `rank` ani modeli z włączonym `--reread`.
+Takie decyzje wysyłaj bezpośrednio do `POST /v1/basal`. Multipart służy
+do przesyłania pliku JSONL. W `body` każdego rekordu używaj JSON-u
+bez złożonych reguł decyzyjnych. Multimedia osadzaj w `media` lub, dla samych
+obrazów, w [`images`](CHAT.md). Nie łącz obu pól. Przetwarzanie multimediów
+wymaga obsługi w profilu modelu i podlega limitowi pamięci planera.
 
 Ruch online `/v1/basal` i `/v1/systemone` ma pierwszeństwo przed batchami,
 także przed ich zbliżającym się terminem. Okno wynosi 24 godziny od utworzenia
@@ -99,7 +105,7 @@ Przygotuj `input.jsonl`, po jednym rekordzie w wierszu:
 {"custom_id":"ticket-1","method":"POST","url":"/v1/basal","body":{"state":"Klient prosi o zwrot pieniędzy.","questions":{"dept":{"type":"choice","instructions":"Do którego działu skierować zgłoszenie?","criteria":{"returns":"Zwroty","support":"Wsparcie"}}}}}
 ```
 
-`body` ma ten sam kontrakt co online [Basal API](../contracts/basal/openapi.json).
+`body` zawiera [żądanie Basala](../contracts/basal/openapi.json) z ograniczeniami opisanymi wyżej.
 `custom_id` musi być unikalne w pliku. Pominięte `body.model` wskazuje model
 domyślny z przypiętej rewizji katalogu, a nie aktualny model w chwili wykonania.
 Upload i utworzenie zlecenia to dwie osobne operacje:
@@ -116,14 +122,14 @@ curl --fail-with-body http://localhost:8000/v1/batches \
 
 Ten sam `Idempotency-Key` i to samo wejście odtwarzają utworzony batch;
 zmiana wejścia dla istniejącego klucza daje 409. Sam upload nie jest tą operacją
-idempotentną. Klucz należy do uwierzytelnionego właściciela.
+idempotentną. Klucz obowiązuje w przestrzeni danych właściciela.
 
 ## Trasy i lifecycle
 
-Poniższe trasy zasobów nie wymagają klucza API.
+Przy `auth.enabled: true` trasy `/v1/files` i `/v1/batches` wymagają klucza
+z zakresem `batches`. Trasa `/health/batches` pozostaje publiczna.
 Nagłówki proxy ani pole właściciela w body nie nadają dostępu do danych.
 Nieistniejący zasób i zasób innego właściciela zwracają ten sam 404.
-Uwierzytelnianie dotychczasowych tras inferencji pozostaje osobną konfiguracją.
 
 | Metoda i ścieżka | Operacja |
 |---|---|
@@ -362,8 +368,22 @@ nie jest tożsamością modelu. Nowy katalog tworzy rewizję. Przyjęte batche
 pozostają przypięte do poprzedniej rewizji; utrzymuj zgodnych workerów do ich
 zakończenia lub świadomego wygaśnięcia.
 
-Przed przejściem na `basal-planner.6` należy zakończyć oczekujące batche
-lub pozostawić im procesy z poprzednią wersją. Zmieniło się rozpoznawanie języka
+### Zmiana wersji planera
+
+W API 3.0.5 `PLANNER_VERSION` zmienia się z `basal-planner.6` na
+`basal-planner.8`. Nowy kontrakt pytań, obsługa `images` i sposób sumowania
+kosztów `act` zmieniają fingerprint nawet przy tych samych wagach. Proces
+z wersją `.8` nie podejmie batcha przypisanego do `.6` ani do wersji
+przejściowej `.7`. Aktualizacja katalogu nie migruje kolejki.
+
+Przed zmianą zakończ oczekujące batche lub zachowaj dla nich zgodne procesy.
+Bez nich stare zlecenia czekają na anulowanie lub wygaśnięcie. Jeśli chcesz
+je ponowić, pobierz dostępne wyniki, sprawdź `custom_id` i zgłoś brakujące
+rekordy po migracji jako nowy batch. Dla nowych zleceń w profilu `production`
+zainstaluj katalog z nowym `planner_version` i aktualnym fingerprintem.
+Profil `local` aktualizuje katalog przy starcie.
+
+W `basal-planner.6` zmieniło się rozpoznawanie języka
 dla tekstu NFD i rozbrajanie dosłownych tokenów specjalnych, również dla starszych
 modeli. Odcisk uwzględnia dodatkowe pliki Cortex. Dla `two_way` planowanie nalicza
 pełną długość każdego promptu. Nowe ścieżki Gemma nie udostępniają ograniczenia
@@ -380,7 +400,7 @@ capability i boundów przed wykonaniem w tle.
 Snapshot możliwości zachowuje default `think`, a aktywne rekordy mają dodatkowe
 bounds notatek/retokenizacji, pełnego słownika i capped-prefix/P2 oraz koszt do
 `think_tokens + 1` pełnych forwardów na kwalifikujące się pytanie Direct.
-Nieznane typy mapowane na nieskalibrowane choice nie kwalifikują się.
+Nieznany typ pytania jest błędem walidacji.
 Nie wyłącza się generacji w background fork. Niewymodelowane konfiguracje
 drugiego backendu odmawiają
 `UNBOUNDED_FEATURE`; skończone limity admission nadal obowiązują.
@@ -451,10 +471,9 @@ limit pamięci powoduje rozbicie grupy, a dla pojedynczego rekordu odroczenie.
 Przy utrzymującym się braku zasobów rekord może wygasnąć po 24 godzinach.
 Przejściowy błąd odczytu telemetrii również odracza pracę.
 
-Zadania z dalszymi rundami, np. `extract`, wymagają konserwatywnego boundu
-obejmującego przyszłe prompty aż do limitów kontekstu modelu. Profil z mniejszym
-limitem forwardu może więc odrzucić także krótki rekord obsługiwany online.
-Samo dopasowanie początkowego promptu do limitu nie kwalifikuje takiego zadania.
+Jeśli plan wymaga dalszych rund, oszacowanie pamięci obejmuje również
+przyszłe prompty aż do limitu kontekstu modelu. Profil z mniejszym limitem
+forwardu może więc odrzucić także krótki rekord obsługiwany online.
 
 Planowanie CPU ma wydzielone wątki i limit `R` na plan. Pula `P` obejmuje
 plany wykonania oraz bufory wyników; claim następuje dopiero po rezerwacji hosta.

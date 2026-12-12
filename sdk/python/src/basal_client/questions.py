@@ -9,14 +9,53 @@ import math
 from types import MappingProxyType
 from typing import Any, Generic, Literal, Self, TypeVar, cast, overload
 
-from .task_types import TaskAnswer
-from .types import Calibration, DecisionResponse, EvidenceSpan, JsonValue, MultiObjective, Question as WireQuestion, ToolRanking, Usage
+from .errors import BasalProtocolError
+from .types import (
+    Calibration, ChoiceContext, ConditionValue, Decision, DecisionResponse, EvidenceSpan,
+    JsonValue, MultiObjective, Question as WireQuestion, RankCandidate, RankEntry, RankOrder,
+    ToolRanking, Trace, Usage,
+)
 
 OptionKeys = Literal["show", "hide"]
+AskIf = Mapping[str, Sequence[ConditionValue]]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _AnswerMetadata:
+    review: bool | None = None
+    trace: Trace | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _PlainAnswer(_AnswerMetadata):
+    coverage: float | None = None
+    answer_set: tuple[str, ...] | None = None
+    coverage_note: str | None = None
+    abstain: bool | None = None
+    max_error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class ChoiceAnswer:
+class QuestionError:
+    """An individual failure returned with errors="per_question"."""
+
+    error: str
+    code: str
+    decision_rules_code: str | None = None
+    trace: Trace | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RankAnswer(_AnswerMetadata):
+    ranking: tuple[RankEntry, ...]
+    top: str
+    candidates: int
+    requests: int
+    experimental: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ChoiceAnswer(_PlainAnswer):
     choice: str
     confidence: float
     probabilities: dict[str, float]
@@ -24,24 +63,26 @@ class ChoiceAnswer:
 
 
 @dataclass(frozen=True, slots=True)
-class NoulAnswer:
+class NoulAnswer(_PlainAnswer):
     noul: float
     confidence: float
     probabilities: dict[str, float]
     evidence: tuple[EvidenceSpan, ...] = ()
+    decision: Decision | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class ScoreAnswer:
+class ScoreAnswer(_PlainAnswer):
     score: float
     confidence: float
     legend: dict[str, str]
     probabilities: dict[str, float]
     evidence: tuple[EvidenceSpan, ...] = ()
+    decision: Decision | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class MultiAnswer:
+class MultiAnswer(_AnswerMetadata):
     selected: tuple[str, ...]
     threshold: float | None
     set_confidence: float
@@ -52,7 +93,7 @@ class MultiAnswer:
 
 
 @dataclass(frozen=True, slots=True)
-class ToolAnswer:
+class ToolAnswer(_AnswerMetadata):
     call: bool
     probabilities: dict[str, float]
     tool: str | None = None
@@ -67,7 +108,7 @@ class ToolAnswer:
 
 
 @dataclass(frozen=True, slots=True)
-class ActAnswer:
+class ActAnswer(_AnswerMetadata):
     action: str
     answer: str
     expected_costs: dict[str, float]
@@ -81,7 +122,7 @@ class ActAnswer:
 
 
 TAnswer = TypeVar("TAnswer")
-AnswerResult = ChoiceAnswer | NoulAnswer | ScoreAnswer | MultiAnswer | ActAnswer | ToolAnswer | TaskAnswer
+AnswerResult = ChoiceAnswer | NoulAnswer | ScoreAnswer | MultiAnswer | ActAnswer | ToolAnswer | RankAnswer | QuestionError | None
 TSchema = TypeVar("TSchema", bound="Questions")
 TSchema_co = TypeVar("TSchema_co", bound="Questions", covariant=True)
 
@@ -99,8 +140,11 @@ def _criteria(values: Mapping[str, str], minimum: int, maximum: int | None) -> d
 
 
 def _number(value: float, name: str, probability: bool = False) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError(f"{name} must be finite")
+    try:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"{name} must be finite")
+    except OverflowError as error:
+        raise ValueError(f"{name} must be finite") from error
     if probability and not 0 <= value <= 1:
         raise ValueError(f"{name} must be between 0 and 1")
     return value
@@ -119,12 +163,12 @@ class QuestionSpec(Generic[TAnswer]):
     def __get__(self, instance: None, owner: type[Any] | None = None) -> Self: ...
 
     @overload
-    def __get__(self, instance: Questions, owner: type[Any] | None = None) -> TAnswer: ...
+    def __get__(self, instance: Questions, owner: type[Any] | None = None) -> TAnswer | QuestionError | None: ...
 
     @overload
     def __get__(self, instance: object, owner: type[Any] | None = None) -> Self: ...
 
-    def __get__(self, instance: object, owner: type[Any] | None = None) -> Self | TAnswer:
+    def __get__(self, instance: object, owner: type[Any] | None = None) -> Self | TAnswer | QuestionError | None:
         # Non-data descriptor: validated answers stored under individual instance
         # keys shadow the definition. Reusing one definition never merges keys.
         # Outside a Questions schema, definitions remain ordinary values, also
@@ -133,13 +177,28 @@ class QuestionSpec(Generic[TAnswer]):
             return self
         raise AttributeError("Question answers are populated by client.decide")
 
-    def read(self, response: DecisionResponse, question_id: str) -> TAnswer:
-        from .client import BasalProtocolError
-        answer = response.get("answers", {}).get(question_id)
-        if not isinstance(answer, dict) or answer.get("type") != self._payload["type"]:
-            raise BasalProtocolError("Basal returned a missing or mismatched answer")
+    def read(self, response: DecisionResponse, question_id: str) -> TAnswer | QuestionError | None:
+        answers = response.get("answers", {})
+        if question_id not in answers:
+            raise BasalProtocolError("Basal returned a missing answer")
+        answer = answers[question_id]
+        if answer is None and (self._payload.get("ask_if") or question_id in response.get("usage", {}).get("skipped", [])):
+            return None
+        if not isinstance(answer, dict):
+            raise BasalProtocolError("Basal returned an invalid answer")
         data = cast(dict[str, Any], answer)
         try:
+            traces = response.get("trace")
+            trace = traces.get(question_id) if isinstance(traces, dict) else None
+            if "error" in data and "type" not in data:
+                return QuestionError(_text(data["error"], "error"), _text(data["code"], "code"),
+                                     _optional_text(data, "decision_rules_code"), trace)
+            kind = data["type"]
+            if kind != self._payload["type"]:
+                raise BasalProtocolError("Basal returned a mismatched answer")
+            metadata: dict[str, Any] = {"trace": trace, "review": _optional_bool(data, "review")}
+            if kind == "rank":
+                return cast(TAnswer, _rank_answer(data, self._payload["candidates"], metadata))
             probabilities = data["probabilities"]
             if not isinstance(probabilities, dict) or not probabilities or any(not isinstance(k, str) for k in probabilities):
                 raise ValueError("invalid probabilities")
@@ -156,22 +215,25 @@ class QuestionSpec(Generic[TAnswer]):
                         raise ValueError("invalid offset")
                 _number(span["probability"], "span probability", True)
             evidence = tuple(cast(list[EvidenceSpan], spans))
-            kind = data["type"]
+            if kind in ("choice", "noul", "score"):
+                metadata.update(_plain_metadata(data))
             result: AnswerResult
             if kind == "choice":
                 selected = _text(data["choice"], "choice")
                 if selected not in cast(dict[str, JsonValue], self._payload["criteria"]):
                     raise ValueError("unknown choice")
-                result = ChoiceAnswer(selected, _number(data["confidence"], "confidence", True), probabilities, evidence)
+                result = ChoiceAnswer(selected, _number(data["confidence"], "confidence", True), probabilities, evidence, **metadata)
             elif kind == "noul":
-                result = NoulAnswer(_number(data["noul"], "noul", True), _number(data["confidence"], "confidence", True), probabilities, evidence)
+                result = NoulAnswer(_number(data["noul"], "noul", True), _number(data["confidence"], "confidence", True),
+                                    probabilities, evidence, _decision(data), **metadata)
             elif kind == "score":
                 legend = data["legend"]
                 if not isinstance(legend, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in legend.items()):
                     raise ValueError("invalid legend")
-                result = ScoreAnswer(_number(data["score"], "score"), _number(data["confidence"], "confidence", True), legend, probabilities, evidence)
+                result = ScoreAnswer(_number(data["score"], "score"), _number(data["confidence"], "confidence", True),
+                                     legend, probabilities, evidence, _decision(data), **metadata)
             elif kind == "multi":
-                result = _selection(data, "selected", set(cast(dict[str, JsonValue], self._payload["criteria"])), self._payload.get("objective", "threshold"))
+                result = _selection(data, "selected", set(cast(dict[str, JsonValue], self._payload["criteria"])), self._payload.get("objective", "threshold"), **metadata)
             elif kind == "tool":
                 if not isinstance(data.get("call"), bool):
                     raise ValueError("invalid tool call flag")
@@ -195,7 +257,7 @@ class QuestionSpec(Generic[TAnswer]):
                     confidence=None if is_multi else _number(data["confidence"], "confidence", True),
                     multi=bool(is_multi), tools=selection.selected if selection else (), ranking=tuple(ranking),
                     selection=selection, deferred=_optional_bool(data, "deferred"),
-                    refused=_optional_text(data, "refused"), max_error=_optional_text(data, "max_error"))
+                    refused=_optional_text(data, "refused"), max_error=_optional_text(data, "max_error"), **metadata)
             else:
                 action = _text(data["action"], "action")
                 if action not in cast(dict[str, JsonValue], self._payload["costs"]) or data["calibration"] not in ("validated", "unvalidated", "text"):
@@ -208,7 +270,7 @@ class QuestionSpec(Generic[TAnswer]):
                 refused, max_error = data.get("refused"), data.get("max_error")
                 if any(value is not None and not isinstance(value, str) for value in (refused, max_error)):
                     raise ValueError("invalid act metadata")
-                result = ActAnswer(action, _text(data["answer"], "answer"), costs, _number(data["confidence"], "confidence", True), data["calibration"], probabilities, evidence, refused, max_error, _optional_bool(data, "deferred"))
+                result = ActAnswer(action, _text(data["answer"], "answer"), costs, _number(data["confidence"], "confidence", True), data["calibration"], probabilities, evidence, refused, max_error, _optional_bool(data, "deferred"), **metadata)
             return cast(TAnswer, result)
         except (KeyError, TypeError, ValueError, OverflowError) as error:
             raise BasalProtocolError("Basal returned an invalid typed answer") from error
@@ -228,7 +290,63 @@ def _optional_text(data: dict[str, Any], key: str) -> str | None:
     return value
 
 
-def _selection(data: dict[str, Any], field: str, keys: set[str], objective: JsonValue) -> MultiAnswer:
+def _plain_metadata(data: dict[str, Any]) -> dict[str, Any]:
+    keys = data.get("answer_set")
+    if keys is not None and (not isinstance(keys, list) or any(not isinstance(k, str) for k in keys)):
+        raise ValueError("invalid answer_set")
+    coverage = data.get("coverage")
+    return {
+        "coverage": None if coverage is None else _number(coverage, "coverage", True),
+        "answer_set": None if keys is None else tuple(keys),
+        "coverage_note": _optional_text(data, "coverage_note"),
+        "abstain": _optional_bool(data, "abstain"),
+        "max_error": _optional_text(data, "max_error"),
+    }
+
+
+def _decision(data: dict[str, Any]) -> Decision | None:
+    decision = data.get("decision")
+    if decision is None:
+        return None
+    if not isinstance(decision, dict) or decision.get("key") not in data["probabilities"]:
+        raise ValueError("invalid decision key")
+    if type(decision.get("index")) is not int or not 0 <= decision["index"] < len(data["probabilities"]):
+        raise ValueError("invalid decision index")
+    for key in ("method", "rule_id", "certification"):
+        _text(decision[key], key)
+    for key in ("rules_id", "rules_sha256"):
+        _optional_text(decision, key)
+    _optional_bool(decision, "experimental")
+    _number(decision["probability"], "decision probability", True)
+    return cast(Decision, decision)
+
+
+def _rank_answer(data: dict[str, Any], candidates: JsonValue, metadata: dict[str, Any]) -> RankAnswer:
+    keys = _candidate_keys(candidates)
+    if type(data["candidates"]) is not int or data["candidates"] != len(keys):
+        raise ValueError("invalid candidate count")
+    if type(data["requests"]) is not int or data["requests"] < 1:
+        raise ValueError("invalid request count")
+    ranking = data["ranking"]
+    if not isinstance(ranking, list) or not ranking:
+        raise ValueError("invalid ranking")
+    for entry in ranking:
+        if not isinstance(entry, dict) or entry.get("key") not in keys:
+            raise ValueError("invalid ranked candidate")
+        keys.remove(entry["key"])
+        if _number(entry["score"], "rank score") < 0:
+            raise ValueError("negative rank score")
+        for key in ("choice", "yes"):
+            if key in entry:
+                _number(entry[key], key, True)
+    if data["top"] != ranking[0]["key"]:
+        raise ValueError("top does not match the first ranked candidate")
+    return RankAnswer(tuple(ranking), data["top"], data["candidates"], data["requests"],
+                      _optional_bool(data, "experimental"), **metadata)
+
+
+def _selection(data: dict[str, Any], field: str, keys: set[str], objective: JsonValue,
+               *, trace: Trace | None = None, review: bool | None = None) -> MultiAnswer:
     labels = data[field]
     if not isinstance(labels, list) or any(not isinstance(k, str) or k not in keys for k in labels):
         raise ValueError("invalid selected labels")
@@ -241,7 +359,7 @@ def _selection(data: dict[str, Any], field: str, keys: set[str], objective: Json
         threshold = None
         expected_score = None if data.get("expected_score") is None else _number(data["expected_score"], "expected_score", True)
     return MultiAnswer(tuple(labels), threshold, _number(data["set_confidence"], "set_confidence", True),
-        data["probabilities"], cast(MultiObjective, objective), expected_score, data.get("constraints_applied"))
+        data["probabilities"], cast(MultiObjective, objective), expected_score, data.get("constraints_applied"), trace=trace, review=review)
 
 
 def _selection_options(keys: set[str] | None, *, objective: MultiObjective = "threshold", threshold: float | None = None,
@@ -258,10 +376,10 @@ def _selection_options(keys: set[str] | None, *, objective: MultiObjective = "th
         fields["threshold"] = _number(threshold, "threshold", True)
     for name, value in (("min", min), ("max", max)):
         if value is not None:
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0 or (keys is not None and value > len(keys)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"invalid {name}")
             fields[name] = value
-    if min is not None and max is not None and min > max:
+    if objective != "threshold" and min is not None and max is not None and min > max:
         raise ValueError("min exceeds max")
     if exclusive is not None:
         if isinstance(exclusive, str):
@@ -273,6 +391,12 @@ def _selection_options(keys: set[str] | None, *, objective: MultiObjective = "th
         fields["fallback"] = _text(fallback, "fallback")
         if keys is not None and fallback not in keys:
             raise ValueError("unknown fallback")
+    if keys is not None and min is not None:
+        together = keys.difference(exclusive or ())
+        if fallback is not None:
+            together.discard(fallback)
+        if min > len(together):
+            raise ValueError("min exceeds labels selectable together")
     if fallback_threshold is not None:
         if fallback is None:
             raise ValueError("fallback_threshold requires fallback")
@@ -291,31 +415,90 @@ def _display(evidence: bool, option_keys: OptionKeys) -> dict[str, JsonValue]:
     return fields
 
 
+def _conditions(ask_if: AskIf | None, depends_on: Sequence[str] | None) -> dict[str, JsonValue]:
+    # The server resolves names, possible answers and cycles across the complete request.
+    fields: dict[str, JsonValue] = {}
+    if ask_if is not None:
+        if not isinstance(ask_if, Mapping):
+            raise ValueError("ask_if must map question names to answer lists")
+        conditions: dict[str, JsonValue] = {}
+        for name, values in ask_if.items():
+            if isinstance(values, (str, bytes)) or not isinstance(values, Sequence) or not values:
+                raise ValueError("ask_if requires nonempty answer lists")
+            for value in values:
+                if isinstance(value, float):
+                    _number(value, "ask_if value")
+                elif value is not None and not isinstance(value, (str, int)):
+                    raise ValueError("ask_if values must be JSON scalars")
+            conditions[_text(name, "ask_if question")] = list(values)
+        fields["ask_if"] = conditions
+    if depends_on is not None:
+        if isinstance(depends_on, (str, bytes)) or not isinstance(depends_on, Sequence):
+            raise ValueError("depends_on must be a sequence of question names")
+        fields["depends_on"] = [_text(name, "depends_on question") for name in depends_on]
+    return fields
+
+
+def _limits(coverage: float | None, max_error: float | None, decision_rule: str | None = None) -> dict[str, JsonValue]:
+    fields: dict[str, JsonValue] = {}
+    for key, value in (("coverage", coverage), ("max_error", max_error)):
+        if value is not None:
+            if not 0 < _number(value, key) < 1:
+                raise ValueError(f"{key} must be strictly between 0 and 1")
+            fields[key] = value
+    if decision_rule is not None:
+        fields["decision_rule"] = _text(decision_rule, "decision_rule")
+    return fields
+
+
 class ChoiceQuestion(QuestionSpec[ChoiceAnswer]):
     def __init__(self, instructions: str, criteria: Mapping[str, str], *, evidence: bool = False,
-                 option_keys: OptionKeys = "show"):
-        super().__init__("choice", instructions, {"criteria": _criteria(criteria, 2, 255), **_display(evidence, option_keys)})
+                 option_keys: OptionKeys = "show", coverage: float | None = None, max_error: float | None = None,
+                 ask_if: AskIf | None = None, depends_on: Sequence[str] | None = None):
+        super().__init__("choice", instructions, {
+            "criteria": _criteria(criteria, 2, 255), **_display(evidence, option_keys),
+            **_limits(coverage, max_error), **_conditions(ask_if, depends_on),
+        })
 
 
 class NoulQuestion(QuestionSpec[NoulAnswer]):
-    def __init__(self, instructions: str, *, evidence: bool = False):
-        super().__init__("noul", instructions, _display(evidence, "show"))
+    def __init__(self, instructions: str, *, criteria: Mapping[str, str] | None = None,
+                 evidence: bool = False, coverage: float | None = None,
+                 max_error: float | None = None, decision_rule: str | None = None,
+                 ask_if: AskIf | None = None, depends_on: Sequence[str] | None = None):
+        fields = {
+            **_display(evidence, "show"), **_limits(coverage, max_error, decision_rule),
+            **_conditions(ask_if, depends_on),
+        }
+        if criteria is not None:
+            descriptions = _criteria(criteria, 0, 2)
+            if not descriptions.keys() <= {"true", "false"}:
+                raise ValueError("noul criteria may only describe 'true' and 'false'")
+            fields["criteria"] = descriptions
+        super().__init__("noul", instructions, fields)
 
 
 class ScoreQuestion(QuestionSpec[ScoreAnswer]):
-    def __init__(self, instructions: str, levels: Sequence[str], *, evidence: bool = False):
+    def __init__(self, instructions: str, levels: Sequence[str], *, evidence: bool = False,
+                 coverage: float | None = None, max_error: float | None = None, decision_rule: str | None = None,
+                 ask_if: AskIf | None = None, depends_on: Sequence[str] | None = None):
         if isinstance(levels, str) or not 2 <= len(levels) <= 255:
             raise ValueError("score requires 2–255 ordered levels")
-        super().__init__("score", instructions, {"criteria": [_text(value, "level") for value in levels], **_display(evidence, "show")})
+        super().__init__("score", instructions, {
+            "criteria": [_text(value, "level") for value in levels], **_display(evidence, "show"),
+            **_limits(coverage, max_error, decision_rule), **_conditions(ask_if, depends_on),
+        })
 
 
 class MultiQuestion(QuestionSpec[MultiAnswer]):
     def __init__(self, instructions: str, criteria: Mapping[str, str], *, threshold: float | None = None,
                  min: int | None = None, max: int | None = None, objective: MultiObjective = "threshold",
-                 exclusive: Sequence[str] | None = None, fallback: str | None = None, fallback_threshold: float | None = None):
+                 exclusive: Sequence[str] | None = None, fallback: str | None = None, fallback_threshold: float | None = None,
+                 ask_if: AskIf | None = None, depends_on: Sequence[str] | None = None):
         fields: dict[str, JsonValue] = {"criteria": _criteria(criteria, 1, None)}
         fields.update(_selection_options(set(criteria), objective=objective, threshold=threshold, min=min, max=max,
             exclusive=exclusive, fallback=fallback, fallback_threshold=fallback_threshold))
+        fields.update(_conditions(ask_if, depends_on))
         super().__init__("multi", instructions, fields)
 
 
@@ -327,11 +510,14 @@ class ToolQuestion(QuestionSpec[ToolAnswer]):
                  multi: bool = False, max_error: float | None = None, objective: MultiObjective = "threshold",
                  threshold: float | None = None, min: int | None = None, max: int | None = None,
                  exclusive: Sequence[str] | None = None, fallback: str | None = None, fallback_threshold: float | None = None,
-                 description_chars: int | None = None):
+                 description_chars: int | None = None,
+                 ask_if: AskIf | None = None, depends_on: Sequence[str] | None = None):
         if isinstance(tools, (str, bytes)) or not all(isinstance(item, Mapping) for item in tools):
             raise ValueError("tools must contain definition objects")
         if not isinstance(multi, bool):
             raise ValueError("multi must be boolean")
+        if multi and max_error is not None:
+            raise ValueError("max_error requires single-tool selection")
         fields: dict[str, JsonValue] = {"tools": [deepcopy(dict(item)) for item in tools]}
         if description_chars is not None:
             if isinstance(description_chars, bool) or not isinstance(description_chars, int) or description_chars < 0:
@@ -346,8 +532,7 @@ class ToolQuestion(QuestionSpec[ToolAnswer]):
             if isinstance(rank, bool) or not isinstance(rank, int) or rank < 1:
                 raise ValueError("rank must be a positive integer")
             fields["rank"] = rank
-        if max_error is not None:
-            fields["max_error"] = _number(max_error, "max_error", True)
+        fields.update(_limits(None, max_error))
         selection = _selection_options(None, objective=objective, threshold=threshold, min=min, max=max,
             exclusive=exclusive, fallback=fallback, fallback_threshold=fallback_threshold)
         if selection and not multi:
@@ -355,13 +540,15 @@ class ToolQuestion(QuestionSpec[ToolAnswer]):
         if multi:
             fields["multi"] = True
             fields.update(selection)
+        fields.update(_conditions(ask_if, depends_on))
         super().__init__("tool", instructions, fields)
 
 
 class ActQuestion(QuestionSpec[ActAnswer]):
     def __init__(self, instructions: str, costs: Mapping[str, Mapping[str, float]], *,
                  criteria: Mapping[str, str] | None = None, evidence: bool = False,
-                 defer_action: str | None = None, max_error: float | None = None):
+                 defer_action: str | None = None, max_error: float | None = None,
+                 ask_if: AskIf | None = None, depends_on: Sequence[str] | None = None):
         outcomes = set(criteria) if criteria is not None else {"true", "false"}
         fields: dict[str, JsonValue] = _display(evidence, "show")
         if criteria is not None:
@@ -378,9 +565,77 @@ class ActQuestion(QuestionSpec[ActAnswer]):
             if defer_action not in costs:
                 raise ValueError("defer_action must identify a cost row")
             fields["defer_action"] = defer_action
-        if max_error is not None:
-            fields["max_error"] = _number(max_error, "max_error", True)
+        fields.update(_limits(None, max_error))
+        fields.update(_conditions(ask_if, depends_on))
         super().__init__("act", instructions, fields)
+
+
+def _candidate_keys(candidates: JsonValue) -> set[str]:
+    if isinstance(candidates, dict):
+        if any(not isinstance(key, str) for key in candidates):
+            raise ValueError("candidate keys must be strings")
+        return set(candidates)
+    if not isinstance(candidates, list):
+        raise ValueError("invalid candidates")
+    keys: set[str] = set()
+    for i, candidate in enumerate(candidates):
+        if isinstance(candidate, dict):
+            if "text" not in candidate:
+                raise ValueError("a candidate object requires text")
+            key = str(candidate.get("key", i))
+        else:
+            key = str(i)
+        if key in keys:
+            raise ValueError("candidate keys must be unique")
+        keys.add(key)
+    return keys
+
+
+class RankQuestion(QuestionSpec[RankAnswer]):
+    """Experimental candidate ranking. The server applies its model and request limits."""
+
+    def __init__(self, instructions: str, candidates: Mapping[str, JsonValue] | Sequence[str | RankCandidate], *,
+                 label: str | None = None, list_title: str | None = None, chunk: int | None = None,
+                 top: int | None = None, choice_instructions: str | None = None,
+                 choice_context: ChoiceContext | None = None, order: RankOrder | None = None,
+                 prior: Mapping[str, float] | None = None, limit: int | None = None):
+        if "{candidate}" not in _text(instructions, "instructions"):
+            raise ValueError("rank instructions must contain {candidate}")
+        if not candidates or isinstance(candidates, (str, bytes)) or not isinstance(candidates, (Mapping, Sequence)):
+            raise ValueError("rank requires a nonempty candidate mapping or sequence")
+        items: JsonValue = deepcopy(dict(candidates)) if isinstance(candidates, Mapping) else deepcopy(
+            cast(list[JsonValue], list(candidates)))
+        keys = _candidate_keys(items)
+        fields: dict[str, JsonValue] = {"candidates": items}
+        for key, value in (("label", label), ("list_title", list_title), ("choice_instructions", choice_instructions)):
+            if value is not None:
+                fields[key] = _text(value, key)
+        for key, count in (("chunk", chunk), ("top", top), ("limit", limit)):
+            if count is not None:
+                if type(count) is not int or count < 0:
+                    raise ValueError(f"{key} must be a non-negative integer")
+                fields[key] = count
+        if chunk is not None and chunk > 1000:
+            raise ValueError("chunk must be at most 1000")
+        if top is not None and (top == 1 or top > 255):
+            raise ValueError("top must be 0 or 2–255")
+        if limit == 0:
+            raise ValueError("limit must be positive")
+        if choice_context is not None:
+            if choice_context not in ("auto", "screen", "shortlist"):
+                raise ValueError("invalid choice_context")
+            fields["choice_context"] = choice_context
+        if order is not None:
+            if order not in ("state_first", "candidates_first"):
+                raise ValueError("invalid order")
+            fields["order"] = order
+        if prior is not None:
+            if not isinstance(prior, Mapping) or any(key not in keys for key in prior):
+                raise ValueError("prior must map candidate keys to weights")
+            if any(_number(value, "prior weight") < 0 for value in prior.values()):
+                raise ValueError("prior weights must be non-negative")
+            fields["prior"] = dict(prior)
+        super().__init__("rank", instructions, fields)
 
 
 # Factories and constructors share exactly the same typed signatures.
@@ -390,6 +645,7 @@ score = ScoreQuestion
 multi = MultiQuestion
 act = ActQuestion
 tool = ToolQuestion
+rank = RankQuestion
 QuestionSet = Mapping[str, QuestionSpec[Any]]
 
 
@@ -428,14 +684,13 @@ def schema_questions(schema: type[Questions]) -> dict[str, QuestionSpec[Any]]:
 
 
 def build_questions(questions: QuestionSet) -> dict[str, WireQuestion]:
-    from .tasks import ClassifyQuestion, VerifyQuestion, CompressQuestion, ExtractQuestion
     if not questions:
         raise ValueError("questions must not be empty")
     result: dict[str, WireQuestion] = {}
     for key, question in questions.items():
         _text(key, "question ID")
-        if not isinstance(question, (ChoiceQuestion, NoulQuestion, ScoreQuestion, MultiQuestion, ActQuestion, ToolQuestion,
-                                     ClassifyQuestion, VerifyQuestion, CompressQuestion, ExtractQuestion)):
+        if not isinstance(question, (ChoiceQuestion, NoulQuestion, ScoreQuestion, MultiQuestion,
+                                     ActQuestion, ToolQuestion, RankQuestion)):
             raise TypeError("questions must contain typed question specs")
         result[key] = question.to_dict()
     return result
@@ -443,13 +698,23 @@ def build_questions(questions: QuestionSet) -> dict[str, WireQuestion]:
 
 class _DecisionResponseBase:
     def __init__(self, raw: DecisionResponse):
-        from .client import BasalProtocolError
         if not isinstance(raw.get("model"), str) or not raw.get("model") or not isinstance(raw.get("usage"), dict) or not isinstance(raw.get("answers"), dict):
             raise BasalProtocolError("Invalid decision envelope")
         for name in ("input_tokens", "output_tokens"):
             value = raw["usage"].get(name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise BasalProtocolError("Invalid usage field")
+        for key in ("errors", "skipped"):
+            names = raw["usage"].get(key, [])
+            if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+                raise BasalProtocolError("Invalid usage question names")
+        trace = raw.get("trace")
+        if trace is not None and (not isinstance(trace, dict) or any(
+            not isinstance(item, dict) or not isinstance(item.get("action"), str)
+            or not isinstance(item.get("reason"), str) for item in trace.values()
+        )):
+            raise BasalProtocolError("Invalid trace")
+        self.trace = trace
         self.model: str = raw["model"]
         self.usage: Usage = raw["usage"]
         self.raw = raw
@@ -458,8 +723,8 @@ class _DecisionResponseBase:
 class TypedDecisionResponse(_DecisionResponseBase):
     """Checked answers from a dictionary request, indexed by their request keys.
 
-    Values have a union of answer types. Use a Questions class when each named
-    field should have an exact inferred type, or isinstance to narrow this union.
+    A Questions class narrows the successful type for each field. Both forms
+    can return None for a skipped question or QuestionError for a failure.
     """
 
     def __init__(self, raw: DecisionResponse, questions: QuestionSet):

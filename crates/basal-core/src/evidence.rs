@@ -113,20 +113,10 @@ fn slice(state: &[char], a: usize, b: usize) -> String {
     }
 }
 
-/// Final spans: `best_spans` with `top + 2` candidates, those starting at or after `limit` (the appended facts block)
-/// dropped and the rest clipped to it, cut to `top`.
-pub fn spans(ls: &[f32], le: &[f32], inp: &EvidenceInput, state: &str, limit: Option<usize>) -> Value {
+/// Keep the same candidate pool as the upstream evidence head.
+pub fn spans(ls: &[f32], le: &[f32], inp: &EvidenceInput, state: &str) -> Value {
     let chars: Vec<char> = state.chars().collect();
     let mut out = best_spans(ls, le, &inp.rel, &chars, TOP + 2);
-    if let Some(l) = limit {
-        out.retain(|x| x["start"].as_u64().is_some_and(|s| (s as usize) < l));
-        for x in out.iter_mut() {
-            let s = x["start"].as_u64().unwrap() as usize;
-            let e = (x["end"].as_u64().unwrap() as usize).min(l);
-            x["end"] = json!(e);
-            x["text"] = json!(slice(&chars, s, e));
-        }
-    }
     out.truncate(TOP);
     Value::Array(out)
 }

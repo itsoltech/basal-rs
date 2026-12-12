@@ -11,15 +11,15 @@ use sha2::{Digest, Sha256};
 
 const SET_SHA256: &str = "5b701fe861d626b3983928d3e5e168e452bbf6ba4137d75c76597e71e7691291";
 
-/// Default workloads compiled into the binary, written by `tools/decision-sets/build_benchmark.py --profile v2`.
-/// The hashes repeat `tools/decision-sets/benchmark-v2.lock.json`; the files are immutable, a change is a new profile.
-const PROFILE: &str = "public_900_and_synthetic_mixed_v2";
-const MANIFEST: &str = include_str!("../../benchmark-data/v2/manifest.json");
-const MANIFEST_SHA256: &str = "a645db4c5e880eda6aa4f10b822bc9ea69a4a44699186152f276c377d54dec9f";
-const SEQUENTIAL: &str = include_str!("../../benchmark-data/v2/sequential.jsonl");
+/// Default workloads compiled into the binary, written by `tools/decision-sets/build_benchmark.py --profile v3`.
+/// The hashes repeat `tools/decision-sets/benchmark-v3.lock.json`; the files are immutable, a change is a new profile.
+const PROFILE: &str = "public_900_and_synthetic_mixed_v3";
+const MANIFEST: &str = include_str!("../../benchmark-data/v3/manifest.json");
+const MANIFEST_SHA256: &str = "e8b813875bcd91aeaf931dbeedbd3bcc1d9d71566362230d920349ace1a88b77";
+const SEQUENTIAL: &str = include_str!("../../benchmark-data/v3/sequential.jsonl");
 const SEQUENTIAL_SHA256: &str = "81756119f5fe3a4e44aefa1c1cc56e5cd3153001141fb715ec502bb3ee193374";
-const MIXED: &str = include_str!("../../benchmark-data/v2/mixed.jsonl");
-const MIXED_SHA256: &str = "bd6400e6e7392b274af21c73914fb334bbca02f1a00dcd4cfd86716e300007fe";
+const MIXED: &str = include_str!("../../benchmark-data/v3/mixed.jsonl");
+const MIXED_SHA256: &str = "bbc5137d3a667dbd45ca7c3a63bfe98fd25e444d41e20d8fe3b1c20401ee7f37";
 
 pub(super) struct RawRequest {
     id: String,
@@ -93,7 +93,7 @@ pub(super) fn load(requests: Option<&Path>) -> Result<RawWorkload> {
     ensure!(hash == MANIFEST_SHA256, "embedded benchmark manifest SHA-256 {hash}; expected {MANIFEST_SHA256}");
     let manifest: Value = serde_json::from_str(MANIFEST).context("embedded benchmark manifest")?;
     ensure!(
-        manifest["schema_version"] == 2
+        manifest["schema_version"] == 3
             && manifest["profile"] == PROFILE
             && manifest["public_set_sha256"] == SET_SHA256,
         "embedded benchmark manifest does not describe {PROFILE}"

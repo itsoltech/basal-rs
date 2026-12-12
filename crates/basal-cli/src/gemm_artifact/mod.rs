@@ -442,6 +442,37 @@ fn preflight(v: &Value, version: usize, devices: &[usize], algorithms: bool) -> 
     Ok(())
 }
 
+/// U1 and FP8 use dedicated kernels for complete layers of Cortex. Leave the BF16
+/// boundary layers and any non-fused U1 layers in the set of required GEMMs.
+pub(crate) fn projection_shapes(manifest: &ModelManifest) -> Result<Vec<(usize, usize)>> {
+    let (row, fused) = (crate::row_fp8(), crate::fused_u1());
+    if let basal_core::architecture::Architecture::Gemma4(cfg) = &manifest.config {
+        if cfg.text_only && (row || fused) {
+            #[derive(serde::Deserialize)]
+            struct Gauge {
+                u1_layers: Vec<usize>,
+            }
+            let path = manifest.dir.join("u1a16_gauge_meta.json");
+            let packed = if path.try_exists()? {
+                let file = std::fs::File::open(path)?;
+                ensure!(file.metadata()?.len() <= 1 << 20, "U1 gauge metadata exceeds 1 MiB");
+                serde_json::from_reader::<_, Gauge>(std::io::BufReader::new(file))?.u1_layers
+            } else {
+                Vec::new()
+            };
+            let fp8 = 2..cfg.layers.len().saturating_sub(2);
+            return basal_gpu::gemma_projection_shapes(cfg, |i| {
+                if packed.contains(&i) {
+                    !fused
+                } else {
+                    !row || !fp8.contains(&i)
+                }
+            });
+        }
+    }
+    basal_gpu::architecture_projection_shapes(&manifest.config)
+}
+
 /// Phase one of the plan for GEMM: the table `request` (`gemm_table`) of the model of `manifest` with `profile` for
 /// the GPUs `devices` of the model (every replica and stage; the first one decides the choice) with precision
 /// `precision`, acquired (bundled, stored, imported, searched), read once and checked on every one of the GPUs.
@@ -508,7 +539,7 @@ pub fn resolve(
         return found(stored, snapshot, GemmProvenance::Explicit);
     }
     let gpu = basal_gpu::gpu_name(device)?;
-    let shapes = basal_gpu::architecture_projection_shapes(&manifest.config)?;
+    let shapes = projection_shapes(manifest)?;
     let usable = |v: &Value| crate::config::table_problem(v, version, &gpu, dtype, &shapes);
     let pinnable = |v: &Value| usable(v).or_else(|| pinned_problem(v, dtype, &shapes));
 

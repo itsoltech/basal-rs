@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+regex.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -23,7 +24,7 @@ serde-saphyr = { version = "=2.0.0", default-features = false, features = ["dese
 hf-hub = { version = "1", features = ["blocking", "rustls-tls"] }
 clap.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "time"] }
-axum = { workspace = true, features = ["multipart"] }
+axum = { workspace = true, features = ["multipart", "query"] }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["server-auto", "service", "tokio"] }
 hyper = { version = "=1.13.1", default-features = false }
 base64 = "0.22"

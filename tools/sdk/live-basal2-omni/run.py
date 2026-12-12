@@ -26,15 +26,31 @@ def main():
     root = a.measurement_artifacts.resolve()
     if Path(a.run_name).name != a.run_name or a.run_name in ('.', '..'): p.error('run-name must be a directory name')
     out = root / 'runs' / a.run_name
-    out.mkdir(parents=True, exist_ok=False)
-    cases = [json.loads(line) for line in (root/'inputs/cases.jsonl').read_text().splitlines()]
-    cases = [c for c in cases if a.media or 'media' not in c]
+    corpus = (root / "inputs/cases.jsonl").read_bytes()
+    cases = [json.loads(line) for line in corpus.splitlines()]
+    if not a.media:
+        cases = [case for case in cases if "media" not in case]
+    ids = {case["id"] for case in cases}
+    if "named-api" not in ids or len(ids) != len(cases):
+        p.error("expected unique case IDs including named-api")
+    for case in cases:
+        unknown = set(case) - {"id", "state", "questions", "media", "lang", "detail", "errors", "trace",
+                               "think", "think_text", "early_exit"}
+        if unknown:
+            p.error(f"unsupported request fields in {case['id']}: {sorted(unknown)}")
+        for question in case["questions"].values():
+            if question["type"] not in {"choice", "noul", "score", "multi", "act", "tool", "rank"}:
+                p.error(f"unsupported question type in {case['id']}")
+    if a.media and not any("media" in case for case in cases):
+        p.error("--media requires media cases")
     method = {'model':a.model, 'media':a.media, 'error_checks':['unknown-model','empty-media'], 'case_ids':[c['id'] for c in cases],
               'required_sdks':['python-sync','python-async','python-schema','typescript-esm','typescript-cjs','csharp-map','rust-map'],
               'named_sdks':['typescript-esm-named','typescript-cjs-named','csharp-inline','csharp-prepared','csharp-explicit','rust-named'],
-              'inputs_sha256':hashlib.sha256((root/'inputs/cases.jsonl').read_bytes()).hexdigest(),
-              'comparison':'decoded answers, optional thinking/meta, usage and discovery presence; binary64 equality excluding latency/ms; sequential requests, caches disabled on server',
-              'request_options':{c['id']:{k:c[k] for k in ('facts','think','think_text','early_exit') if k in c} for c in cases}}
+              'inputs_sha256':hashlib.sha256(corpus).hexdigest(),
+              'comparison':'decoded answers, trace, optional answer metadata, usage and discovery presence; binary64 equality excluding latency/ms; sequential requests, caches disabled on server',
+              'question_ids':{c['id']:list(c['questions']) for c in cases},
+              'request_options':{c['id']:{k:c[k] for k in ('errors','trace','think','think_text','early_exit') if k in c} for c in cases}}
+    out.mkdir(parents=True, exist_ok=False)
     (out/'method.json').write_text(json.dumps(method,indent=2)+'\n')
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     def request(path, body=None):

@@ -97,22 +97,8 @@ impl ThinkRequest {
                 "unsupported_feature",
             )])
         };
-        if mode != ThinkMode::Off {
-            if caps.is_none() {
-                return Err(unsupported(
-                    "thinking requires a server enabled with the published base + think checkpoint",
-                ));
-            }
-            if body.get("questions").and_then(Value::as_object).is_some_and(|qs| {
-                qs.values().any(|q| {
-                    matches!(
-                        q.get("type").and_then(Value::as_str),
-                        Some("classify" | "verify" | "compress" | "extract")
-                    )
-                })
-            }) {
-                return Err(unsupported("active thinking is not supported with tasks; use think off"));
-            }
+        if mode != ThinkMode::Off && caps.is_none() {
+            return Err(unsupported("thinking requires a server enabled with the published base + think checkpoint"));
         }
         Ok(Self { mode, text, enabled: caps.is_some() })
     }

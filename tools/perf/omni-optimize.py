@@ -23,6 +23,36 @@ import urllib.error
 import urllib.request
 
 
+def has_retired_tasks(body):
+    return any(q.get('type') in ('classify', 'verify', 'compress', 'extract') for q in body['questions'].values())
+
+
+def check_current_requests(rows):
+    """Keep archived input bytes intact and reject incompatible corpora before starting a server."""
+    for row in rows:
+        body = row['request']
+        if 'facts' in body or has_retired_tasks(body):
+            raise ValueError(f"{row['id']}: obsolete Basal request; prepare a new corpus and manifest (docs/TASKS.md)")
+
+
+def text_workloads(root, model, *, include_mixed=True):
+    short = [json.loads(x) for x in (root / 'benchmark-short.jsonl').read_text().splitlines()]
+    if not include_mixed:
+        check_current_requests(short)
+        return {'tasks': short}
+    ladder = [json.loads(x) for x in (root / 'text-ladder.jsonl').read_text().splitlines()]
+    longs = [row for row in ladder if row['model'] == model and row['target_tokens'] == 8192]
+    if len(longs) != 2:
+        raise ValueError('two frozen long documents required')
+    mixed = []
+    for i, row in enumerate(short):
+        mixed.append(row)
+        if (i + 1) % 16 == 0:
+            mixed.append(longs[(i // 16) % len(longs)])
+    check_current_requests(mixed)
+    return {'tasks': short, 'mixed': mixed}
+
+
 def digest(path):
     h = hashlib.sha256()
     with path.open('rb') as f:
@@ -159,7 +189,7 @@ def main():
     table_template = a.candidate_gemm_table if a.candidate_gemm_table not in [None, 'auto', 'none'] else None
     gemm_policy = 'explicit' if table_template else a.candidate_gemm_table or 'none'
     candidate_tables = ({model: Path(table_template.format(model=model, dtype=a.candidate_dtype)) for model in selected_models} if table_template else {})
-    a.out.mkdir(parents=True, exist_ok=False)
+
     def corpus(name, required):
         rows = [json.loads(x) for x in (root / name).read_text().splitlines()] if required else []
         if required and not rows:
@@ -170,6 +200,10 @@ def main():
     ladder = corpus('text-ladder.jsonl', text and any(x in text_phases for x in ['ladder', 'mixed']))
     media = corpus('cases-real-media.jsonl', 'media' in a.surfaces)
     short = corpus('benchmark-short.jsonl', text)
+    check_current_requests(media)
+    if initial_warmup_s or 'short' in text_phases or 'mixed' in text_phases:
+        check_current_requests(short)
+    check_current_requests(row for row in ladder if row['model'] in selected_models)
     for rows in [ladder, media, short]:
         if len({row['id'] for row in rows}) != len(rows):
             raise ValueError('input corpus has duplicate IDs')
@@ -206,10 +240,10 @@ def main():
                   native_batch_tokens=a.native_batch_tokens,
                   native_schedule=a.native_schedule, mixed='mixed' in text_phases, text_phases=text_phases,
                   native_media_admission=4, native_max_large_inflight=128,
-                  task_accounting='Same HTTP requests; extraction continuation depends on model choices. Retain per-response tokens/branches; task token counts may differ between engines or upstream batches.',
                   native_timing_headers=['x-basal-batch-requests', 'x-basal-queue-ms', 'x-basal-compute-ms'],
                   startup_timeout_s=a.startup_timeout, request_timeout_s=a.request_timeout,
                   screen_is_signal=a.phase == 'screen')
+    a.out.mkdir(parents=True, exist_ok=False)
     (a.out / 'method.json').write_text(json.dumps(method, indent=2) + '\n')
     events, seen, failed = [], {}, []
     env = os.environ | {'BASAL_NO_UPDATE_CHECK': '1', 'PYTHONPATH': str(a.upstream),

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::systemone::valid_json_value;
 
-const MAX_QUESTIONS: usize = 400;
+pub(super) const MAX_QUESTIONS: usize = 400;
 const MAX_CHOICES: usize = 255;
 const MAX_LEVELS: usize = 10;
 const TOP_LEVEL: &[&str] =
@@ -80,7 +80,10 @@ impl Error {
         let fields = match &e {
             DecideError::Validation(fields) | DecideError::Unsupported(fields) => fields.as_slice(),
             DecideError::Usage(_) => &[],
-            DecideError::Internal(_) => return Self::internal(message),
+            DecideError::Internal(error) => {
+                let (status, body) = super::engine_failure(error);
+                return Self::new(status, "server_error", body["error"].as_str().unwrap_or("engine failure"));
+            }
         };
         let mut error = Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", message);
         error.param = fields.first().and_then(|f| param(&f.loc));
@@ -283,6 +286,13 @@ fn item(v: Value, param: &str, calls: &mut Calls, images: &mut Images) -> Result
 /// One question as a TypeSafe question and the key of its answer.
 fn question(v: Value, param: &str, images: &mut Images) -> Result<(Value, (Value, Kind)), Error> {
     let mut q = object(v, param)?;
+    if q.contains_key("decision_rule") {
+        return Err(Error::invalid(
+            format!("{param}.decision_rule"),
+            "decision rules are not available on /v1/decisions: send the question to /v1/systemone or /v1/basal",
+        )
+        .code("unsupported_endpoint"));
+    }
     let kind = string(&mut q, "type", param)?;
     let name = optional_string(&mut q, "name", param)?.map_or(Value::Null, Value::String);
     let instructions = content(q.remove("instructions"), &format!("{param}.instructions"), USER_PARTS, images)?;

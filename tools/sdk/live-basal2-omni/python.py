@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 
 from basal_client import (AsyncBasalClient, BasalClient, Questions, choice, noul, score,
-                          multi, act, tool, image, audio, BasalHTTPError, classify, verify, compress, extract)
+                          multi, act, tool, image, audio, BasalHTTPError, QuestionError, rank)
 
 
 def definitions(case):
@@ -23,16 +23,13 @@ def definitions(case):
         elif kind == "multi": result[key] = multi(instructions, args.pop("criteria"), **args)
         elif kind == "act": result[key] = act(instructions, args.pop("costs"), **args)
         elif kind == "tool": result[key] = tool(instructions, args.pop("tools"), **args)
-        elif kind == "classify": result[key] = classify(instructions, args.pop("labels"), **args)
-        elif kind == "verify": result[key] = verify(instructions, args.pop("claims"), **args)
-        elif kind == "compress": result[key] = compress(instructions, **args)
-        elif kind == "extract": result[key] = extract(instructions, args.pop("schema"))
+        elif kind == "rank": result[key] = rank(instructions, args.pop("candidates"), **args)
         else: raise ValueError("unsupported diagnostic case")
     return result
 
 
 def options(case, root):
-    result = {key: case[key] for key in ("lang", "detail", "facts", "think", "think_text", "early_exit") if key in case}
+    result = {key: case[key] for key in ("lang", "detail", "errors", "trace", "think", "think_text", "early_exit") if key in case}
     result["model"] = os.environ["BASAL_MODEL"]
     if "media" in case:
         result["media"] = []
@@ -46,7 +43,11 @@ def options(case, root):
 
 
 def project(answer):
+    if answer is None:
+        return None
     result = asdict(answer)
+    if isinstance(answer, QuestionError):
+        return result
     result["type"] = type(answer).__name__.removesuffix("Answer").lower()
     if result.get("selection") is not None: result["selection"]["type"] = "multi"
     return result
@@ -65,7 +66,7 @@ async def asynchronous(cases, root, url):
         fields={"n":noul("Is this a diagnostic?")}
         try: await client.decide("diagnostic",fields,model="__sdk_unknown_model__")
         except BasalHTTPError as error:
-            assert error.status_code==422
+            if error.status_code != 422: raise
             print(json.dumps({"sdk":"python-async","check":"unknown-model","status":error.status_code}),flush=True)
         else: raise ValueError("unknown model accepted")
         try: await client.decide("diagnostic",fields,media=[])
@@ -89,7 +90,7 @@ def main():
         fields={"n":noul("Is this a diagnostic?")}
         try: client.decide("diagnostic",fields,model="__sdk_unknown_model__")
         except BasalHTTPError as error:
-            assert error.status_code==422
+            if error.status_code != 422: raise
             print(json.dumps({"sdk":"python-"+args.mode,"check":"unknown-model","status":error.status_code}),flush=True)
         else: raise ValueError("unknown model accepted")
         try: client.decide("diagnostic",fields,media=[])

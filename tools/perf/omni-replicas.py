@@ -149,6 +149,8 @@ def main():
     if protocol.digest(args.binary) != args.expect_sha256:
         parser.error('binary checksum mismatch')
     manifest, workloads = corpus(args.measurement_artifacts, args.model)
+    # The reference and warmup always use the full mixed corpus.
+    protocol.check_current_requests(workloads['mixed'])
     devices = gpu_rows()
     identity = subprocess.check_output(
         ['nvidia-smi', '--query-gpu=name,memory.total,compute_cap', '--format=csv,noheader,nounits'],

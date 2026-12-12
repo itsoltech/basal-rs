@@ -33,6 +33,7 @@ mod large_eval;
 mod mcp;
 mod model_options;
 mod models;
+mod native_input;
 mod paths;
 mod reference;
 mod serve;
@@ -41,6 +42,7 @@ mod stats;
 mod term;
 mod uninstall;
 mod update;
+mod upstream;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -144,6 +146,69 @@ impl ModelArgs {
 const INFERENCE_MODES: [&str; 3] = ["auto", "accurate", "balanced"];
 
 #[derive(Args, Clone)]
+struct StateStore {
+    /// KV precision in memory, 8 (lossy) or 16. Requires a positive state cache budget for 8
+    #[arg(long, default_value_t = 16)]
+    state_cache_bits: usize,
+    /// Private directory for persistent Llama KV, opt in only for trusted local storage
+    #[arg(long)]
+    state_cache_dir: Option<PathBuf>,
+    /// Maximum persistent KV in GiB (default 20)
+    #[arg(long, requires = "state_cache_dir")]
+    state_cache_disk_gb: Option<f64>,
+}
+
+impl Default for StateStore {
+    fn default() -> Self {
+        Self { state_cache_bits: 16, state_cache_dir: None, state_cache_disk_gb: None }
+    }
+}
+
+impl StateStore {
+    fn enabled(&self) -> bool {
+        self.state_cache_bits != 16 || self.state_cache_dir.is_some()
+    }
+
+    // The content digest covers the entire checkpoint. KV writes must never change it.
+    fn check_location(&self, model: &Path) -> Result<()> {
+        let Some(dir) = &self.state_cache_dir else { return Ok(()) };
+        let model = model.canonicalize().context("resolving model directory")?;
+        let mut path = std::path::absolute(dir)?;
+        // The disk backend creates missing directories. Resolve the closest existing ancestor
+        // without creating anything or bypassing the backend's no-symlink checks.
+        loop {
+            match path.canonicalize() {
+                Ok(parent) => {
+                    anyhow::ensure!(
+                        !parent.starts_with(&model),
+                        "--state-cache-dir must be outside the model directory"
+                    );
+                    return Ok(());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.file_name().is_some() => {
+                    path.pop();
+                }
+                Err(e) => return Err(e).context("resolving --state-cache-dir"),
+            }
+        }
+    }
+
+    fn disk_bytes(&self) -> Result<u64> {
+        let n = self.state_cache_disk_gb.unwrap_or(20.0) * (1u64 << 30) as f64;
+        anyhow::ensure!((1.0..u64::MAX as f64).contains(&n), "invalid --state-cache-disk-gb budget");
+        Ok(n as u64)
+    }
+}
+
+fn row_fp8() -> bool {
+    std::env::var_os("BASAL_GEMMA_FP8").is_some_and(|s| !s.is_empty())
+}
+
+fn fused_u1() -> bool {
+    std::env::var_os("BASAL_U1_GEMM").is_some()
+}
+
+#[derive(Args, Clone)]
 struct GpuArgs {
     #[command(flatten)]
     model_options: model_options::ModelOptions,
@@ -178,6 +243,8 @@ struct GpuArgs {
     /// forwards, reused on an exact token match. 0 = off (default; benchmarks then measure cold state).
     #[arg(long, default_value_t = 0)]
     state_cache_mb: usize,
+    #[command(flatten)]
+    state_store: StateStore,
     /// Longest shared-prefix (tree) row in tokens
     #[arg(long, default_value_t = basal_core::engine::TREE_MAX_TOKENS)]
     tree_max_tokens: usize,
@@ -249,6 +316,8 @@ impl GpuArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(flatten)]
+    Upstream(upstream::Command),
     /// MCP stdio bridge to a running basal server; does not load models or start a server
     Mcp(mcp::Args),
     /// Manage durable batch storage without loading a model or a GPU.
@@ -272,6 +341,9 @@ enum Cmd {
     },
     /// Answer one System One request and print the response
     Decide {
+        /// Use the native 3.0.5 dialect of /v1/basal
+        #[arg(long)]
+        upstream: bool,
         #[command(flatten)]
         m: ModelArgs,
         #[command(flatten)]
@@ -283,7 +355,7 @@ enum Cmd {
         #[arg(long)]
         timing: bool,
     },
-    /// Print the prompts, token ids and packed rows of a request (no GPU)
+    /// Print prompts, token ids and packed rows (no GPU). For graph compilation use prepare-upstream
     Prepare {
         #[command(flatten)]
         m: ModelArgs,
@@ -515,6 +587,8 @@ enum Cmd {
     /// System One HTTP server: POST /v1/systemone, POST /v1/basal, GET /v1/models, GET /health. Models from --model,
     /// --config, basal-serve.yml in the working directory, else basal-2.0-4.5B from Hugging Face
     Serve {
+        #[command(flatten)]
+        api: Box<serve::api::Options>,
         /// Serve stateless streamable HTTP MCP at /mcp (default: off; YAML mcp)
         #[arg(long, value_enum)]
         mcp: Option<mcp::Switch>,
@@ -539,10 +613,10 @@ enum Cmd {
         /// Packed tokens of the requests admitted into one batch (a larger request runs alone)
         #[arg(long, default_value_t = 8192)]
         max_batch_tokens: usize,
-        /// Waiting + running requests; more are refused with 529 (Retry-After: 1)
+        /// Waiting + running requests; overload returns 503 (529 for TypeSafe) with Retry-After: 1
         #[arg(long, default_value_t = 1024)]
         max_inflight: usize,
-        /// Large/chunked bodies and expanded input above 128 KiB; more are refused with 529. Increase only with
+        /// Large/chunked bodies and expanded input above 128 KiB; overload returns 503 (529 for TypeSafe). Increase only with
         /// enough host memory for their concurrent preparation and queued inputs
         #[arg(long, default_value_t = serve::DEFAULT_MAX_LARGE_INFLIGHT)]
         max_large_inflight: usize,
@@ -629,15 +703,6 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// upstream `facts.inject` over a JSONL corpus: {"id", "state"} -> {"id", "out"} or {"id", "error"} (diagnostic,
-    /// for tools/reference/facts_parity.py)
-    #[command(hide = true)]
-    Facts {
-        #[arg(long)]
-        input: PathBuf,
-        #[arg(long)]
-        out: PathBuf,
-    },
     /// Single-decision latency and throughput with the basal-bench methodology
     Bench {
         #[command(flatten)]
@@ -668,14 +733,31 @@ impl Backend for NoBackend {
     }
 }
 
-fn read_request(src: &str) -> Result<Value> {
+fn request_result<T>(result: Result<T, DecideError>, upstream: bool) -> Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(DecideError::Internal(e)) => Err(e),
+        Err(e) => {
+            let error = if upstream { e.to_upstream_json() } else { e.to_json() };
+            println!("{}", serde_json::to_string_pretty(&error)?);
+            std::process::exit(2);
+        }
+    }
+}
+
+fn read_request(src: &str, upstream: bool) -> Result<Value> {
     let mut s = String::new();
     if src == "-" {
         std::io::stdin().read_to_string(&mut s)?;
     } else {
         s = std::fs::read_to_string(src).with_context(|| format!("reading {src}"))?;
     }
-    Ok(serde_json::from_str(&s)?)
+    let body = serde_json::from_str(&s)?;
+    if upstream {
+        request_result(native_input::normalize_images(body).map_err(basal_core::request::api_usage_error), upstream)
+    } else {
+        Ok(body)
+    }
 }
 
 fn gpu_engine(m: &ModelArgs, g: &GpuArgs) -> Result<Engine<GpuBackend>> {
@@ -770,6 +852,7 @@ fn check_thinking_gpu_options(g: &GpuArgs) -> Result<()> {
 /// then precompute the template prefixes.
 fn planned_engine_at(dir: &Path, g: &GpuArgs, source: &str) -> Result<PlannedEngine> {
     check_thinking_gpu_options(g)?;
+    g.state_store.check_location(dir)?;
     let manifest = g.model_options.load_manifest(dir, g.orders.as_deref(), source)?;
     let thinking = g.model_options.load_thinking(&manifest)?;
     planned_engine_from_manifest(manifest, thinking, g)
@@ -781,6 +864,13 @@ fn planned_engine_from_manifest(
     g: &GpuArgs,
 ) -> Result<PlannedEngine> {
     check_thinking_gpu_options(g)?;
+    if g.state_store.enabled() {
+        anyhow::ensure!(
+            g.state_cache_mb > 0 && g.layer_split.is_none() && matches!(g.state_store.state_cache_bits, 8 | 16),
+            "8-bit or persistent KV requires --state-cache-mb > 0, --state-cache-bits 8 or 16 and a single device"
+        );
+        g.state_store.disk_bytes()?;
+    }
     let dir = manifest.dir.as_path();
     anyhow::ensure!(
         manifest.two_way.is_none() || g.state_cache_mb == 0,
@@ -952,7 +1042,24 @@ fn planned_engine_from_manifest(
         crate::note!("{n} GEMM classes from {}", gemm_artifact::describe(table));
     }
     backend.set_state_cache_bytes(g.state_cache_mb.checked_mul(1 << 20).context("state cache budget overflow")?)?;
+    if g.state_store.enabled() {
+        let store = &g.state_store;
+        let identity = if store.state_cache_dir.is_some() {
+            json!({"engine":env!("CARGO_PKG_VERSION"),"model":manifest.model_content_sha256()?.context("persistent state requires a model content identity")?,
+                "plan":plan.identity(),"format":manifest.prompt_format,"layout":manifest.layout,
+                "prefix":!g.no_prefix_cache,"bos":manifest.bos_token}).to_string()
+        } else {
+            String::new()
+        };
+        backend.configure_state_cache(
+            store.state_cache_bits,
+            store.state_cache_dir.as_deref(),
+            store.disk_bytes()?,
+            &identity,
+        )?;
+    }
     let mut engine = Engine::new(manifest, backend)?;
+    model_options::bind_execution_plan(&mut engine.manifest, &plan)?;
     if let Some(t) = thinking {
         engine.set_thinking(t);
     }
@@ -1020,6 +1127,7 @@ fn run() -> Result<()> {
     #[cfg(all(target_os = "linux", not(feature = "cuda")))]
     delegate_gpu_command(&cli.cmd);
     match cli.cmd {
+        Cmd::Upstream(command) => command.run()?,
         Cmd::Mcp(args) => mcp::run(args)?,
         Cmd::Batches(args) => batches::run(args)?,
         Cmd::Database(args) => database::cli::run(args)?,
@@ -1038,39 +1146,32 @@ fn run() -> Result<()> {
             }
         }
         Cmd::Benchmark { m, g, options } => benchmark::run(&m, &g, &options)?,
-        Cmd::Decide { m, g, request, timing } => {
-            let body = read_request(&request)?;
+        Cmd::Decide { m, g, request, timing, upstream } => {
+            let body = read_request(&request, upstream)?;
             let mut engine = gpu_engine(&m, &g)?;
-            match engine.decide_timed(&body) {
-                Ok((resp, t)) => {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
-                    if timing {
-                        eprintln!("timing: {t}");
-                    }
-                }
-                Err(DecideError::Internal(e)) => return Err(e),
-                Err(e) => {
-                    println!("{}", serde_json::to_string_pretty(&e.to_json())?);
-                    std::process::exit(2);
-                }
+            let result = if upstream {
+                let started = std::time::Instant::now();
+                engine
+                    .decide_as(&body, basal_core::request::Dialect::Upstream)
+                    .map(|value| (value, json!({"total_ms":started.elapsed().as_secs_f64()*1000.})))
+            } else {
+                engine.decide_timed(&body)
+            };
+            let (response, times) = request_result(result, upstream)?;
+            println!("{}", serde_json::to_string_pretty(&response)?);
+            if timing {
+                eprintln!("timing: {times}");
             }
         }
         Cmd::Prepare { m, request, upstream, orders, model_options } => {
+            let body = read_request(&request, upstream)?;
             let engine = planning_engine(&m, orders.as_deref(), &model_options)?;
-            let body = read_request(&request)?;
             let prepared = if upstream {
                 engine.plan_request_as(&body, basal_core::request::Dialect::Upstream).map(|p| p.prepared)
             } else {
                 engine.prepare_request(&body)
             };
-            match prepared {
-                Ok(p) => println!("{}", serde_json::to_string_pretty(&p)?),
-                Err(DecideError::Internal(e)) => return Err(e),
-                Err(e) => {
-                    println!("{}", serde_json::to_string_pretty(&e.to_json())?);
-                    std::process::exit(2);
-                }
-            }
+            println!("{}", serde_json::to_string_pretty(&request_result(prepared, upstream)?)?);
         }
         Cmd::CheckPrompts { m, reference, out, orders, model_options } => {
             let engine = planning_engine(&m, orders.as_deref(), &model_options)?;
@@ -1233,6 +1334,7 @@ fn run() -> Result<()> {
             }
         }
         Cmd::Serve {
+            api,
             mcp,
             config,
             models,
@@ -1270,6 +1372,8 @@ fn run() -> Result<()> {
             if cli.log_decisions.is_some() {
                 c.log_decisions = cli.log_decisions;
             }
+            let mcp = mcp.unwrap_or(c.mcp);
+            let api = api.build(c.log_decisions.as_deref(), mcp, c.models.len())?;
             for model in &mut c.models {
                 model.model_options.apply_cli(&g.model_options);
                 model.model_options.validate()?;
@@ -1342,6 +1446,10 @@ fn run() -> Result<()> {
             c.batches.apply_cli(batches, batch_data_dir);
             let batch_settings =
                 c.batches.validate(&serve::batches::config::ValidateContext { default_data_dir: paths::data_dir() })?;
+            anyhow::ensure!(
+                batch_settings.is_none() || (!g.state_store.enabled() && api.reread.is_none()),
+                "Batch does not support persistent/8-bit state or conditional rereads"
+            );
             // The consumers (Batch API, API keys) use the root database, or without one the local server database. An
             // enabled root database without an enabled consumer is only migrated at start (with auto_migrate), never
             // otherwise connected. API keys never fall back to serving without a database.
@@ -1385,6 +1493,15 @@ fn run() -> Result<()> {
                 })
                 .collect::<Result<_>>()?;
             for (m, placement) in c.models.iter().zip(&placements) {
+                anyhow::ensure!(
+                    !g.state_store.enabled()
+                        || (m.long_tokens == 0 && m.replica_devices.is_none() && m.state_cache_mb > 0),
+                    "8-bit or persistent KV needs --long-tokens 0, --state-cache-mb > 0 and no replicas"
+                );
+                anyhow::ensure!(
+                    !(row_fp8() || fused_u1()) || m.replica_devices.is_none(),
+                    "native FP8/U1 does not support replicas"
+                );
                 if matches!(placement, config::Placement::Replicas(d) if d.len() > 1) {
                     anyhow::ensure!(
                         cfg!(feature = "cuda"),
@@ -1397,6 +1514,9 @@ fn run() -> Result<()> {
             // model files (local or downloaded), then GEMM tables (a search needs no model weights in GPU memory),
             // then the models
             let dirs: Vec<PathBuf> = c.models.iter().map(config::model_dir).collect::<Result<_>>()?;
+            for dir in &dirs {
+                g.state_store.check_location(dir)?;
+            }
             let manifests: Vec<ModelManifest> = dirs
                 .iter()
                 .zip(&c.models)
@@ -1473,6 +1593,10 @@ fn run() -> Result<()> {
                 c.models.iter().zip(tables).zip(manifests).zip(thinking).zip(placements).zip(batch_qualifications)
             {
                 let instances = placement.instances();
+                if instances.len() > 1 && api.decision_rules.is_some() {
+                    // Clone the initialized digest, keeping rule validation per replica.
+                    manifest.model_content_id()?;
+                }
                 // Replicas must agree even when they receive different neighbours in a batch.
                 // Auto on two-way Omni can vary the GEMM and softmax reduction length.
                 let isolate = instances.len() > 1
@@ -1492,6 +1616,7 @@ fn run() -> Result<()> {
                         quantization: Some(mc.quantization.clone()),
                         no_prefix_cache: mc.no_prefix_cache,
                         state_cache_mb: mc.state_cache_mb,
+                        state_store: g.state_store.clone(),
                         tree_max_tokens: mc.tree_max_tokens,
                         gemm_table: None,
                         resolved_gemm: Some(table.clone()),
@@ -1502,6 +1627,11 @@ fn run() -> Result<()> {
                     let scheduling = planned.scheduling();
                     let mut engine = planned.engine;
                     engine.forward_max_tokens = mc.max_batch_tokens;
+                    engine.set_reread(api.reread)?;
+                    if let Some(path) = &api.decision_rules {
+                        let signature = serve::api::entry(&engine, mc.long_tokens)?;
+                        engine.manifest.load_decision_rules(path, &signature)?;
+                    }
                     if let Some(t) = &table.table {
                         config::check_gemm_coverage(&engine.manifest.name, &engine.backend.gemm_table_missing(), t)?;
                     }
@@ -1538,7 +1668,8 @@ fn run() -> Result<()> {
                 Vec::new()
             };
             let opts = serve::ServeOptions {
-                mcp: mcp.unwrap_or(c.mcp),
+                mcp,
+                api,
                 systemone_dialect: c.systemone_dialect,
                 log_decisions: c.log_decisions,
                 addr,
@@ -1567,7 +1698,7 @@ fn run() -> Result<()> {
                 } else {
                     (16..=512).step_by(16).chain((640..=max_m).step_by(128)).collect()
                 };
-                let shapes = basal_gpu::architecture_projection_shapes(&ModelManifest::load(&m.dir()?)?.config)?;
+                let shapes = gemm_artifact::projection_shapes(&ModelManifest::load(&m.dir()?)?)?;
                 let t = basal_gpu::gemm_search(&classes, &shapes, &dtype, invariant, device)?;
                 write_json(&out, &t)?;
             }
@@ -1596,27 +1727,6 @@ fn run() -> Result<()> {
                 n["letter_logit_diff"]["max"],
                 n["tv_avg"]["max"]
             );
-        }
-        Cmd::Facts { input, out } => {
-            if out.exists() {
-                bail!("{} exists; choose a new output path", crate::term::P(&out));
-            }
-            let src = std::fs::read_to_string(&input).with_context(|| format!("reading {}", crate::term::P(&input)))?;
-            let (mut lines, mut n) = (String::new(), 0usize);
-            for (i, line) in src.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-                let rec: Value =
-                    serde_json::from_str(line).with_context(|| format!("{}:{}", crate::term::P(&input), i + 1))?;
-                let state = basal_core::pyjson::text(&rec["state"]);
-                let r = match basal_core::facts::try_inject(&state) {
-                    Ok(s) => json!({"id": rec["id"], "out": s}),
-                    Err(e) => json!({"id": rec["id"], "error": e.0}),
-                };
-                lines.push_str(&serde_json::to_string(&r)?);
-                lines.push('\n');
-                n += 1;
-            }
-            std::fs::write(&out, lines)?;
-            eprintln!("facts: {n} states -> {}", out.display());
         }
         Cmd::Bench { m, g, reference, out, lat_n, batching } => {
             let mut engine = gpu_engine(&m, &g)?;

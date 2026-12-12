@@ -3,9 +3,49 @@
 from typing import Literal, NotRequired, TypedDict
 
 # Python 3.11 syntax keeps these aliases usable on the minimum supported version.
-JsonValue = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
+JsonScalar = str | int | float | bool | None
+JsonValue = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 Calibration = Literal["validated", "unvalidated", "text"]
 MultiObjective = Literal["threshold", "exact", "iou", "f1"]
+QuestionType = Literal["choice", "noul", "score", "multi", "act", "tool", "rank"]
+ErrorMode = Literal["request", "per_question"]
+ConditionValue = JsonScalar
+ChoiceContext = Literal["auto", "screen", "shortlist"]
+RankOrder = Literal["state_first", "candidates_first"]
+
+
+class RankCandidate(TypedDict):
+    text: JsonValue
+    key: NotRequired[str | int]
+    group: NotRequired[str | None]
+
+
+class RankEntry(TypedDict):
+    key: str
+    score: float
+    choice: NotRequired[float]
+    yes: NotRequired[float]
+
+
+class Decision(TypedDict):
+    key: str
+    index: int
+    method: str
+    rule_id: str
+    probability: float
+    certification: str
+    rules_id: NotRequired[str | None]
+    rules_sha256: NotRequired[str | None]
+    experimental: NotRequired[bool]
+
+
+class Trace(TypedDict):
+    action: Literal["answer", "abstain", "defer", "act", "select", "skip", "error"]
+    reason: str
+    candidates: NotRequired[list[str] | None]
+    probabilities: NotRequired[dict[str, float] | None]
+    chosen: NotRequired[JsonScalar | list[JsonScalar]]
+    threshold: NotRequired[float | None]
 
 
 class MediaInput(TypedDict):
@@ -28,7 +68,7 @@ class ToolRanking(TypedDict):
 class Question(TypedDict, total=False):
     """Native question fields; validation and calibration belong to the server."""
 
-    type: Literal["choice", "noul", "score", "multi", "act", "tool", "classify", "verify", "compress", "extract"]
+    type: QuestionType
     instructions: JsonValue
     criteria: dict[str, JsonValue] | list[JsonValue]
     levels: dict[str, JsonValue] | list[JsonValue]
@@ -37,35 +77,41 @@ class Question(TypedDict, total=False):
     threshold: float
     min: int
     max: int
-    base: Literal["noul", "choice", "score"]
+    base: Literal["noul", "choice"]
     costs: dict[str, float] | dict[str, dict[str, float]]
     defer_action: str
-    max_error: float | list[float]
+    max_error: float
+    ask_if: dict[str, list[ConditionValue]]
+    depends_on: list[str]
+    coverage: float
+    decision_rule: str
     objective: MultiObjective
-    exclusive: list[str]
-    fallback: str
+    exclusive: list[str] | list[JsonScalar]
+    fallback: JsonScalar
     fallback_threshold: float
     tools: list[dict[str, JsonValue]]
     extra: list[Literal["answer_directly", "ask_user", "none"]]
     rank: int
     description_chars: int
     multi: bool
-    labels: dict[str, JsonValue] | list[JsonValue]
-    multi_label: bool
-    none: bool
-    claims: dict[str, JsonValue] | list[JsonValue]
-    binary: bool
-    unit: Literal["sentence", "line", "paragraph"]
-    keep_ratio: float
-    min_keep: int
-    schema: dict[str, JsonValue]
+    candidates: dict[str, JsonValue] | list[str | RankCandidate] | list[JsonValue]
+    label: str
+    list_title: str
+    chunk: int
+    top: int
+    choice_instructions: str
+    choice_context: ChoiceContext
+    order: RankOrder
+    prior: dict[str, float]
+    limit: int
 
 
 class DecisionRequest(TypedDict):
     state: JsonValue
     questions: dict[str, Question]
     model: NotRequired[str]
-    facts: NotRequired[Literal["off", "auto"]]
+    errors: NotRequired[ErrorMode]
+    trace: NotRequired[bool]
     think: NotRequired[Literal["off", "auto", "force"]]
     think_text: NotRequired[bool]
     early_exit: NotRequired[str | None]
@@ -82,21 +128,23 @@ class EvidenceSpan(TypedDict):
 
 
 class Answer(TypedDict):
-    type: Literal["choice", "noul", "score", "multi", "act", "tool", "classify", "verify", "compress", "extract"]
+    """Choice, multi and act preserve scalar option keys. JSON object keys are always strings."""
+
+    type: QuestionType
     probabilities: NotRequired[dict[str, float]]
     confidence: NotRequired[float]
-    choice: NotRequired[str]
+    choice: NotRequired[JsonScalar]
     noul: NotRequired[float]
     score: NotRequired[float]
     legend: NotRequired[dict[str, str]]
-    selected: NotRequired[list[str]]
+    selected: NotRequired[list[JsonScalar]]
     threshold: NotRequired[float]
     set_confidence: NotRequired[float]
-    action: NotRequired[str]
-    answer: NotRequired[str]
+    action: NotRequired[JsonScalar]
+    answer: NotRequired[JsonScalar]
     expected_costs: NotRequired[dict[str, float]]
     calibration: NotRequired[Calibration]
-    refused: NotRequired[str]
+    refused: NotRequired[JsonScalar]
     max_error: NotRequired[str]
     evidence: NotRequired[list[EvidenceSpan]]
     objective: NotRequired[MultiObjective]
@@ -106,29 +154,27 @@ class Answer(TypedDict):
     tools: NotRequired[list[str]]
     call: NotRequired[bool]
     multi: NotRequired[bool]
-    ranking: NotRequired[list[ToolRanking]]
+    ranking: NotRequired[list[ToolRanking] | list[RankEntry]]
     deferred: NotRequired[bool]
     experimental: NotRequired[bool]
-    label: NotRequired[str]
-    top_label: NotRequired[str]
-    labels: NotRequired[list[str]]
-    scores: NotRequired[dict[str, float]]
-    automated: NotRequired[dict[str, bool | None]]
-    claims: NotRequired[dict[str, JsonValue]]
-    all_supported: NotRequired[bool]
-    not_supported: NotRequired[list[str]]
-    compressed: NotRequired[str]
-    kept: NotRequired[list[int]]
-    units: NotRequired[list[JsonValue]]
-    unit: NotRequired[str]
-    original_chars: NotRequired[int]
-    compressed_chars: NotRequired[int]
-    ratio: NotRequired[float]
-    data: NotRequired[dict[str, JsonValue]]
-    fields: NotRequired[dict[str, JsonValue]]
+    top: NotRequired[str]
+    candidates: NotRequired[int]
+    requests: NotRequired[int]
+    review: NotRequired[bool]
+    coverage: NotRequired[float]
+    coverage_note: NotRequired[str]
+    answer_set: NotRequired[list[JsonScalar]]
+    abstain: NotRequired[bool]
+    decision: NotRequired[Decision]
     # Raw objects retain unknown nested fields; think calibration is a separate identifier.
     think: NotRequired[dict[str, JsonValue]]
     meta: NotRequired[dict[str, JsonValue]]
+
+
+class ErrorAnswer(TypedDict):
+    error: str
+    code: str
+    decision_rules_code: NotRequired[str]
 
 
 class Usage(TypedDict):
@@ -143,11 +189,16 @@ class Usage(TypedDict):
     lane: NotRequired[str]
     truncated: NotRequired[dict[str, JsonValue]]
     think_questions: NotRequired[int]
+    reasoning_tokens: NotRequired[int]
+    requests: NotRequired[int]
+    errors: NotRequired[list[str]]
+    skipped: NotRequired[list[str]]
 
 
 class DecisionResponse(TypedDict):
     model: str
-    answers: dict[str, Answer]
+    answers: dict[str, Answer | ErrorAnswer | None]
+    trace: NotRequired[dict[str, Trace]]
     usage: Usage
 
 
@@ -169,3 +220,43 @@ class ModelMetadata(TypedDict):
 
 class ModelsResponse(TypedDict):
     models: list[ModelMetadata]
+
+
+class RequestCapabilities(TypedDict, total=False):
+    lang: list[str]
+    media: list[str]
+    detail: list[str]
+    media_upload: list[str]
+    early_exit: list[str]
+    think: list[str]
+    evidence: bool
+    coverage: list[float]
+    max_error: list[float]
+    trace: list[bool]
+    errors: list[ErrorMode]
+
+
+class CapabilityLimits(TypedDict, total=False):
+    max_branches: int
+    max_body_bytes: int
+    max_prompt_bytes: int
+    max_requests: int
+    request_timeout_s: float | None
+    rank_max_candidates: int
+    context_tokens: int | None
+    max_depth: int
+    decisions_max_questions: int
+    response_cache: dict[str, JsonValue] | None
+
+
+class CapabilitiesResponse(TypedDict, total=False):
+    version: str
+    model: str
+    mode: str
+    endpoints: list[str]
+    question_types: list[str]
+    decisions_question_types: list[str]
+    options: dict[str, int]
+    request: RequestCapabilities
+    limits: CapabilityLimits
+    state_cache: dict[str, JsonValue] | None

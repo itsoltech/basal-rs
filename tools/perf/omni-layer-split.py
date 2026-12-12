@@ -60,7 +60,14 @@ def main():
     if args.baseline and (not args.baseline_sha256 or protocol.digest(args.baseline) != args.baseline_sha256):
         p.error('baseline checksum mismatch')
     manifest, corpora = replicas.corpus(args.measurement_artifacts, 'basal-omni-1.0-ultra')
+    protocol.check_current_requests(corpora['mixed'])
     media_manifest = json.loads((args.measurement_artifacts / 'image-sources.json').read_text())
+    questions = dict(
+        scene=dict(type='choice', instructions='Which description best matches the scene?',
+                   criteria=dict(cats='Cats on furniture', living='A room with tables and chairs',
+                                 bear='A bear outdoors', bedroom='A bedroom')),
+        animal=dict(type='noul', instructions='Is there an animal in the image?'),
+        indoor=dict(type='noul', instructions='Does the image show an indoor room?'))
     images = []
     for entry in media_manifest:
         image = args.measurement_artifacts / 'images' / (entry['id'] + '.jpg')
@@ -69,10 +76,7 @@ def main():
         images.append(dict(id='image-' + entry['id'], request=dict(
             state='Inspect the supplied image.', lang='en', detail='default',
             media=[dict(type='image', data=base64.b64encode(image.read_bytes()).decode())],
-            questions=dict(category=dict(type='classify', labels=dict(cats='Cats on furniture', living='A room with tables and chairs',
-                bear='A bear outdoors', bedroom='A bedroom')),
-                claims=dict(type='verify', claims=['The image contains an animal.', 'The image shows an indoor room.']),
-                fields=dict(type='extract', schema=dict(type='object', properties=dict(scene=dict(enum=['cats', 'living room', 'bear', 'bedroom']))))))))
+            questions=questions)))
     paired = json.loads(json.dumps(images[0]))
     paired['id'] = 'image-pair-high'
     paired['request']['state'] = 'Inspect the supplied images.'
@@ -83,7 +87,7 @@ def main():
     variants = ([('baseline-single', args.baseline, 'single')] if args.baseline else [])
     variants += [('candidate-' + placement.replace(':', '_').replace(',', '-'), args.candidate, placement)
                  for placement in args.placements]
-    method = dict(protocol='omni-layer-split-v1', model='basal-omni-1.0-ultra',
+    method = dict(protocol='omni-layer-split-v2', model='basal-omni-1.0-ultra',
                   candidate_sha256=args.candidate_sha256, baseline_sha256=args.baseline_sha256,
                   private_loader_sha256=protocol.digest(args.native_loader) if args.native_loader else None,
                   variants=[dict(tag=tag, placement=placement) for tag, _, placement in variants],

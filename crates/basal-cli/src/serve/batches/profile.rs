@@ -3,7 +3,8 @@
 //! A [`ModelProfile`] is captured on the GPU thread right after an engine is built: an offline planner with its own
 //! tokenizer (no backend), the backend's host staging bound and background support, `forward_max_tokens` and a
 //! numeric profile. The numeric profile is the backend description without device ordinals, the engine batching
-//! options and the SHA-256 of the GEMM table. [`ModelProfile::fingerprint`] hashes the model files the loader reads
+//! options, effective calibration status, resolved plan identity and the SHA-256 of the GEMM table.
+//! [`ModelProfile::fingerprint`] hashes the model files the loader reads
 //! together with that profile and the planner contract version. It runs once at service start on a blocking thread,
 //! never in a request. Host paths and device ordinals are not part of the fingerprint.
 
@@ -22,7 +23,7 @@ use super::store::{Fingerprint, PlannerVersion, WorkerTarget};
 
 /// Contract version of offline planning: bump it whenever prompts, planning or result serialization change, so
 /// queued batches are never executed by a different planner.
-pub(crate) const PLANNER_VERSION: &str = "basal-planner.6";
+pub(crate) const PLANNER_VERSION: &str = "basal-planner.8";
 
 /// Files of a model directory that change its results (in this order); missing optional files are recorded as
 /// absent. Safetensors shards come from `model.safetensors.index.json` when present.
@@ -89,6 +90,8 @@ impl ModelProfile {
         let mut numeric = serde_json::json!({
             "model": name,
             "version": engine.manifest.version,
+            "decision_rules":engine.manifest.decision_rules(),
+            "execution_plan_sha256": engine.manifest.execution_plan_sha256,
             "backend": describe,
             "request_batching": format!("{:?}", engine.request_batching),
             "tree_max_tokens": engine.tree_max_tokens,

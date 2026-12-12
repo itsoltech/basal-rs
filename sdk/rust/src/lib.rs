@@ -10,8 +10,12 @@ mod batches;
 pub use batches::*;
 mod batch_resources;
 pub use batch_resources::*;
-mod tasks;
-pub use tasks::*;
+mod rank;
+pub use rank::*;
+mod capabilities;
+pub use capabilities::*;
+mod outcomes;
+pub use outcomes::*;
 mod questions;
 pub use questions::*;
 
@@ -47,14 +51,8 @@ pub enum QuestionType {
     Act,
     /// Select a tool or a set of tools without executing them.
     Tool,
-    /// Experimental document classification.
-    Classify,
-    /// Experimental claim verification.
-    Verify,
-    /// Experimental extractive compression.
-    Compress,
-    /// Experimental schema extraction.
-    Extract,
+    /// Experimental candidate ranking with optional final choice.
+    Rank,
 }
 
 /// Native question. Criteria and cost matrices are JSON objects or arrays; preserve their order.
@@ -70,8 +68,26 @@ pub struct Question {
     /// Native criteria object or ordered list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub criteria: Option<Value>,
+    /// Ordered rank candidate map or list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Value>,
+    /// Conditions keyed by earlier answers, evaluated by the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_if: Option<indexmap::IndexMap<String, Vec<Value>>>,
+    /// Question dependencies validated by the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<String>>,
+    /// Target coverage for a choice, noul or score answer set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<f64>,
+    /// Certified error target for abstention or deferral.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_error: Option<f64>,
+    /// Optional rule ID for noul or score.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_rule: Option<String>,
     /// Additional question fields, such as `costs`, `threshold`, `evidence`, or `option_keys`.
-    /// Do not repeat `type`, `instructions`, or `criteria` here.
+    /// Do not repeat fields defined above.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -79,7 +95,18 @@ pub struct Question {
 impl Question {
     /// Start a question with instruction text; add criteria and extension fields as needed.
     pub fn new(kind: QuestionType, instructions: impl Into<String>) -> Self {
-        Self { kind, instructions: Some(Value::String(instructions.into())), criteria: None, extra: Map::new() }
+        Self {
+            kind,
+            instructions: Some(Value::String(instructions.into())),
+            criteria: None,
+            candidates: None,
+            ask_if: None,
+            depends_on: None,
+            coverage: None,
+            max_error: None,
+            decision_rule: None,
+            extra: Map::new(),
+        }
     }
 }
 
@@ -102,7 +129,13 @@ pub struct DecisionRequest {
     /// Image detail budget.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<MediaDetail>,
-    /// Optional native fields such as `facts`, `think`, `think_text` and `early_exit`.
+    /// Handling of invalid questions. Omit for request-level validation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub errors: Option<ErrorMode>,
+    /// Ask the server for a trace for each question.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<bool>,
+    /// Optional native fields such as `think`, `think_text` and `early_exit`.
     /// Explicit `early_exit: null` is supported here. Do not repeat the fields above.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -118,6 +151,8 @@ impl DecisionRequest {
             lang: None,
             media: None,
             detail: None,
+            errors: None,
+            trace: None,
             extra: Map::new(),
         }
     }
@@ -129,7 +164,18 @@ impl DecisionRequest {
     }
 }
 
+// A list criterion can itself be null. Only an absent field should produce None.
+fn deserialize_key<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    let key = Value::deserialize(deserializer)?;
+    if key.is_array() || key.is_object() {
+        return Err(serde::de::Error::custom("expected a scalar option key"));
+    }
+    Ok(Some(key))
+}
+
 /// Native answer. Fields used by other question types are absent. Unknown fields are retained in `extra`.
+/// Scalar keys retain their JSON type, including `Some(Value::Null)` for a selected null key.
+/// Object keys in `probabilities` and `expected_costs` are always strings.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Answer {
     /// Question type.
@@ -141,7 +187,8 @@ pub struct Answer {
     /// Native max probability for choice, noul, score and act. Multi uses `set_confidence`.
     pub confidence: Option<f64>,
     /// Chosen key for choice.
-    pub choice: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_key")]
+    pub choice: Option<Value>,
     /// P(yes) for noul.
     pub noul: Option<f64>,
     /// Weighted zero-based score.
@@ -149,21 +196,24 @@ pub struct Answer {
     /// Displayed option texts for score, indexed by key.
     pub legend: Option<indexmap::IndexMap<String, String>>,
     /// Selected keys for multi.
-    pub selected: Option<Vec<String>>,
+    pub selected: Option<AnswerKeys>,
     /// Multi selection threshold.
     pub threshold: Option<f64>,
     /// Probability of precisely the selected set for multi.
     pub set_confidence: Option<f64>,
-    /// Chosen action for act.
-    pub action: Option<String>,
+    /// Chosen action for act. Shorthand costs can use the outcome key as the action.
+    #[serde(default, deserialize_with = "deserialize_key")]
+    pub action: Option<Value>,
     /// Most probable outcome for act.
-    pub answer: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_key")]
+    pub answer: Option<Value>,
     /// Expected costs by action for act.
     pub expected_costs: Option<indexmap::IndexMap<String, f64>>,
     /// Calibration status for act.
     pub calibration: Option<String>,
     /// Refused automatic action for act.
-    pub refused: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_key")]
+    pub refused: Option<Value>,
     /// Message when the requested certified threshold is unavailable.
     pub max_error: Option<String>,
     /// Evidence offsets count Unicode characters, not bytes or UTF-16 code units.
@@ -182,46 +232,30 @@ pub struct Answer {
     pub call: Option<bool>,
     /// Whether this is a multi-tool result.
     pub multi: Option<bool>,
-    /// Ranked tool candidates.
-    pub ranking: Option<Vec<ToolRanking>>,
+    /// Ranked tool or rank candidates, depending on the question.
+    pub ranking: Option<Ranking>,
     /// Whether the automatic decision was deferred.
     pub deferred: Option<bool>,
-    /// Experimental task marker.
+    /// Experimental rank marker.
     pub experimental: Option<bool>,
-    /// Single classification label.
-    pub label: Option<String>,
-    /// Top classification label.
-    pub top_label: Option<String>,
-    /// Selected classification labels.
-    pub labels: Option<Vec<String>>,
-    /// Classification probabilities.
-    pub scores: Option<indexmap::IndexMap<String, f64>>,
-    /// Task-specific certified automation; null values mean unavailable.
-    pub automated: Option<Automation>,
-    /// Per-claim verification results.
-    pub claims: Option<indexmap::IndexMap<String, ClaimResult>>,
-    /// Whether every claim is supported.
-    pub all_supported: Option<bool>,
-    /// Flagged claim keys.
-    pub not_supported: Option<Vec<String>>,
-    /// Source-preserving compressed text.
-    pub compressed: Option<String>,
-    /// Kept source unit indices.
-    pub kept: Option<Vec<usize>>,
-    /// Source unit spans in Unicode code points.
-    pub units: Option<Vec<CompressionUnit>>,
-    /// Compression segmentation.
-    pub unit: Option<CompressionUnitKind>,
-    /// Source Unicode code point count.
-    pub original_chars: Option<usize>,
-    /// Compressed Unicode code point count.
-    pub compressed_chars: Option<usize>,
-    /// Compressed/source character ratio.
-    pub ratio: Option<f64>,
-    /// Nested extracted data; missing values are null.
-    pub data: Option<indexmap::IndexMap<String, Value>>,
-    /// Extraction field provenance and probabilities.
-    pub fields: Option<indexmap::IndexMap<String, ExtractField>>,
+    /// Best candidate key for rank.
+    pub top: Option<String>,
+    /// Total rank candidate count before limiting the returned list.
+    pub candidates: Option<usize>,
+    /// Number of requests used by rank.
+    pub requests: Option<usize>,
+    /// Requested coverage for choice, noul or score.
+    pub coverage: Option<f64>,
+    /// Most probable key first, with all keys when coverage was unavailable.
+    pub answer_set: Option<AnswerKeys>,
+    /// Why the server returned all options.
+    pub coverage_note: Option<String>,
+    /// Whether a choice, noul or score answer should be withheld from automation.
+    pub abstain: Option<bool>,
+    /// Experimental decision rule output for noul or score.
+    pub decision: Option<DecisionInfo>,
+    /// Sampled for human review by the server.
+    pub review: Option<bool>,
     /// Future native fields, including raw `think` and `meta` objects and all their nested keys.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -274,6 +308,12 @@ pub struct Usage {
     pub truncated: Option<Value>,
     /// Thinking question count, absent when the server does not report thinking.
     pub think_questions: Option<u64>,
+    /// IDs answered with individual errors, in request order.
+    pub errors: Option<Vec<String>>,
+    /// IDs skipped because of their conditions.
+    pub skipped: Option<Vec<String>>,
+    /// Internal requests used for ranking and other questions.
+    pub requests: Option<u64>,
     /// Future usage fields.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -285,7 +325,9 @@ pub struct DecisionResponse {
     /// Model actually used.
     pub model: String,
     /// Answers in server order.
-    pub answers: indexmap::IndexMap<String, Answer>,
+    pub answers: indexmap::IndexMap<String, AnswerOutcome>,
+    /// Optional trace for each question, including skipped and failed ones.
+    pub trace: Option<indexmap::IndexMap<String, QuestionTrace>>,
     /// Server-reported usage.
     pub usage: Usage,
     /// Future envelope fields.
@@ -340,6 +382,10 @@ pub enum Error {
     InvalidRequest(&'static str),
     /// A typed response is missing required fields or contradicts its question schema.
     InvalidResponse(&'static str),
+    /// A required view was requested for an answer skipped by `ask_if`.
+    Skipped,
+    /// A required view was requested for a question that failed in per-question mode.
+    Question(Box<QuestionError>),
     /// Connection or response-body failure. Original details are available explicitly through Error::source.
     Transport(Box<dyn std::error::Error + Send + Sync>),
     /// Request JSON serialization failure.
@@ -350,7 +396,7 @@ pub enum Error {
     Timeout,
     /// Actual streamed response exceeds the configured limit.
     ResponseTooLarge,
-    /// Non-success response, including native validation 422 and overload 529.
+    /// Non-success response, including native validation 422 and overload 503 (`OVERLOADED`).
     Http {
         /// HTTP status code.
         status: u16,
@@ -367,6 +413,8 @@ impl fmt::Display for Error {
             Self::InvalidConfig(message) => write!(f, "invalid Basal client configuration: {message}"),
             Self::InvalidRequest(message) => write!(f, "invalid Basal request: {message}"),
             Self::InvalidResponse(message) => write!(f, "invalid Basal answer: {message}"),
+            Self::Skipped => f.write_str("Basal question was skipped"),
+            Self::Question(_) => f.write_str("Basal question failed"),
             Self::Transport(_) => f.write_str("Basal HTTP transport failed"),
             Self::Encode(_) => f.write_str("could not encode Basal request"),
             Self::Protocol(_) => f.write_str("invalid Basal JSON response"),
@@ -576,7 +624,7 @@ impl Client {
         self.decide_with_options(state, questions, DecisionOptions::default()).await
     }
 
-    /// Typed decision with explicit model/facts options.
+    /// Typed decision with explicit model and request options.
     pub async fn decide_with_options<Q: QuestionSet>(
         &self,
         state: impl Into<Value>,
@@ -584,8 +632,8 @@ impl Client {
         options: DecisionOptions<'_>,
     ) -> Result<TypedDecisionResponse<Q::Schema>, Error> {
         let request = questions.as_questions().request(state.into(), options)?;
-        let response = self.decide_request(&request).await?;
-        questions.as_questions().clone().parse(response, questions.schema())
+        let response = self.decide_request_with_files(&request, options.files.unwrap_or_default()).await?;
+        questions.as_questions().clone().parse(response, questions.schema(), request.errors)
     }
 
     /// POST `/v1/basal`. Request fields and capability limits are validated by the server.

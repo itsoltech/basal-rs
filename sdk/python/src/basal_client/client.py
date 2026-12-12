@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 
+import asyncio
 import ipaddress
 import json
 import math
@@ -11,7 +12,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .types import DecisionRequest, DecisionResponse, ModelsResponse, JsonValue, MediaInput
+from .types import CapabilitiesResponse, DecisionRequest, DecisionResponse, ErrorMode, ModelsResponse, JsonValue, MediaInput
 from .batches import (
     AsyncUploadContent, Batch, BatchList, CreateBatchRequest, DeletedFile, ExpiresAfter, FileList, FileObject,
     FilePurpose, Multipart, UploadContent, batch_path, create_body, file_path, idempotency_headers, list_params,
@@ -22,7 +23,7 @@ from .errors import (
     BasalError as BasalError, BasalHTTPError as BasalHTTPError, BasalProtocolError as BasalProtocolError,
     BasalResponseTooLargeError as BasalResponseTooLargeError, BasalTransportError as BasalTransportError,
 )
-from .media import _media
+from .media import MediaFile, _Parts, _media, _multipart
 from .resources import AsyncBatches, AsyncFiles, Batches, Files
 from .questions import (
     Questions, QuestionSet, TSchema, TypedDecisionResponse, SchemaDecisionResponse,
@@ -102,13 +103,19 @@ def _check_encoding(response: httpx.Response) -> None:
         raise BasalProtocolError("Basal requires an uncompressed response")
 
 
+def _model_name(model: str) -> str:
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model must be a nonempty string")
+    return model
+
+
 def _decision_request(state: DecisionRequest | JsonValue, questions: QuestionSet | None,
-                      model: str | None, facts: Literal["off", "auto"] | None, lang: Literal["pl", "en"] | None,
+                      model: str | None, errors: ErrorMode | None, trace: bool | None, lang: Literal["pl", "en"] | None,
                       media: Sequence[MediaInput] | None, detail: Literal["default", "high"] | None,
                       think: Literal["off", "auto", "force"] | None, think_text: bool | None,
                       early_exit: str | None) -> DecisionRequest:
     if questions is None:
-        if any(value is not None for value in (model, facts, lang, media, detail, think, think_text, early_exit)):
+        if any(value is not None for value in (model, errors, trace, lang, media, detail, think, think_text, early_exit)):
             raise ValueError("pass request options in a raw request, or supply typed questions")
         if not isinstance(state, dict):
             raise TypeError("a raw request must be a dictionary")
@@ -117,13 +124,15 @@ def _decision_request(state: DecisionRequest | JsonValue, questions: QuestionSet
         raise ValueError("state must not be null")
     request: DecisionRequest = {"state": cast(JsonValue, state), "questions": build_questions(questions)}
     if model is not None:
-        if not isinstance(model, str) or not model.strip():
-            raise ValueError("model must be a nonempty string")
-        request["model"] = model
-    if facts is not None:
-        if facts not in ("off", "auto"):
-            raise ValueError("facts must be off or auto")
-        request["facts"] = facts
+        request["model"] = _model_name(model)
+    if errors is not None:
+        if errors not in ("request", "per_question"):
+            raise ValueError("errors must be request or per_question")
+        request["errors"] = errors
+    if trace is not None:
+        if not isinstance(trace, bool):
+            raise ValueError("trace must be a boolean")
+        request["trace"] = trace
     if think is not None:
         if think not in ("off", "auto", "force"):
             raise ValueError("think must be off, auto or force")
@@ -196,11 +205,12 @@ class BasalClient:
                                       self._max_response_bytes)
 
     def _request(self, method: str, path: str, body: Mapping[str, Any] | None = None, *,
-                 params: dict[str, str] | None = None, headers: dict[str, str] | None = None,
+                 params: dict[str, str] | None = None, headers: dict[str, str] | None = None, files: _Parts | None = None,
                  content: Iterator[bytes] | None = None, limit: int | None = None, binary: bool = False) -> Any:
         limit = self._max_response_bytes if limit is None else limit
         try:
-            with self._http.stream(method, path, json=body, params=params, headers=headers, content=content) as response:
+            with self._http.stream(method, path, json=body, files=files, params=params, headers=headers,
+                                   content=content) as response:
                 _check_encoding(response)
                 limit = _answer_limit(response, limit, self._max_response_bytes)
                 raw = bytearray()
@@ -213,30 +223,40 @@ class BasalClient:
             raise BasalTransportError("Basal HTTP transport failed") from error
 
     @overload
-    def decide(self, state: DecisionRequest) -> DecisionResponse: ...
+    def decide(self, state: DecisionRequest, *, files: Sequence[MediaFile] | None = None) -> DecisionResponse: ...
 
     @overload
     def decide(self, state: JsonValue, questions: QuestionSet, *, model: str | None = None,
-               facts: Literal["off", "auto"] | None = None, lang: Literal["pl", "en"] | None = None,
+               errors: ErrorMode | None = None, trace: bool | None = None, lang: Literal["pl", "en"] | None = None,
                think: Literal["off", "auto", "force"] | None = None, think_text: bool | None = None, early_exit: str | None = None,
-               media: Sequence[MediaInput] | None = None, detail: Literal["default", "high"] | None = None) -> TypedDecisionResponse: ...
+               media: Sequence[MediaInput] | None = None, detail: Literal["default", "high"] | None = None,
+               files: Sequence[MediaFile] | None = None) -> TypedDecisionResponse: ...
 
     @overload
     def decide(self, state: JsonValue, questions: type[TSchema], *, model: str | None = None,
-               facts: Literal["off", "auto"] | None = None, lang: Literal["pl", "en"] | None = None,
+               errors: ErrorMode | None = None, trace: bool | None = None, lang: Literal["pl", "en"] | None = None,
                think: Literal["off", "auto", "force"] | None = None, think_text: bool | None = None, early_exit: str | None = None,
-               media: Sequence[MediaInput] | None = None, detail: Literal["default", "high"] | None = None) -> SchemaDecisionResponse[TSchema]: ...
+               media: Sequence[MediaInput] | None = None, detail: Literal["default", "high"] | None = None,
+               files: Sequence[MediaFile] | None = None) -> SchemaDecisionResponse[TSchema]: ...
 
     def decide(self, state: DecisionRequest | JsonValue, questions: QuestionSet | type[Questions] | None = None, *,
-               model: str | None = None, facts: Literal["off", "auto"] | None = None, lang: Literal["pl", "en"] | None = None,
+               model: str | None = None, errors: ErrorMode | None = None, trace: bool | None = None, lang: Literal["pl", "en"] | None = None,
                think: Literal["off", "auto", "force"] | None = None, think_text: bool | None = None, early_exit: str | None = None,
-               media: Sequence[MediaInput] | None = None, detail: Literal["default", "high"] | None = None) -> DecisionResponse | TypedDecisionResponse | SchemaDecisionResponse[Questions]:
+               media: Sequence[MediaInput] | None = None, detail: Literal["default", "high"] | None = None,
+               files: Sequence[MediaFile] | None = None) -> DecisionResponse | TypedDecisionResponse | SchemaDecisionResponse[Questions]:
         """POST a raw request, or decide(state, a question dictionary or Questions class)."""
         schema, fields = _prepare_questions(questions)
-        response = cast(DecisionResponse, self._request("POST", "v1/basal", _decision_request(state, fields, model, facts, lang, media, detail, think, think_text, early_exit)))
+        request = _decision_request(state, fields, model, errors, trace, lang, media, detail, think, think_text, early_exit)
+        parts = _multipart(request, files) if files else None
+        response = cast(DecisionResponse, self._request("POST", "v1/basal", None if parts else request, files=parts))
         if fields is None:
             return response
         return SchemaDecisionResponse(response, schema, fields) if schema is not None else TypedDecisionResponse(response, fields)
+
+    def capabilities(self, model: str | None = None) -> CapabilitiesResponse:
+        """GET /v1/capabilities for the default or a named model."""
+        params = None if model is None else {"model": _model_name(model)}
+        return cast(CapabilitiesResponse, self._request("GET", "v1/capabilities", params=params))
 
     def models(self) -> ModelsResponse:
         """GET /v1/models."""
@@ -323,12 +343,12 @@ class AsyncBasalClient:
         return AsyncBatches(self)
 
     async def _request(self, method: str, path: str, body: Mapping[str, Any] | None = None, *,
-                       params: dict[str, str] | None = None, headers: dict[str, str] | None = None,
+                       params: dict[str, str] | None = None, headers: dict[str, str] | None = None, files: _Parts | None = None,
                        content: AsyncIterator[bytes] | None = None, limit: int | None = None,
                        binary: bool = False) -> Any:
         limit = self._max_response_bytes if limit is None else limit
         try:
-            async with self._http.stream(method, path, json=body, params=params, headers=headers,
+            async with self._http.stream(method, path, json=body, files=files, params=params, headers=headers,
                                          content=content) as response:
                 _check_encoding(response)
                 limit = _answer_limit(response, limit, self._max_response_bytes)
@@ -342,30 +362,40 @@ class AsyncBasalClient:
             raise BasalTransportError("Basal HTTP transport failed") from error
 
     @overload
-    async def decide(self, state: DecisionRequest) -> DecisionResponse: ...
+    async def decide(self, state: DecisionRequest, *, files: Sequence[MediaFile] | None = None) -> DecisionResponse: ...
 
     @overload
     async def decide(self, state: JsonValue, questions: QuestionSet, *, model: str | None = None,
-                     facts: Literal["off", "auto"] | None = None, lang: Literal["pl", "en"] | None = None,
+                     errors: ErrorMode | None = None, trace: bool | None = None, lang: Literal["pl", "en"] | None = None,
                      think: Literal["off", "auto", "force"] | None = None, think_text: bool | None = None, early_exit: str | None = None,
-               media: Sequence[MediaInput] | None = None, detail: Literal["default", "high"] | None = None) -> TypedDecisionResponse: ...
+                     media: Sequence[MediaInput] | None = None, detail: Literal["default", "high"] | None = None,
+                     files: Sequence[MediaFile] | None = None) -> TypedDecisionResponse: ...
 
     @overload
     async def decide(self, state: JsonValue, questions: type[TSchema], *, model: str | None = None,
-                     facts: Literal["off", "auto"] | None = None, lang: Literal["pl", "en"] | None = None,
+                     errors: ErrorMode | None = None, trace: bool | None = None, lang: Literal["pl", "en"] | None = None,
                      think: Literal["off", "auto", "force"] | None = None, think_text: bool | None = None, early_exit: str | None = None,
-               media: Sequence[MediaInput] | None = None, detail: Literal["default", "high"] | None = None) -> SchemaDecisionResponse[TSchema]: ...
+                     media: Sequence[MediaInput] | None = None, detail: Literal["default", "high"] | None = None,
+                     files: Sequence[MediaFile] | None = None) -> SchemaDecisionResponse[TSchema]: ...
 
     async def decide(self, state: DecisionRequest | JsonValue, questions: QuestionSet | type[Questions] | None = None, *,
-                     model: str | None = None, facts: Literal["off", "auto"] | None = None, lang: Literal["pl", "en"] | None = None,
+                     model: str | None = None, errors: ErrorMode | None = None, trace: bool | None = None, lang: Literal["pl", "en"] | None = None,
                      think: Literal["off", "auto", "force"] | None = None, think_text: bool | None = None, early_exit: str | None = None,
-               media: Sequence[MediaInput] | None = None, detail: Literal["default", "high"] | None = None) -> DecisionResponse | TypedDecisionResponse | SchemaDecisionResponse[Questions]:
+                     media: Sequence[MediaInput] | None = None, detail: Literal["default", "high"] | None = None,
+                     files: Sequence[MediaFile] | None = None) -> DecisionResponse | TypedDecisionResponse | SchemaDecisionResponse[Questions]:
         """POST a raw request, a question dictionary, or a declarative Questions class."""
         schema, fields = _prepare_questions(questions)
-        response = cast(DecisionResponse, await self._request("POST", "v1/basal", _decision_request(state, fields, model, facts, lang, media, detail, think, think_text, early_exit)))
+        request = _decision_request(state, fields, model, errors, trace, lang, media, detail, think, think_text, early_exit)
+        parts = await asyncio.to_thread(_multipart, request, files) if files else None
+        response = cast(DecisionResponse, await self._request("POST", "v1/basal", None if parts else request, files=parts))
         if fields is None:
             return response
         return SchemaDecisionResponse(response, schema, fields) if schema is not None else TypedDecisionResponse(response, fields)
+
+    async def capabilities(self, model: str | None = None) -> CapabilitiesResponse:
+        """GET /v1/capabilities for the default or a named model."""
+        params = None if model is None else {"model": _model_name(model)}
+        return cast(CapabilitiesResponse, await self._request("GET", "v1/capabilities", params=params))
 
     async def models(self) -> ModelsResponse:
         return cast(ModelsResponse, await self._request("GET", "v1/models"))

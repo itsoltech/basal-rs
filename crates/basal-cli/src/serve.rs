@@ -10,7 +10,7 @@
 //! each round. The budget counts shared prefixes once on causal models and full prompt lengths on two-way models.
 //! A request larger than the budget runs alone. Requests
 //! whose client disconnected while waiting are dropped. More than `max_inflight` waiting or running requests are
-//! refused with 529 and `Retry-After: 1` (the TypeSafe API's status when it is overloaded).
+//! refused with 529 (TypeSafe) or 503 (upstream) and `Retry-After: 1`.
 //!
 //! Long requests (`--long-tokens`, default 4096 packed tokens) go to a second lane: a second engine on the same GPU
 //! sharing the weights, admitted the same way. The two lanes take turns on the GPU (`basal_core::gate`): when the
@@ -55,14 +55,19 @@ use basal_core::pack::TrieSize;
 use basal_core::request::Dialect;
 use basal_core::{Backend, DecideError, DeviceHealth, Engine};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
+pub(crate) mod api;
 pub(crate) mod auth;
 pub(crate) mod batches;
+mod chat;
 mod decisions;
 mod http;
 mod metrics;
+mod native;
 mod openai;
+mod ranking;
+mod response_cache;
 mod stats;
 mod systemone;
 mod telemetry;
@@ -83,6 +88,7 @@ pub enum SystemOneDialect {
 }
 
 pub struct ServeOptions {
+    pub(crate) api: api::Features,
     pub mcp: crate::mcp::Switch,
     pub systemone_dialect: SystemOneDialect,
     pub log_decisions: Option<std::path::PathBuf>,
@@ -143,23 +149,26 @@ struct Timing {
     batch: usize,
 }
 
-type LargeBodyPermit = Arc<tokio::sync::OwnedSemaphorePermit>;
+type LargeBodyPermit = Arc<OwnedSemaphorePermit>;
 
 #[derive(Clone)]
 struct SystemOneDecodePermit(LargeBodyPermit);
 
 type Reply = (std::result::Result<Value, DecideError>, Option<Timing>);
 
+/// Keep queued or running work and its allocations bounded even after a client disconnects.
+struct JobPermits {
+    _job: OwnedSemaphorePermit,
+    media: Option<OwnedSemaphorePermit>,
+    large: Option<LargeBodyPermit>,
+}
+
 struct Job {
     body: Value,
     dialect: Dialect,
     arrived: Instant,
     reply: oneshot::Sender<Reply>,
-    /// Lives with queued/processed media even if the HTTP handler is cancelled.
-    _media_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    _large_body_permit: Option<LargeBodyPermit>,
-    /// Bound queued/running jobs even after the HTTP handler disconnects.
-    _job_permit: tokio::sync::OwnedSemaphorePermit,
+    _permits: JobPermits,
     /// This job counted on its replica (none for a single instance without metrics), until answered or dropped.
     load: Option<Reservation>,
     /// Announced before queueing on the selected replica; lives through every round and the long lane.
@@ -277,6 +286,23 @@ impl Route {
         }
     }
 
+    /// The job owns all permits once submitted, including for the ordinary questions in a rank request.
+    async fn request(
+        &self,
+        body: Value,
+        dialect: Dialect,
+        arrived: Instant,
+        permits: JobPermits,
+        queued: Option<Queued>,
+    ) -> Result<Reply, DispatchError> {
+        let (reply, rx) = oneshot::channel();
+        let job = Job { body, dialect, arrived, reply, load: None, online_demand: None, queued, _permits: permits };
+        if !self.send(job) {
+            return Err(DispatchError::Stopped);
+        }
+        rx.await.map_err(|_| DispatchError::Stopped)
+    }
+
     /// Queue a job on an instance; false when none took it (the job and its reservation are then dropped). A group
     /// picks the available replica with the fewest reserved jobs; the pick and the reservation are separate steps, so
     /// concurrent requests may pick the same replica (the balance is approximate, the counts exact). A worker that
@@ -325,6 +351,12 @@ fn least_loaded(replicas: &[ReplicaRoute], start: usize) -> Option<&ReplicaRoute
 }
 
 struct App {
+    chat: Option<chat::Chat>,
+    response_cache: Option<response_cache::ResponseCache>,
+    capabilities: HashMap<String, Value>,
+    rank_models: HashMap<String, basal_core::ranking::Settings>,
+    rank_permits: Arc<Semaphore>,
+    rank_max_candidates: usize,
     systemone_dialect: SystemOneDialect,
     decisions: Option<decisions::DecisionLog>,
     metrics: Option<Metrics>,
@@ -335,11 +367,22 @@ struct App {
     large_bodies: Arc<Semaphore>,
     jobs: Arc<Semaphore>,
     media_requests: Arc<Semaphore>,
-    systemone_decoders: Arc<Semaphore>,
+    decoders: Arc<Semaphore>,
     default_model: String,
     load: Arc<Mutex<LoadCounts>>,
     max_inflight: usize,
     release_date: String,
+}
+
+impl App {
+    fn reserve_decoder(&self) -> Result<OwnedSemaphorePermit, DispatchError> {
+        self.decoders.clone().try_acquire_owned().map_err(|_| {
+            DispatchError::overloaded(
+                "Too many System One requests decoding. Retry after a short delay.",
+                "overloaded: too many requests decoding",
+            )
+        })
+    }
 }
 
 /// Concrete MCP access to the same online dispatcher as the HTTP adapters.
@@ -350,6 +393,11 @@ pub(crate) struct McpDispatch {
 }
 
 impl McpDispatch {
+    pub(crate) fn model_names(&self) -> Vec<String> {
+        let mut names = self.app.names.clone();
+        names.sort();
+        names
+    }
     pub(crate) async fn decide(
         &self,
         body: Value,
@@ -651,48 +699,19 @@ fn json_invalid(body: &[u8], e: &serde_json::Error) -> Value {
 }
 
 /// Upstream-compatible endpoint (`Server.decide` conventions): 422 for invalid requests, 503 for recognized OOM,
-/// 500 for other engine failures, with `{"error": message}`. Admission retains 529.
+/// 503 for overload and 500 for other engine failures.
 async fn basal(
     State(app): State<Arc<App>>,
     label: Option<Extension<RequestModel>>,
     large: Option<Extension<LargeBodyPermit>>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let arrived = Instant::now();
     let large = large.map(|Extension(permit)| permit);
-    match decode_body(body, Dialect::Upstream, large.clone()).await {
-        Ok(Ok(v)) if v.is_object() => {
-            decide(app, v, Dialect::Upstream, arrived, label.map(|Extension(l)| l), large).await
-        }
-        Ok(Ok(_)) => {
-            error_response(StatusCode::UNPROCESSABLE_ENTITY, json!({"error": "request body must be a JSON object"}))
-        }
-        Ok(Err(e)) => error_response(StatusCode::UNPROCESSABLE_ENTITY, e),
-        Err(e) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({"error":format!("JSON decode worker failed: {e}")}),
-        ),
-    }
-}
-
-async fn decode_body(
-    body: axum::body::Bytes,
-    dialect: Dialect,
-    permit: Option<LargeBodyPermit>,
-) -> Result<std::result::Result<Value, Value>, tokio::task::JoinError> {
-    let large = body.len() > 2 * 1024 * 1024;
-    let parse = move || {
-        // A blocking decoder continues after handler cancellation; retain its allocation permit until it exits.
-        let _permit = permit;
-        serde_json::from_slice::<Value>(&body).map_err(|e| match dialect {
-            Dialect::TypeSafe => json_invalid(&body, &e),
-            Dialect::Upstream => json!({"error":e.to_string()}),
-        })
-    };
-    if large {
-        tokio::task::spawn_blocking(parse).await
-    } else {
-        Ok(parse())
+    match native::decode(&app, body, headers, large.clone()).await {
+        Ok(v) => decide(app, v, Dialect::Upstream, arrived, label.map(|Extension(l)| l), large).await,
+        Err(response) => response,
     }
 }
 
@@ -723,11 +742,24 @@ impl RequestLoad {
 struct Inflight(Arc<RequestLoad>);
 
 impl Inflight {
-    fn new(counts: &Arc<Mutex<LoadCounts>>) -> (Self, usize) {
-        let mut total = counts.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = total.inflight;
+    /// Reserve a client slot and a job together. A worker can still own the latter after a disconnect.
+    fn admit(app: &App) -> Result<(Self, OwnedSemaphorePermit), DispatchError> {
+        let mut total = app.load.lock().unwrap_or_else(|e| e.into_inner());
+        if total.inflight >= app.max_inflight {
+            return Err(DispatchError::overloaded(
+                "Too many requests in flight. Retry after a short delay.",
+                "overloaded: too many requests in flight",
+            ));
+        }
+        let job = app.jobs.clone().try_acquire_owned().map_err(|_| {
+            DispatchError::overloaded(
+                "Too many queued or running requests. Retry after a short delay.",
+                "overloaded: too many queued or running requests",
+            )
+        })?;
         total.inflight += 1;
-        (Self(Arc::new(RequestLoad { counts: counts.clone(), queued: AtomicBool::new(false) })), previous)
+        drop(total);
+        Ok((Self(Arc::new(RequestLoad { counts: app.load.clone(), queued: AtomicBool::new(false) })), job))
     }
 
     fn queue(&self) -> Queued {
@@ -826,9 +858,7 @@ async fn openai_decisions(
             Ok(decision) => (StatusCode::OK, timing_headers(timing), Json(decision)).into_response(),
             Err(error) => error.into_response(),
         },
-        Err(DispatchError::Api(e)) => openai::Error::decide(e).into_response(),
-        Err(DispatchError::Overloaded { typesafe, .. }) => openai::Error::overloaded(typesafe).into_response(),
-        Err(DispatchError::Stopped) => openai::Error::internal("engine stopped").into_response(),
+        Err(error) => error.openai_response(),
     }
 }
 
@@ -844,17 +874,20 @@ impl DispatchError {
         Self::Overloaded { typesafe, upstream }
     }
 
+    fn openai_response(self) -> Response {
+        match self {
+            Self::Api(e) => openai::Error::decide(e),
+            Self::Overloaded { typesafe, .. } => openai::Error::overloaded(typesafe),
+            Self::Stopped => openai::Error::internal("engine stopped"),
+        }
+        .into_response()
+    }
+
     fn response(self, dialect: Dialect) -> Response {
         match self {
             Self::Api(error) => error_body(dialect, error),
             Self::Overloaded { typesafe, upstream } => overloaded(dialect, typesafe, upstream),
-            Self::Stopped => error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                match dialect {
-                    Dialect::Upstream => json!({"error": "engine stopped"}),
-                    Dialect::TypeSafe => json!({"error": "internal", "detail": "engine stopped"}),
-                },
-            ),
+            Self::Stopped => error_body(dialect, DecideError::Internal(anyhow::anyhow!("engine stopped"))),
         }
     }
 
@@ -864,9 +897,66 @@ impl DispatchError {
                 let (status, body) = error_parts(Dialect::Upstream, error);
                 format!("basal server {}: {}", status.as_u16(), body["error"].as_str().unwrap_or("decision failed"))
             }
-            Self::Overloaded { upstream, .. } => format!("basal server 529: {upstream}; Retry-After: 1"),
+            Self::Overloaded { upstream, .. } => format!("basal server 503: {upstream}; Retry-After: 1"),
             Self::Stopped => "basal server 500: engine stopped".into(),
         }
+    }
+}
+
+const LARGE_INPUT_BYTES: usize = 128 * 1024;
+
+/// Cached alongside a response so hits obey the same limits without parsing or expanding the request again.
+#[derive(Clone, Copy)]
+struct BodyLimits {
+    expanded: bool,
+    media: bool,
+}
+
+impl BodyLimits {
+    fn reserve_large(app: &App, large: &mut Option<LargeBodyPermit>) -> Result<(), DispatchError> {
+        if large.is_none() {
+            let permit = app.large_bodies.clone().try_acquire_owned().map_err(|_| {
+                DispatchError::overloaded(
+                    "Too many expanded requests in flight. Retry after a short delay.",
+                    "overloaded: too many expanded requests in flight",
+                )
+            })?;
+            *large = Some(Arc::new(permit));
+        }
+        Ok(())
+    }
+
+    fn reserve(
+        self,
+        app: &App,
+        job: OwnedSemaphorePermit,
+        mut large: Option<LargeBodyPermit>,
+    ) -> Result<JobPermits, DispatchError> {
+        if self.expanded {
+            Self::reserve_large(app, &mut large)?;
+        }
+        let media = if self.media {
+            Some(app.media_requests.clone().try_acquire_owned().map_err(|_| {
+                DispatchError::overloaded(
+                    "Too many media requests in flight. Retry after a short delay.",
+                    "overloaded: too many media requests in flight",
+                )
+            })?)
+        } else {
+            None
+        };
+        Ok(JobPermits { _job: job, media, large })
+    }
+}
+
+impl JobPermits {
+    /// Keep all job permits with the hashing worker even if the client disconnects.
+    async fn hash(
+        self,
+        log: &decisions::DecisionLog,
+        body: Value,
+    ) -> Result<(Value, Self, decisions::Review), DispatchError> {
+        log.hash_request(body, self).await.map_err(|error| DispatchError::Api(DecideError::Internal(error)))
     }
 }
 
@@ -876,99 +966,60 @@ async fn dispatch(
     dialect: Dialect,
     arrived: Instant,
     label: Option<RequestModel>,
-    mut large: Option<LargeBodyPermit>,
+    large: Option<LargeBodyPermit>,
 ) -> std::result::Result<(Value, Option<Timing>), DispatchError> {
     // The request's model, or the default one when the field is missing or not a string (/v1/systemone then
-    // answers the schema error of the field). Resolved before admission so a 529 also carries the model label;
+    // answers the schema error of the field). Once decoded, an overload also carries the model label;
     // unknown client-provided names keep the empty label.
     let model = resolve_model(&body, &app.default_model, |name| app.routes.contains_key(name));
     if let (Some(label), Ok(m)) = (label, model) {
         let _ = label.0.set(m.to_string());
     }
-    let (slot, previous) = Inflight::new(&app.load);
-    if previous >= app.max_inflight {
-        // 529 as the TypeSafe API when it is overloaded; its SDKs (and most HTTP clients) retry 5xx with backoff
-        return Err(DispatchError::overloaded(
-            "Too many requests in flight. Retry after a short delay.",
-            "overloaded: too many requests in flight",
-        ));
-    }
+    let (slot, job) = match app.response_cache.as_ref().and_then(|_| response_cache::take_admission()) {
+        Some(admission) => admission,
+        None => Inflight::admit(&app)?,
+    };
     let model = match model {
         Ok(m) => m,
         Err(m) => return Err(DispatchError::Api(basal_core::request::api_usage_error(format!("Unknown model: {m}")))),
     };
-    let job_permit = match app.jobs.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return Err(DispatchError::overloaded(
-                "Too many queued or running requests. Retry after a short delay.",
-                "overloaded: too many queued or running requests",
-            ));
-        }
+    let limits = BodyLimits {
+        expanded: basal_core::request::prepared_input_bytes(&body).map_err(DispatchError::Api)? > LARGE_INPUT_BYTES,
+        media: body.get("media").is_some_and(|v| !v.is_null())
+            || (dialect == Dialect::TypeSafe && body.get("assets").is_some()),
     };
-    let expanded = match basal_core::request::prepared_input_bytes(&body) {
-        Ok(n) => n,
-        Err(e) => return Err(DispatchError::Api(e)),
-    };
-    if large.is_none() && expanded > 128 * 1024 {
-        match app.large_bodies.clone().try_acquire_owned() {
-            Ok(permit) => large = Some(Arc::new(permit)),
-            Err(_) => {
-                return Err(DispatchError::overloaded(
-                    "Too many expanded requests in flight. Retry after a short delay.",
-                    "overloaded: too many expanded requests in flight",
-                ));
-            }
-        }
+    let permits = limits.reserve(&app, job, large)?;
+    if app.response_cache.is_some() {
+        response_cache::remember_limits(limits);
     }
-    let (tx, rx) = oneshot::channel();
-    let media_permit = if body.get("media").is_some_and(|v| !v.is_null())
-        || (dialect == Dialect::TypeSafe && body.get("assets").is_some())
-    {
-        match app.media_requests.clone().try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            Err(_) => {
-                return Err(DispatchError::overloaded(
-                    "Too many media requests in flight. Retry after a short delay.",
-                    "overloaded: too many media requests in flight",
-                ));
-            }
-        }
-    } else {
-        None
-    };
     let admitted = app.metrics.as_ref().map(|metrics| metrics.admitted(model));
     // Look the route up while `model` still borrows the body, which request hashing may take below.
     let route = &app.routes[model];
-    let queued = slot.queue();
-    // Hash only when enabled, on the original incoming body. Moving admission permits through the blocking
-    // worker keeps cancelled hashing jobs bounded and retains their large-body allocation until it is released.
-    let (body, request_sha256, job_permit, large) = if app.decisions.is_some() {
-        match decisions::DecisionLog::hash_request(body, job_permit, large).await {
-            Ok(hashed) => (hashed.body, Some(hashed.hash), hashed.job, hashed.large),
-            Err(error) => return Err(DispatchError::Api(DecideError::Internal(error))),
-        }
+    let ranked = if dialect == Dialect::Upstream && basal_core::ranking::needs_session(&body) {
+        Some(app.rank_models[model].clone())
     } else {
-        (body, None, job_permit, large)
+        None
     };
-    let sent = route.send(Job {
-        body,
-        dialect,
-        arrived,
-        reply: tx,
-        load: None,
-        online_demand: None,
-        queued: Some(queued),
-        _media_permit: media_permit,
-        _large_body_permit: large,
-        _job_permit: job_permit,
-    });
-    let reply = if sent { rx.await.ok() } else { None };
-    let Some((result, timing)) = reply else {
-        return Err(DispatchError::Stopped);
+    let queued = slot.queue();
+    let (body, permits, request_sha256) = if let Some(log) = &app.decisions {
+        let (body, permits, hash) = permits.hash(log, body).await?;
+        (body, permits, Some(hash))
+    } else {
+        (body, permits, None)
     };
-    // One final dispatch point for both online dialects, after auto orders and native task continuations.
+    let is_rank = ranked.is_some();
+    let (result, timing) = if let Some(settings) = ranked {
+        drop(queued);
+        (ranking::execute(&app, route, body, settings, permits, request_sha256.as_ref()).await?, None)
+    } else {
+        route.request(body, dialect, arrived, permits, Some(queued)).await?
+    };
+    // Rank records its individual readings under the original sampling decision.
     let result = match (result, &app.decisions, request_sha256) {
+        (Ok(mut response), _, Some(review)) if is_rank => {
+            review.mark(&mut response);
+            Ok(response)
+        }
         (Ok(response), Some(log), Some(hash)) => log.record(hash, response).await.map_err(DecideError::Internal),
         (result, _, _) => result,
     };
@@ -1010,26 +1061,38 @@ fn resolve_model<'a>(
     }
 }
 
-/// Pure native error mapping shared by HTTP and durable batch results.
+/// Keep driver messages and local paths in the server log.
+fn engine_failure(error: &anyhow::Error) -> (StatusCode, Value) {
+    let oom = error.chain().any(|cause| {
+        let message = cause.to_string();
+        message.to_ascii_lowercase().contains("out of memory")
+            || message.contains("OutOfMemory")
+            || message.contains("CUDA_ERROR_OUT_OF_MEMORY")
+    });
+    let id = decisions::current_id();
+    crate::warn!("request {id}: {error:#}");
+    if oom {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"code":"OUT_OF_MEMORY",
+            "error":format!("out of GPU memory (request id {id}): retry later, or send a shorter request or fewer questions; the server's log has the details")}),
+        )
+    } else {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"code":"INTERNAL_ERROR",
+            "error":format!("internal server error (request id {id}): the server's log has its cause")}),
+        )
+    }
+}
+
+/// Native error mapping shared by HTTP and durable batch results.
 fn error_parts(dialect: Dialect, e: DecideError) -> (StatusCode, Value) {
     if dialect == Dialect::Upstream {
-        let status = match &e {
-            DecideError::Internal(error) => {
-                let oom = error.chain().any(|cause| {
-                    let message = cause.to_string();
-                    message.to_ascii_lowercase().contains("out of memory") || message.contains("OutOfMemory")
-                });
-                if oom {
-                    StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                }
-            }
-            DecideError::Validation(_) | DecideError::Usage(_) | DecideError::Unsupported(_) => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+        return match e {
+            DecideError::Internal(error) => engine_failure(&error),
+            _ => (StatusCode::UNPROCESSABLE_ENTITY, e.to_upstream_json()),
         };
-        return (status, e.to_upstream_json());
     }
     match e {
         e @ DecideError::Usage(_) => (StatusCode::BAD_REQUEST, e.to_json()),
@@ -1047,29 +1110,31 @@ async fn models_list(State(app): State<Arc<App>>) -> Json<Value> {
     for model in &mut models {
         model["release_date"] = app.release_date.clone().into();
     }
-    Json(json!({ "models": models }))
+    let mut out = json!({});
+    out["models"] = Value::Array(models);
+    if let Some(chat) = app.chat.as_ref().and_then(chat::Chat::status) {
+        out["chat"] = chat;
+    }
+    if let Some(cache) = &app.response_cache {
+        out["response_cache"] = cache.metadata();
+    }
+    Json(out)
 }
 
 /// Admit large or chunked inference bodies before reading/allocating them.
 async fn large_body_admission(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
     let mcp = request.uri().path() == "/mcp";
-    let openai = request.uri().path() == "/v1/decisions";
+    let openai = matches!(request.uri().path(), "/v1/decisions" | "/v1/chat/completions");
     let typesafe =
         request.uri().path() == "/v1/systemone" && matches!(app.systemone_dialect, SystemOneDialect::TypeSafe);
     if typesafe || mcp || openai {
-        let permit = match app.systemone_decoders.clone().try_acquire_owned() {
+        let permit = match app.reserve_decoder() {
             Ok(permit) => permit,
             Err(_) if openai => {
                 return openai::Error::overloaded("Too many requests decoding. Retry after a short delay.")
                     .into_response()
             }
-            Err(_) => {
-                return overloaded(
-                    if typesafe { Dialect::TypeSafe } else { Dialect::Upstream },
-                    "Too many System One requests decoding. Retry after a short delay.",
-                    "overloaded: too many requests decoding",
-                )
-            }
+            Err(error) => return error.response(if typesafe { Dialect::TypeSafe } else { Dialect::Upstream }),
         };
         request.extensions_mut().insert(SystemOneDecodePermit(Arc::new(permit)));
     }
@@ -1078,7 +1143,7 @@ async fn large_body_admission(State(app): State<Arc<App>>, mut request: Request,
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
-        .is_none_or(|n| n > if mcp { 128 * 1024 } else { 2 * 1024 * 1024 })
+        .is_none_or(|n| n > if mcp { LARGE_INPUT_BYTES as u64 } else { 2 * 1024 * 1024 })
         || (typesafe && request.headers().get(axum::http::header::CONTENT_ENCODING).is_some_and(|v| v != "identity"));
     let _permit = if large {
         match app.large_bodies.clone().try_acquire_owned() {
@@ -1164,6 +1229,9 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     };
     let mut body = json!({"status": "ok", "models": app.names, "default_model": app.default_model,
                           "running": running, "queued": queued});
+    if let Some(chat) = app.chat.as_ref().and_then(chat::Chat::status) {
+        body["chat"] = chat;
+    }
     let status = if !lost.is_empty() {
         body["status"] = json!("device_lost");
         body["lost_models"] = json!(lost);
@@ -1200,11 +1268,14 @@ pub(crate) fn serve_benchmark<B: Backend + Send + 'static>(
 
 /// Preserve the dialect's overload body and the retry contract at every admission boundary.
 fn overloaded(dialect: Dialect, typesafe: &str, upstream: &str) -> Response {
-    let body = match dialect {
-        Dialect::TypeSafe => json!({"detail": {"error_type": "overloaded_error", "message": typesafe}}),
-        Dialect::Upstream => json!({"error": upstream}),
+    let (status, body) = match dialect {
+        Dialect::TypeSafe => (
+            StatusCode::from_u16(529).expect("529 is a valid HTTP status"),
+            json!({"detail": {"error_type": "overloaded_error", "message": typesafe}}),
+        ),
+        Dialect::Upstream => (StatusCode::SERVICE_UNAVAILABLE, json!({"error":upstream,"code":"OVERLOADED"})),
     };
-    let mut response = error_response(StatusCode::from_u16(529).expect("529 is a valid HTTP status"), body);
+    let mut response = error_response(status, body);
     response.headers_mut().insert(axum::http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     response
 }
@@ -1215,7 +1286,7 @@ fn metadata_for_model<B: Backend>(engine: &Engine<B>) -> Value {
         manifest.temperatures.iter().map(|(k, v)| (k.as_str().into(), json!(v))).collect();
     let mut metadata = json!({
         "name": manifest.name,
-        "description": "basal typed-decision model (choice / noul / score / act / multi / tool), Polish and English",
+        "description": "basal typed-decision model (choice / noul / score / act / multi / tool / rank), Polish and English",
         "mode": "basal-rs",
         "early_exit": [],
         "prompt_format": manifest.prompt_format,
@@ -1335,7 +1406,25 @@ fn serve_inner<B: Backend + Send + 'static>(
     let names: Vec<String> = layout.iter().map(|(n, _)| n.clone()).collect();
     let supports_media = models.iter().any(|m| m.replicas.iter().any(|r| !r.engine.backend.media_kinds().is_empty()));
     // replicas load the same model with the same options: the first one describes it
-    let model_metadata: Vec<Value> = models.iter().map(|m| metadata_for_model(&m.replicas[0].engine)).collect();
+    let rank_models = models
+        .iter()
+        .map(|m| {
+            let e = &m.replicas[0].engine;
+            (e.manifest.name.clone(), e.rank_settings())
+        })
+        .collect();
+    let model_metadata =
+        models.iter().map(|m| api::entry(&m.replicas[0].engine, m.long_tokens)).collect::<Result<Vec<_>>>()?;
+    let capabilities = models
+        .iter()
+        .zip(&model_metadata)
+        .map(|(model, entry)| {
+            let engine = &model.replicas[0].engine;
+            (engine.manifest.name.clone(), api::capabilities_for(engine, entry, &opts, supports_media))
+        })
+        .collect();
+    let signatures =
+        names.iter().cloned().zip(model_metadata.iter().map(basal_core::rules::inference_signature)).collect();
     for (i, n) in names.iter().enumerate() {
         anyhow::ensure!(!names[..i].contains(n), "model {n} configured twice");
     }
@@ -1381,7 +1470,13 @@ fn serve_inner<B: Backend + Send + 'static>(
     let batches_enabled = opts.batches.is_some();
     let (device_budget, online_reserves) = background_limits(&models, batches_enabled)?;
     // Synchronous startup, before any readiness message or HTTP runtime. Every subsequent exit joins it below.
-    let decisions = opts.log_decisions.as_deref().map(decisions::DecisionWriter::open).transpose()?;
+    let decisions = decisions::DecisionWriter::open(
+        opts.log_decisions.as_deref(),
+        opts.api.log_requests,
+        opts.api.review_sample,
+        opts.api.review_secret.as_deref(),
+        &signatures,
+    )?;
     let result = (|| -> Result<()> {
         let mut routes = HashMap::new();
         let mut batch_profiles = Vec::new();
@@ -1519,10 +1614,16 @@ fn serve_inner<B: Backend + Send + 'static>(
             routes,
             names,
             model_metadata,
+            rank_models,
+            rank_max_candidates: opts.api.rank_max_candidates,
+            capabilities,
+            chat: opts.api.chat.take(),
+            response_cache: opts.api.cache.take(),
+            rank_permits: Arc::new(Semaphore::new((opts.max_inflight / 2).clamp(1, 256))),
             large_bodies: Arc::new(Semaphore::new(opts.max_large_inflight)),
             jobs: Arc::new(Semaphore::new(opts.max_inflight)),
             media_requests: Arc::new(Semaphore::new(4)),
-            systemone_decoders: Arc::new(Semaphore::new(opts.max_inflight)),
+            decoders: Arc::new(Semaphore::new(opts.max_inflight)),
             default_model,
             load: Arc::new(Mutex::new(LoadCounts::default())),
             max_inflight: opts.max_inflight,
@@ -1537,25 +1638,42 @@ fn serve_inner<B: Backend + Send + 'static>(
                     .context("starting the UI stats thread")?,
             );
         }
-        let typesafe = post(systemone)
+        let cached = |route: axum::routing::MethodRouter<Arc<App>>| -> axum::routing::MethodRouter<Arc<App>> {
+            if app.response_cache.is_some() {
+                route.layer(axum::middleware::from_fn_with_state(app.clone(), response_cache::serve))
+            } else {
+                route
+            }
+        };
+        let typesafe = cached(post(systemone))
             .layer(axum::extract::DefaultBodyLimit::max(basal_core::systemone::MAX_BODY_BYTES))
             .layer(axum::middleware::from_fn_with_state(app.clone(), large_body_admission));
         let basal = if supports_media {
-            post(basal)
+            cached(post(basal))
                 .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024))
                 .layer(axum::middleware::from_fn_with_state(app.clone(), large_body_admission))
         } else {
-            post(basal)
+            cached(post(basal))
         };
         let systemone = match opts.systemone_dialect {
             SystemOneDialect::TypeSafe => typesafe,
             SystemOneDialect::Upstream => basal.clone(),
         };
-        let decisions = post(openai_decisions)
+        let decisions = cached(post(openai_decisions))
             .layer(axum::extract::DefaultBodyLimit::max(basal_core::systemone::MAX_BODY_BYTES))
             .layer(axum::middleware::from_fn_with_state(app.clone(), large_body_admission));
         let router =
             Router::new().route("/v1/systemone", systemone).route("/v1/basal", basal).route("/v1/decisions", decisions);
+        let router = if app.chat.is_some() {
+            router.route(
+                "/v1/chat/completions",
+                post(chat::completions)
+                    .layer(axum::extract::DefaultBodyLimit::max(basal_core::systemone::MAX_BODY_BYTES))
+                    .layer(axum::middleware::from_fn_with_state(app.clone(), large_body_admission)),
+            )
+        } else {
+            router
+        };
         // inside the Prometheus middleware (added below), so both see the same model label
         let router = match &stats {
             Some(stats) => router.route_layer(axum::middleware::from_fn_with_state(stats.clone(), stats::observe)),
@@ -1568,7 +1686,11 @@ fn serve_inner<B: Backend + Send + 'static>(
         } else {
             router
         };
-        let router = router.route("/v1/models", get(models_list)).route("/health", get(health)).with_state(app.clone());
+        let router = router
+            .route("/v1/capabilities", get(api::capabilities))
+            .route("/v1/models", get(models_list))
+            .route("/health", get(health))
+            .with_state(app.clone());
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         rt.block_on(async move {
             let (listener, stop) = match owned {
@@ -1589,6 +1711,7 @@ fn serve_inner<B: Backend + Send + 'static>(
                     bound_addr,
                     app.default_model.clone(),
                     stop.clone(),
+                    opts.api.navigation.take(),
                 );
                 router.merge(
                     Router::new()
@@ -1643,6 +1766,7 @@ fn serve_inner<B: Backend + Send + 'static>(
                 )),
                 _ => router,
             };
+            let router = router.layer(axum::middleware::from_fn(decisions::request_id));
             let router = if opts.access_log { router.layer(axum::middleware::from_fn(access_log)) } else { router };
             let executor = batch_service.as_ref().map(|service| {
                 batches::executor::Executor::start(service.clone(), background_lanes, device_budget, online_reserves)

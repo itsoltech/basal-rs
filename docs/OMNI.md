@@ -87,7 +87,7 @@ format wejścia nie gwarantuje bitowej identyczności różnych dekoderów strat
 Limity: osiem elementów, 20 MiB na element, 50 mln pikseli, do 30 sekund audio,
 256 MiB cech procesora na żądanie oraz kontekst z `config.json`. Serwer z włączonymi
 mediami przyjmuje body do 256 MiB. Najwyżej cztery duże/chunkowane body i cztery
-żądania z mediami pozostają w toku; przeciążenie daje 529 z `Retry-After: 1`.
+żądania z mediami pozostają w toku; przeciążenie daje 503 lub w TypeSafe 529 z `Retry-After: 1`.
 Globalny limit `max_inflight` obejmuje także zadania w kolejce i podczas forwardu
 po anulowaniu HTTP. Permity pozostają przy dekoderze/kolejce do końca tego zadania. Duże JSON-y
 są parsowane poza executorem Tokio; dekodowanie mediów odbywa się w workerze.

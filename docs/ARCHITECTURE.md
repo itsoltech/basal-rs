@@ -12,7 +12,7 @@ HTTP (axum, tokio)
 
 | Crate | Odpowiedzialność |
 |---|---|
-| `basal-core` | kontrakt żądań (`request.rs`), prompt (`prompt.rs`), tokenizer i litery (`tokenize.rs`), JSON jak `json.dumps` Pythona (`pyjson.rs`), pakowanie (`pack.rs`), decyzje i confidence (`decision.rs`), `facts.rs`, `evidence.rs`, Choice 11–255 (`large_choice.rs`), silnik i trait `Backend` (`engine.rs`), współdzielenie GPU przez dwa silniki (`gate.rs`) |
+| `basal-core` | kontrakt żądań (`request.rs`), prompt (`prompt.rs`), tokenizer i litery (`tokenize.rs`), JSON jak `json.dumps` Pythona (`pyjson.rs`), pakowanie (`pack.rs`), decyzje i confidence (`decision.rs`), `evidence.rs`, Choice 11–255 (`large_choice.rs`), silnik i trait `Backend` (`engine.rs`), współdzielenie GPU przez dwa silniki (`gate.rs`) |
 | `basal-gpu` | loader safetensors, forward Llama na candle 0.11, fuzje (`fused.rs`, kernele `kernels.cu` i `kernels.metal`), GEMM przez cuBLASLt (`cublaslt.rs`) lub port GEMM MLX (`gemm.rs`, Metal), głowica `evidence_head.pt`, typowany plan wykonania (`plan.rs`) |
 | `basal-cli` | polecenie `basal`, serwer (`serve.rs`), katalog modeli i profile (`models.rs`), artefakty GEMM (`gemm_artifact/`), eksport i porównania z referencją, pomiary |
 
@@ -72,14 +72,13 @@ bez gwarancji zgodności redukcji ani wyników z upstream.
 `planner.rs` realizuje odmowę albo maksymalnie dwie próby skracania tekstu na
 CPU, przed forwardem. Sprawdza retokenizowane prompty obu potencjalnych
 porządków auto i kopie stanu layoutu; usuwa wyłącznie środek oryginalnego stanu.
-Plan zachowuje język i task candidates/source spans, a skrócone evidence jest
-odrzucane przed GPU. Media nie są przycinane. PlanBudget rezerwuje także
+Plan zachowuje język. Serwer odrzuca `evidence` przy skróceniu stanu
+przed obliczeniami GPU. Media nie są przycinane. PlanBudget rezerwuje także
 transienty cięcia, kopii i retokenizacji, zwalnia odrzucone próby i sprawdza
-stop między etapami. Usage i host bounds obejmują metadane skrócenia oraz
-planowanie kontynuacji z oryginału. Szczegóły: [SYSTEM_ONE.md](SYSTEM_ONE.md#długi-kontekst).
+stop między etapami. Liczniki użycia i limity pamięci hosta uwzględniają metadane skrócenia. Szczegóły: [SYSTEM_ONE.md](SYSTEM_ONE.md#długi-kontekst).
 
 Opcjonalny procesowy `serve/decisions.rs` obsługuje finalny wynik obu dialektów
-online, po wszystkich rundach zadań i auto. Oryginalny JSON jest przenoszony
+online, po obliczeniu odpowiedzi, w tym drugiego porządku `auto`. Oryginalny JSON jest przenoszony
 do zadania blokującego do hashowania (z permitami admission), bez kopii body.
 Dedykowany wątek zapisuje przez ograniczoną kolejkę 32 rekordów i asynchroniczny
 ack; finalna odpowiedź wraca po flush. Plik otwiera się przed gotowością,
@@ -578,11 +577,33 @@ Szczegóły opcji i ograniczeń: [INTEL.md](INTEL.md).
 - `act`: odczyt jak `noul` lub `choice`, potem akcja o najmniejszym
   oczekiwanym koszcie; `max_error` porównuje confidence z certyfikowanym
   progiem z `CALIBRATION.json` i w razie potrzeby wybiera odroczenie.
-- `facts: "auto"`: port `facts.py` (fakty wyliczone z dat i kwot w stanie,
-  dopisane do stanu), wynik zgodny co do bajtu.
 - `evidence`: osobny forward promptu w oryginalnej kolejności opcji i głowica
   `evidence_head.pt` (f32) na stanach tokenów stanu; do 3 nienakładających się
   fragmentów do 80 tokenów z offsetami znakowymi.
+
+## Natywne decyzje zgodne z API 3.0.5
+
+`GET /v1/capabilities` opisuje wybrany model, w tym limity opcji i kandydatów,
+rodzaje mediów oraz poziomy kalibracji. Natywny dekoder multipart dołącza pliki
+`media` do mediów z części JSON `request`. Adapter `assets` TypeSafe zachowuje
+własny format i limity.
+
+Pytania opisuje mapa z identyfikatorami. `depends_on` i `ask_if` tworzą wspólny
+graf zależności bez cykli. Model ocenia pytania na stanie wejściowym. Warunki
+`ask_if` filtrują wyniki po decyzji, bez dopisywania odpowiedzi do kolejnych
+promptów. `errors: "per_question"` oddziela błędy pytań od odmowy całego
+żądania. Odpowiedź pominięta ma wartość `null`, błędna ma pola `error` i `code`.
+
+Po kalibracji `coverage` wyznacza zbiór odpowiedzi, a `max_error` określa
+warunek automatycznej decyzji. Reguła `decision_rule` dla `noul` i `score`
+wybiera klucz z rozkładu. `trace` opisuje wynik każdego pytania. Oznaczenie
+`review` wskazuje automatyczne decyzje wybrane do ręcznej kontroli.
+
+`rank` dzieli kandydatów na grupy i ocenia ich pytaniami `noul`. Opcjonalny
+finał `choice` porządkuje najlepszych. Pozostałe pytania widzą pierwotny stan.
+Batch przyjmuje rekordy JSONL bez `rank`, złożonych reguł i multipart.
+
+[Kontrakt natywny](SYSTEM_ONE.md#v1basal) · [Migracja starszych integracji](TASKS.md)
 
 ## Choice 11–255
 
@@ -613,13 +634,13 @@ układa kolejkę:
 Partia to pierwsze żądanie z kolejki i każde następne, które mieści się w
 `--max-batch-tokens`; pytania wszystkich żądań partii dzielą forwardy.
 Żądania porzucone przez klienta są pomijane, a ponad `--max-inflight` żądań
-w toku dostaje 529 z `Retry-After: 1` (status TypeSafe dla przeciążenia).
+w toku dostaje 503 lub 529 w TypeSafe z `Retry-After: 1`.
 `--max-large-inflight` / `max_large_inflight` ogranicza pulę rozwiniętych
 promptów powyżej 128 KiB. W serwerze obsługującym media ta sama pula obejmuje
 także body powyżej 2 MiB lub bez Content-Length.
 Domyślnie są to 4 żądania; zwiększenie wymaga pamięci na równoczesne przygotowanie
 i kolejkę. Budżety pojedynczego żądania nadal obowiązują. W pomiarze przepustowości
-limit przyjęcia powinien mieć zapas ponad liczbę klientów; odrzuceń 529 nie wolno
+limit przyjęcia powinien mieć zapas ponad liczbę klientów; odrzuceń 503 i 529 nie wolno
 zaliczać do poprawnych odpowiedzi/s. Osobno porównujemy przepustowość oraz
 czas request→response wraz z oczekiwaniem w kolejce.
 
@@ -811,7 +832,7 @@ wcześniej zajętym listenerze loopback z portem przydzielonym przez system.
 Własny klient HTTP wykonuje fazę sekwencyjną i profil mieszany przy
 zadanej współbieżności; nie symuluje partii przez bezpośrednie `Engine::run`.
 Domyślne workloady są osadzone w binarce (`include_str!` z
-`crates/basal-cli/benchmark-data/v2`); przed ładowaniem modelu komenda
+`crates/basal-cli/benchmark-data/v3`); przed ładowaniem modelu komenda
 porównuje ich SHA-256 ze stałymi z locka profilu i liczniki z manifestem.
 Payloady planuje `Engine::plan_request` raz na unikalne body, przed fazami.
 Właściciel serwera przekazuje sygnał zamknięcia, anuluje klientów i czeka
@@ -928,13 +949,3 @@ zgodności ani wydajności na sprzęcie. Wyniki niżej dotyczą basal-1.5.
   (32 GB) z trzema modelami basal-1.5
   ([pomiar](../reports/metal-m2-max-1.5/README.md),
   [attention](../reports/metal-m2-max-tree/README.md)).
-
-## Warstwa zadań 2.1
-
-`basal-core::tasks` rozwija classify/verify/compress/extract do zwykłych decyzji.
-Plan przechowuje kontekst składania odpowiedzi; extract wykonuje co najwyżej
-jedną zależną kontynuację. `Engine::run_plans` grupuje te kontynuacje na tym
-samym engine, bez ponownego routingu HTTP. Job zachowuje sloty i rezerwację
-repliki przez obie rundy. Plain requests pozostają na dotychczasowej ścieżce.
-Budget sprawdza rozwinięty tekst i gałęzie przed ekspansją. Osobne task_thresholds
-nie są zastępowane kalibracją prymitywów. Szczegóły: [TASKS.md](TASKS.md).

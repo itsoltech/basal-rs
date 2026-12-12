@@ -6,7 +6,7 @@ Output lines {"id", "class", "request"}, shuffled with a fixed seed. Classes and
 
   short-1q     40%  one choice question about a short state (the 44 basal-bench items, 2-10 options, PL and EN)
   short-multi  20%  2-3 questions about a short state (requests_fanout cx-*), sometimes all 14 questions of cx-01
-  features     10%  basal-1.5 types and options (systemone_cases_1.5: multi, act, evidence, facts "auto")
+  features     10%  basal-1.5 types and options (systemone_cases_1.5: multi, act, evidence)
   doc-1k-2k    20%  1-5 questions about a document of ~1k or ~2k tokens (6 distinct documents)
   doc-4k-8k     8%  1-5 questions about a document of ~4k or ~8k tokens (4 distinct documents)
   doc-16k       2%  1-3 questions about a document of ~16k tokens (2 distinct documents)
@@ -63,7 +63,8 @@ def main():
     rng = random.Random(a.seed)
     bench = lines(Path(a.reference) / "bench.jsonl")
     fanout = lines("tools/reference/requests_fanout.jsonl")
-    cases = lines("tools/reference/systemone_cases_1.5.jsonl")
+    # The historical reference also covers facts, removed from the API in 3.0.5.
+    cases = [row for row in lines("tools/reference/systemone_cases_1.5.jsonl") if "facts" not in row["request"]]
     docs = {"doc-1k-2k": [(10, 0), (10, 200), (10, 400), (21, 600), (21, 800), (21, 1000)],
             "doc-4k-8k": [(42, 1200), (42, 1400), (84, 1600), (84, 1800)],
             "doc-16k": [(168, 2000), (168, 2200)]}

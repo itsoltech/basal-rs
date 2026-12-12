@@ -4,47 +4,31 @@ from .client import (
     AsyncBasalClient, BasalClient, BasalError, BasalHTTPError,
     BasalProtocolError, BasalTransportError, BasalResponseTooLargeError,
 )
+from .media import MediaFile, audio, image
+from .questions import (
+    ActAnswer, ActQuestion, AnswerResult, AskIf, ChoiceAnswer, ChoiceQuestion, MultiAnswer, MultiQuestion,
+    NoulAnswer, NoulQuestion, QuestionError, QuestionSet, QuestionSpec, Questions, RankAnswer, RankQuestion,
+    SchemaDecisionResponse, ScoreAnswer, ScoreQuestion, ToolAnswer, ToolQuestion, TypedDecisionResponse,
+    act, choice, multi, noul, rank, score, tool,
+)
 from .types import (
-    Answer, DecisionRequest, DecisionResponse, EvidenceSpan,
-    JsonValue, ModelMetadata, ModelsResponse, Question, Usage,
+    Answer, Calibration, CapabilitiesResponse, CapabilityLimits, ChoiceContext, ConditionValue, Decision,
+    DecisionRequest, DecisionResponse, ErrorAnswer, ErrorMode, EvidenceSpan, JsonScalar, JsonValue, MediaInput, MediaUsage,
+    ModelMetadata, ModelsResponse, MultiObjective, Question, QuestionType, RankCandidate, RankEntry, RankOrder,
+    RequestCapabilities, ToolRanking, Trace, Usage,
 )
 
 __all__ = [
-    "AsyncBasalClient", "BasalClient", "BasalError", "BasalHTTPError",
-    "BasalProtocolError", "BasalTransportError", "BasalResponseTooLargeError", "Answer", "DecisionRequest",
-    "DecisionResponse", "EvidenceSpan", "JsonValue",
-    "ModelMetadata", "ModelsResponse", "Question", "Usage",
-]
-
-from .questions import (
-    ChoiceAnswer, NoulAnswer, ScoreAnswer, MultiAnswer, ActAnswer,
-    ChoiceQuestion, NoulQuestion, ScoreQuestion, MultiQuestion, ActQuestion, QuestionSpec, QuestionSet, TypedDecisionResponse,
-    Questions, SchemaDecisionResponse, AnswerResult,
-    choice, noul, score, multi, act,
-)
-__all__ += [
-    "ChoiceAnswer", "NoulAnswer", "ScoreAnswer", "MultiAnswer", "ActAnswer",
-    "ChoiceQuestion", "NoulQuestion", "ScoreQuestion", "MultiQuestion", "ActQuestion", "QuestionSpec", "QuestionSet", "TypedDecisionResponse",
-    "Questions", "SchemaDecisionResponse", "AnswerResult",
-    "choice", "noul", "score", "multi", "act",
-]
-
-from .media import image, audio
-from .types import Calibration, MediaInput, MediaUsage, MultiObjective, ToolRanking
-from .questions import ToolAnswer, ToolQuestion, tool
-__all__ += ["image", "audio", "Calibration", "MediaInput", "MediaUsage", "MultiObjective", "ToolRanking", "ToolAnswer", "ToolQuestion", "tool"]
-
-from .tasks import (
-    ClassifyAnswer, VerifyAnswer, CompressAnswer, ExtractAnswer,
-    ClaimResult, CompressionUnit, ExtractField,
-    ClassifyQuestion, VerifyQuestion, CompressQuestion, ExtractQuestion,
-    classify, verify, compress, extract,
-)
-__all__ += [
-    "ClassifyAnswer", "VerifyAnswer", "CompressAnswer", "ExtractAnswer",
-    "ClaimResult", "CompressionUnit", "ExtractField",
-    "ClassifyQuestion", "VerifyQuestion", "CompressQuestion", "ExtractQuestion",
-    "classify", "verify", "compress", "extract",
+    "AsyncBasalClient", "BasalClient", "BasalError", "BasalHTTPError", "BasalProtocolError",
+    "BasalTransportError", "BasalResponseTooLargeError", "MediaFile", "audio", "image",
+    "ActAnswer", "ActQuestion", "AnswerResult", "AskIf", "ChoiceAnswer", "ChoiceQuestion", "MultiAnswer",
+    "MultiQuestion", "NoulAnswer", "NoulQuestion", "QuestionError", "QuestionSet", "QuestionSpec", "Questions",
+    "RankAnswer", "RankQuestion", "SchemaDecisionResponse", "ScoreAnswer", "ScoreQuestion", "ToolAnswer",
+    "ToolQuestion", "TypedDecisionResponse", "act", "choice", "multi", "noul", "rank", "score", "tool",
+    "Answer", "Calibration", "CapabilitiesResponse", "CapabilityLimits", "ChoiceContext", "ConditionValue",
+    "Decision", "DecisionRequest", "DecisionResponse", "ErrorAnswer", "ErrorMode", "EvidenceSpan", "JsonScalar", "JsonValue",
+    "MediaInput", "MediaUsage", "ModelMetadata", "ModelsResponse", "MultiObjective", "Question", "QuestionType",
+    "RankCandidate", "RankEntry", "RankOrder", "RequestCapabilities", "ToolRanking", "Trace", "Usage",
 ]
 
 from .batches import (

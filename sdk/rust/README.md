@@ -3,32 +3,167 @@
 Async Rust SDK for the native Basal API (`POST /v1/basal`), using Hyper HTTP/1 with Rustls and the platform certificate verifier.
 No dependency on the inference engine or GPU libraries. Rust 1.95+; a Tokio runtime is required.
 
-This package is versioned independently. Release tag: `sdk-rust-vX.Y.Z`.
-[Changelog](https://github.com/itsoltech/basal-rs/blob/main/sdk/rust/CHANGELOG.md).
+This package is versioned independently with release tags like `sdk-rust-vX.Y.Z`.
 
-SDK 0.7.0 removed API-key configuration; local 0.8.0 restores the optional
-`ClientOptions::api_key` for servers with API keys enabled ([API keys](#api-keys)).
+Version 0.9.0 targets the Basal 3.0.5 native API. Use `choice`, `noul`, `score`,
+`multi`, `act`, `tool` and experimental `rank`. The previous experimental task
+factories and the preprocessing option have been removed. See the
+[changelog](https://github.com/itsoltech/basal-rs/blob/main/sdk/rust/CHANGELOG.md)
+for migration details. Use `..Default::default()` for options and the
+`Question::new` and `DecisionRequest::new` constructors for low-level requests.
 
-Local 0.8.0 adds `DecisionOptions::think: Option<ThinkMode>` (`Off`/`Auto`/`Force`),
-`think_text: Option<bool>` and `early_exit: Option<&str>`. Omitted options stay absent.
-`DecisionRequest.extra` retains raw request access, including explicit `early_exit: null`;
-do not repeat named low-level fields in `extra`. Wire null for `think`/`think_text` is
-invalid. Missing/null early-exit inherits the server default; explicit `off` also requires heads.
+## Basal 3.0.5
 
-Usage adds optional `lane`, raw `truncated` (state/head/tail/dropped token counts,
-`head_share`) and `think_questions`. `branches` is not multiplied by orders;
-`output_tokens` may include generated notes/stop/EOS even on a skipped second prompt.
-Discovery adds optional `layout`, `calibration_warning`, raw `think` (default,
-available, limits, calibration provenance), open-string `early_exit` and `early_exit_default`.
-No defaults are synthesized. Read answer `think`/`meta` from
-`response.raw().answers[id].extra`; each checked answer view also retains `raw`.
-`think` is skipped-context or successful tokens/ms/calibration/no_think/text data;
-its calibration identifier is independent of answer `validated`/`unvalidated`/`text`.
-Nested unknown keys and required typed answer validation remain. New public fields
-in `Usage`, `ModelMetadata` and `DecisionOptions` can break exhaustive struct literals;
-existing constructors/call forms remain, but optional fields do not ensure source compatibility.
-Rust has no stable ABI across crate versions. This local change does not publish a
-package or establish runtime parity for the new fields.
+### Capabilities and ranking
+
+`client.capabilities(None).await?` reads `GET /v1/capabilities` for the default
+model. On a multi-model server use `client.capabilities(Some(name)).await?`.
+Use `question_types`, `options`, `request` and `limits` to check availability
+and constraints before submitting a request. The SDK makes this call only when
+asked. `client.models()` still lists the models.
+
+`rank` and `rank_with_options` accept a list of texts, an array of
+`RankCandidate { key, text, group }`, or an ordered JSON object or array.
+A list item without a key uses its zero-based index as a string. Instructions
+must contain the literal `{candidate}`. The server screens candidates and can
+run a final choice over a shortlist. A prior weight multiplies the screening
+probability, so a score can exceed one. The final choice can change the order.
+
+```rust,no_run
+use basal_client::{rank_with_options, Client, Questions, RankOptions};
+# async fn example(client: &Client) -> Result<(), basal_client::Error> {
+let passages = rank_with_options(
+    "Does {candidate} answer the question?",
+    ["Refunds take five business days.", "Delivery takes two days."],
+    RankOptions { top: Some(2), limit: Some(1), ..Default::default() },
+)?;
+let questions = Questions::new().with("passages", &passages)?;
+let response = client.decide("When will I get my refund?", &questions).await?;
+let result = response.rank("passages")?;
+println!("Top key {} of {} candidates", result.top, result.candidates);
+# Ok(()) }
+```
+
+`RankOptions` supports `label`, `list_title`, `chunk` (0–1000), `top` (0 disables
+the final choice, otherwise at least 2), `choice_instructions`, `choice_context`,
+`order`, `prior` and `limit`. The server determines the maximum candidate count
+across the request, normally 10,000. `ranking` holds entries with `key`, `score`,
+optional `choice` for shortlisted candidates and optional `yes` for the unweighted
+probability. `requests` counts the internal calls. Rank questions cannot carry
+conditions, coverage, error targets or evidence. Use text-only requests for rank.
+
+### Conditional questions and partial answers
+
+```rust,no_run
+use basal_client::{choice, noul_with_options, questions, AnswerResult, Client,
+    DecisionOptions, ErrorMode, EvidenceOptions};
+# async fn example(client: &Client) -> Result<(), basal_client::Error> {
+let topic = choice("What is the topic?", &[("order", "Order"), ("other", "Other")])?;
+let refund = noul_with_options("Is the customer requesting a refund?", EvidenceOptions {
+    coverage: Some(0.9), max_error: Some(0.05),
+    decision_rule: Some("builtin:argmax-v1"), ..Default::default()
+})?.with_criteria(&[("true", "Asks for money back"), ("false", "Other request")])?
+   .ask_if("topic", &["order"])?;
+let questions = questions! { topic: &topic, refund: &refund }?;
+let response = client.decide_with_options("Please refund order 4471.", &questions,
+    DecisionOptions { errors: Some(ErrorMode::PerQuestion), trace: Some(true), ..Default::default() }
+).await?;
+match response.answer("refund")? {
+    AnswerResult::Noul(a) => println!("P(yes) {}, abstain {:?}, set {:?}", a.noul, a.abstain, a.answer_set),
+    AnswerResult::Skipped => println!("Condition unmet"),
+    AnswerResult::Error(e) => println!("Question failed with {}", e.code),
+    _ => return Err(basal_client::Error::InvalidResponse("expected noul")),
+}
+if let Some(trace) = response.trace("refund") {
+    println!("Action {}", trace.action);
+}
+# Ok(()) }
+```
+
+Use `with_criteria` on `noul` or `noul_with_options` to describe either or both sides.
+The server supplies the default wording for each omitted side.
+
+Chain `ask_if` calls for different IDs to require all conditions. Match choice keys,
+noul answers (`yes`/`no` or `true`/`false`) or score levels by key or text.
+`.depends_on(&["topic"])?` declares dependencies without adding previous answers to
+the prompt. The server validates references and cycles. Low-level `Question::ask_if`
+accepts JSON values, including boolean or numeric answers.
+
+`ErrorMode::Request` is the server default. `PerQuestion` allows individual
+validation failures alongside successful answers. Request-level errors still
+produce `Error::Http`. An individual error has `error`, `code` and optionally
+`decision_rules_code`. Inspect `response.usage().errors` and `.skipped` for the
+corresponding question IDs when reported. A missing answer key is a protocol
+violation in a typed response.
+
+Use `response.answer(id)?` with either builder, or the dynamic `Questions` map's
+`response.answers()?`, to handle mixed results. The named `questions!` view
+requires every field to be present and successful. Its `response.answers()?`
+and individual accessors such as `response.noul(id)?` return `Error::Skipped`
+or `Error::Question` for an unavailable required answer. Successful siblings
+remain accessible by key. See [examples/rank.rs](examples/rank.rs).
+
+### Answer sets, abstention and decisions
+
+Set `coverage` and `max_error` in `ChoiceOptions` or in `EvidenceOptions` for noul
+and score. Both values must be strictly between zero and one. The optional
+`answer_set` lists keys in probability order. When a coverage threshold is
+unavailable, the server includes every key and a `coverage_note`. With
+`max_error`, check `abstain` before automating a decision. A missing certificate
+can cause every answer to abstain, with the reason in the answer's `max_error`.
+Omitted fields remain `None`.
+
+For noul and score, `decision_rule` selects a fitted rule or `builtin:argmax-v1`.
+The optional `decision` gives its key, index, probability, method, rule and
+certification alongside the original result. Both rank and decision rules are
+experimental. The server determines availability for the selected model and mode.
+
+`trace: Some(true)` requests a `QuestionTrace` per key, including skips and
+failures. `action` and `reason` explain the decision. The other fields can be
+absent or null. For `chosen`, an explicit null (including a skip) is `Some(Value::Null)`
+and an omitted field is `None`. A sampled answer may also have `answer.raw.review == Some(true)`.
+Use `response.review(id)` for the same marker by key. The native response exposes
+`trace` separately from `answers`.
+
+### Multipart media
+
+```rust,no_run
+use basal_client::{noul, questions, Client, DecisionOptions, MediaFile};
+# async fn example(client: &Client, jpeg: Vec<u8>) -> Result<(), basal_client::Error> {
+let files = [MediaFile::new("image/jpeg", jpeg)?];
+let questions = questions! { receipt: noul("Is this a receipt?")? }?;
+let response = client.decide_with_options("", &questions,
+    DecisionOptions { files: Some(&files), ..Default::default() }
+).await?;
+println!("P(receipt) {}", response.answers()?.receipt.noul);
+# Ok(()) }
+```
+
+The client sends a JSON `request` part and one `media` part per file to
+`POST /v1/basal`. Each file needs an `image/...` or `audio/...` MIME type without
+parameters and at most 20 MiB of caller-provided bytes. Files follow inline media
+in order, up to eight items combined. The client buffers a multipart copy.
+`decide_request_with_files(&request, &files)` accepts low-level requests.
+Without files the body stays JSON. Batch input remains JSONL.
+
+### Raw responses and thinking
+
+In 0.9, each `DecisionResponse.answers` value is an `AnswerOutcome`. Match
+`Answered`, `Skipped` (wire null) or `Error`. For a required successful answer,
+call `.required()?` on the entry returned by `response.raw().answers.get(id)` when present. Low-level
+`Answer.ranking` now distinguishes `Ranking::Tools` and `Ranking::Candidates`.
+
+`DecisionOptions` supports `think` (`ThinkMode::Off`, `Auto`, `Force`), `think_text`
+and `early_exit`. Omitted options stay absent. Use `DecisionRequest.extra`
+for explicit `early_exit: null`. A wire null for `think` or `think_text` is
+invalid. A missing or null early-exit policy inherits the server default.
+Explicit `off` also requires heads.
+
+Usage includes optional `lane`, raw `truncated` and `think_questions`.
+`output_tokens` may include generated notes and stop tokens. Model discovery
+retains optional `layout`, `calibration_warning`, raw `think`, `early_exit` and
+`early_exit_default`. Read `think` and `meta` through each checked answer's
+`raw.extra`. Nested extension fields and thinking calibration identifiers are retained.
 
 ## API keys
 
@@ -183,12 +318,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 For choice/score, set `question.criteria` to an ordered `serde_json::Value` object/array. Question and request
-`extra` maps accept native extension fields (`evidence`, `costs`, `facts` etc.). Do not duplicate explicit fields
+`extra` maps accept native extension fields such as `evidence` and `costs`. Do not duplicate explicit fields
 in `extra`. JSON object order is retained through serde_json's `preserve_order` and indexmap. The `float_roundtrip`
 feature preserves binary64 values when parsing wire probabilities. The SDK also enables
 `arbitrary_precision` to retain numeric representations in raw JSON.
 Add `serde_json` directly (`cargo add serde_json --features preserve_order`) to construct structured JSON
 with its `json!` macro.
+
+For scalar keys such as `criteria: [10, 20]`, use `client.decide_request(&request)`.
+The raw `Answer` fields `choice`, `answer`, `action` and `refused` preserve strings, numbers,
+booleans and null as `Option<serde_json::Value>`. A selected null is `Some(Value::Null)`.
+A missing field is `None`. Match `answer_set` and `selected` on `AnswerKeys::Text` for string
+lists (including empty lists) or `AnswerKeys::Scalars` for lists containing other scalars.
+The keys in `probabilities` and `expected_costs` are always strings.
 
 `models()` reads `/v1/models`. Use `Client::with_options(ClientOptions { ... })`
 for an API key, a different timeout or response limit. The timeout (default 120 seconds) includes response-body reading.
@@ -203,7 +345,8 @@ oversized responses return `Error::ResponseTooLarge`, deadlines return `Error::T
 
 `Error::Http` provides `status`, `body` and raw `retry_after`. `Error::Transport`, `Error::Encode` and
 `Error::Protocol` preserve their causes. No automatic retries or redirects. Responses deserialize into
-native DTOs; extra JSON fields are retained. HTTP 422 and overload 529 remain distinct.
+native DTOs with extra JSON fields retained. Native overload returns HTTP 503 with
+`body["code"] == "OVERLOADED"` and a `Retry-After` header. Other errors can also return 503.
 `Display` and `Debug` omit HTTP bodies and nested transport details; access them explicitly when needed.
 
 Native choice/score accepts 2–255 options for format-2 models (older model limits are checked by the server); multi uses independent probabilities and `set_confidence`.
@@ -211,14 +354,14 @@ Evidence offsets count Unicode characters, not UTF-8 bytes. The SDK does not exe
 
 Factories return distinct `QuestionSpec<...>` types. Default factories take only their required
 arguments; `choice_with_options`, `noul_with_options`, `score_with_options`, `multi_with_options`,
-`act_with_options` accept type-specific options.
+`act_with_options`, `tool_with_options` and `rank_with_options` accept type-specific options.
 
 Starting with **0.2.0**, `questions!` infers the answer kind for each named field. Field names become
 request keys. A definition or its clone can appear under several keys; each field reads its own
 answer. Expressions are evaluated once. `response.answers()?` returns borrowed views with required
 fields, so `answers.department.choice` is `&str` and `answers.urgent.noul` is `f64`, without optional
-fields or casts. Choice keys remain strings in Rust; the SDK validates them against the requested
-criteria at runtime. `?` propagates a validation error, rather than unwrapping a nullable field.
+fields or casts. The typed builders use text keys and validate the returned choice against the
+requested criteria. `?` propagates a validation error.
 
 For keys loaded dynamically, use the ordered map builder:
 
@@ -233,9 +376,9 @@ println!("{}", response.choice("second_department")?.choice);
 
 Import `basal_client::Questions` for this variant. `response.answer("department")?` returns the
 `AnswerResult` enum; match its variants for heterogeneous dynamic keys. The `choice`, `noul`,
-`score`, `multi` and `act` accessors return checked views by key and reject a different answer kind.
-`response.answers()?` on a dynamic map returns an ordered map of these enum variants. Unknown keys
-are errors, including extra answers that were not requested. Duplicate request keys are rejected.
+`score`, `multi`, `act`, `tool` and `rank` accessors return checked views by key and reject a different answer kind.
+`response.answers()?` on a dynamic map returns an ordered map of these enum variants. The typed accessors
+reject keys absent from the request. Duplicate request keys are rejected.
 
 **Migrating from 0.1.0:** replace `response.answer(&question)?` with the named fields from
 `questions!`, or a keyed accessor such as `response.choice("department")?`. Question object identity
@@ -243,7 +386,7 @@ no longer determines which answer is returned. This is a breaking API change; ot
 versions are independent.
 
 Views borrow the response without copying probability maps. Use `decide_with_options` for
-model/facts, `response.raw()` for native DTOs, and `decide_request(&request)` for the full raw request
+model and request options, `response.raw()` for native DTOs, and `decide_request(&request)` for the full raw request
 (Rust has no method overloading).
 
 
@@ -259,8 +402,10 @@ choices (`answer_directly`, `ask_user`, `none`), ranking, multi selection and
 certified deferral. The SDK returns the decision; it never executes tools.
 
 Multi selection supports `threshold`, `exact`, `iou` and `f1`, count limits,
-`exclusive`, `fallback` and `fallback_threshold`. `threshold` is optional in
-results because objective-based responses instead contain `objective` and
+`exclusive`, `fallback` and `fallback_threshold`. The minimum counts labels
+selectable together, excluding exclusive and fallback labels. Under the threshold
+objective the minimum takes precedence if it exceeds the maximum.
+`threshold` is optional in results because objective-based responses instead contain `objective` and
 `expected_score`; constraint diagnostics remain available. Single tool selection
 can be null on certified deferral, while multi mode returns a tool list.
 
@@ -276,7 +421,6 @@ soft tokens and detail. Discovery exposes `prompt_format`, `orders`, enabled
 media and calibration temperatures. Model names remain strings: use exact names
 from model discovery, not a hardcoded model enumeration. Keep old models and
 raw JSON access available. The server validates each model’s capabilities.
-Basal 2.1 task helpers are described below.
 
 ```rust,no_run
 use basal_client::{tool_with_options, ToolOptions, ToolExtra, DecisionOptions, Language, MediaInput, questions};
@@ -300,11 +444,3 @@ Tool descriptions are normalized by the server. Omit `description_chars`
 use `0` to disable truncation. Descriptions longer than a positive cap are
 shortened at a word boundary where possible, with an ellipsis appended. The SDK forwards this option
 without changing the supplied tool definitions.
-
-## Experimental Basal 2.1 tasks
-
-Typed classify, verify, compress and extract factories preserve nullable task automation,
-Unicode code point offsets and nested JSON extraction values. Task answers do not share
-the primitive probabilities field. See [task semantics](../../docs/TASKS.md) and
-[SDK examples](../../docs/SDK.md#zadania-basal-21). These source changes require a server
-with the experimental task layer; installing an SDK does not update the inference server.

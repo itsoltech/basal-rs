@@ -18,6 +18,8 @@ use serde_json::{json, Value};
 
 use crate::{GateOwners, Lineage, OnStage, Precision, Readout, StageGates};
 
+#[cfg(feature = "cuda")]
+mod fp8;
 mod moe;
 mod packed;
 mod varloop;
@@ -218,6 +220,8 @@ impl GemmaBackend {
             "host layers require a two-way Gemma model and cannot exceed its layer count"
         );
         let packed = packed::PackedWeights::open(dir, cfg)?;
+        #[cfg(feature = "cuda")]
+        let fp8_layers = fp8::layers(cfg, &dev, two_way.is_some(), precision, host_layers, packed.as_ref())?;
         let varloop = if cfg.text_only {
             Some(varloop::VarLoop::load(dir, cfg, precision.compute(), &dev)?)
         } else {
@@ -311,7 +315,13 @@ impl GemmaBackend {
                         return Ok(matrix);
                     }
                 }
-                Ok(packed::Matrix::dense(get(name, shape)?))
+                let weight = get(name, shape)?;
+                #[cfg(feature = "cuda")]
+                if fp8_layers.contains(&i) {
+                    let weight = fp8::Weight::new(&weight).with_context(|| format!("quantizing {prefix}.{name}"))?;
+                    return Ok(packed::Matrix::Fp8(Box::new(weight)));
+                }
+                Ok(packed::Matrix::dense(weight))
             };
             let qd = c.heads.checked_mul(c.head_dim).context("query dimension overflow")?;
             let kvd = c.kv_heads.checked_mul(c.head_dim).context("KV dimension overflow")?;
@@ -420,6 +430,11 @@ impl GemmaBackend {
             },
         };
         drop(buffer);
+        #[cfg(feature = "cuda")]
+        if !fp8_layers.is_empty() {
+            // Publish the immutable FP8 buffers only after all quantization kernels have completed.
+            dev.synchronize()?;
+        }
         Ok(Self {
             weights: Arc::new(OnStage::new(&dev, true, &lineage.health, weights)),
             following: Vec::new(),
@@ -615,8 +630,16 @@ impl GemmaBackend {
         Ok(x.broadcast_mul(&scale)?)
     }
 
-    fn project(&self, x: &Tensor, weight: &packed::Matrix, adapter: Option<&varloop::Lora>) -> Result<Tensor> {
-        let base = {
+    fn project(
+        &self,
+        x: &Tensor,
+        weight: &packed::Matrix,
+        adapter: Option<&varloop::Lora>,
+        shared: Option<&mut packed::SharedInput>,
+    ) -> Result<Tensor> {
+        let base = if let Some(output) = weight.quantized_gemm(x, shared)? {
+            output
+        } else {
             let w = weight.materialize()?;
             if w.device().is_cpu() {
                 self.linear(x, &w.to_device(&self.dev)?)?
@@ -639,10 +662,15 @@ impl GemmaBackend {
     }
 
     fn mlp(&self, input: &Tensor, layer: &Layer, adapters: Option<&varloop::Adapters>) -> Result<Tensor> {
-        let gate = self.project(input, &layer.gate, adapters.map(|a| &a.gate))?;
-        let up = self.project(input, &layer.up, adapters.map(|a| &a.up))?;
-        let down = adapters.map(|a| &a.down);
-        self.project(&self.gelu_mul(&gate, &up)?, &layer.down, down)
+        let (gate, up) = {
+            let mut shared = packed::SharedInput::default();
+            let gate = self.project(input, &layer.gate, adapters.map(|a| &a.gate), Some(&mut shared))?;
+            let up = self.project(input, &layer.up, adapters.map(|a| &a.up), Some(&mut shared))?;
+            (gate, up)
+        };
+        let hidden = self.gelu_mul(&gate, &up)?;
+        drop((gate, up));
+        self.project(&hidden, &layer.down, adapters.map(|a| &a.down), None)
     }
 
     fn gelu_mul(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
@@ -694,7 +722,7 @@ impl GemmaBackend {
                         .into_iter()
                         .chain([&layer.k, &layer.v].into_iter().filter_map(Option::as_ref))
                     {
-                        if let Ok(shape) = weight.dims2() {
+                        if let Some(shape) = weight.gemm_table_shape() {
                             shapes.insert(shape);
                         }
                     }
@@ -1206,7 +1234,11 @@ impl GemmaBackend {
                     [input.clone(), input.clone(), input]
                 }
             };
-            let query = self.project(&q, &l.q, adapters.map(|a| &a.q))?.reshape((batch, n, c.heads, c.head_dim))?;
+            // VarLoop feedback mixes Q, K and V independently. Only the plain pass has a common input.
+            let mut shared = (feedback.is_none() && !c.shared_kv).then(packed::SharedInput::default);
+            let query = self
+                .project(&q, &l.q, adapters.map(|a| &a.q), shared.as_mut())?
+                .reshape((batch, n, c.heads, c.head_dim))?;
             let query = self.rotate(
                 &self.decoder_norm(&query, Some(&l.q_norm), self.cfg.rms_eps)?,
                 c,
@@ -1218,12 +1250,16 @@ impl GemmaBackend {
                 active[c.kv_source].as_ref().context("Gemma KV producer not run")?.clone()
             } else {
                 let key = self
-                    .project(&k, l.k.as_ref().context("Gemma key weight")?, adapters.map(|a| &a.k))?
+                    .project(&k, l.k.as_ref().context("Gemma key weight")?, adapters.map(|a| &a.k), shared.as_mut())?
                     .reshape((batch, n, c.kv_heads, c.head_dim))?;
                 let value = match &l.v {
-                    Some(w) => self.project(&v, w, adapters.and_then(|a| a.v.as_ref()))?.reshape(key.shape())?,
+                    Some(w) => self
+                        .project(&v, w, adapters.and_then(|a| a.v.as_ref()), shared.as_mut())?
+                        .reshape(key.shape())?,
                     None => key.clone(),
                 };
+                #[cfg(feature = "cuda")]
+                drop(shared);
                 let key = self.rotate(
                     &self.decoder_norm(&key, l.k_norm.as_ref(), self.cfg.rms_eps)?,
                     c,
@@ -1250,7 +1286,7 @@ impl GemmaBackend {
             };
             let mask = AttentionMask { positions, ..mask };
             let attended = self.attention(&query, &kv, c, offset, &mask, &l.head_map)?;
-            let attn = self.project(&attended, &l.o, adapters.map(|a| &a.o))?;
+            let attn = self.project(&attended, &l.o, adapters.map(|a| &a.o), None)?;
             x = (x + self.decoder_norm(&attn, Some(&l.post_attn_norm), self.cfg.rms_eps)?)?;
             let ff = match feedback {
                 Some(f) => f.feedforward(&x)?,
@@ -1883,6 +1919,31 @@ impl Backend for GemmaBackend {
         }
         if self.optimized && self.two_way.is_some() && !self.cfg.text_only {
             description["gemm"] = json!("invariant table when covered, otherwise batched cuBLAS");
+        }
+        #[cfg(feature = "cuda")]
+        if self.weights.get().layers.iter().any(|l| matches!(l.q, packed::Matrix::Fp8(_))) {
+            description["gemma_fp8"] = json!("row");
+            description["gemm"] = json!("native E4M3 MMA for dense row FP8 projections");
+        }
+        #[cfg(feature = "cuda")]
+        {
+            // Every U1 layer keeps attention on CUDA. Its three MLP projections move together.
+            let mut fused = false;
+            let mut host_mlp = Vec::new();
+            for (i, layer) in self.range.clone().zip(&self.weights.get().layers) {
+                if let packed::Matrix::U1 { fused: mode, .. } = &layer.q {
+                    fused |= mode.is_some();
+                    if matches!(&layer.gate, packed::Matrix::Dense(w) if w.device().is_cpu()) {
+                        host_mlp.push(i);
+                    }
+                }
+            }
+            if fused {
+                description["u1_gemm"] = json!("fused");
+            }
+            if !host_mlp.is_empty() {
+                description["u1_host_mlp_layers"] = json!(host_mlp);
+            }
         }
         if let Some(vl) = &self.weights.get().varloop {
             description["architecture"] = json!(if self.cfg.unified { "gemma4_unified_text" } else { "gemma4_text" });

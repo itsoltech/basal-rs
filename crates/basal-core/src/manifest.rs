@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use crate::calibration::{CalibrationProvenance, CalibrationSource, ServedIdentity};
+use crate::calibration::{CalibrationProvenance, CalibrationSource, ServedIdentity, VarLoopPoint};
 use crate::prompt::{ChatStyle, Lang, OptionOrders, PromptFormat, PromptLayout, CHAT_TEMPLATE, LETTERS, PREFILL};
 use crate::request::QType;
 
@@ -92,17 +92,21 @@ pub struct ModelManifest {
     pub two_way: Option<TwoWay>,
     pub temperatures: HashMap<QType, f64>,
     /// CALIBRATION.json `thresholds` (certified confidence per target error, keyed by Python `str()` of the target).
-    pub thresholds: serde_json::Map<String, Value>,
-    /// Certified confidence thresholds fitted for each experimental task, independent of primitive thresholds.
-    pub task_thresholds: serde_json::Map<String, Value>,
+    pub thresholds: Map<String, Value>,
+    /// CALIBRATION.json conformal.levels, keyed like thresholds. Unvalidated calibrations supply neither.
+    pub(crate) conformal_levels: Map<String, Value>,
+    pub(crate) rules: Option<std::sync::Arc<crate::rules::RuleFile>>,
     pub bos_token: String,
     pub prompt_format: PromptFormat,
     pub layout: PromptLayout,
     pub calibration_provenance: CalibrationProvenance,
+    pub varloop: Option<VarLoopPoint>,
+    /// Identity of the resolved numerical plan, set by the application when loading a backend.
+    pub execution_plan_sha256: Option<String>,
     pub orders: OptionOrders,
     pub temperature_buckets: HashMap<QType, Vec<TemperatureBucket>>,
     /// Calibration fallback rules keyed by upstream label_set_id.
-    pub multi_calibration: serde_json::Map<String, Value>,
+    pub multi_calibration: Map<String, Value>,
     /// Why temperatures are usable but certificates and fitted fallbacks were discarded.
     pub calibration_unvalidated: Option<String>,
     calibration_prompt: PromptFormat,
@@ -122,6 +126,12 @@ pub struct ModelLoadOptions<'a> {
     pub layout: Option<PromptLayout>,
     pub calibration: CalibrationSource<'a>,
     pub strict_calibration: bool,
+    /// Select the FP8 temperature file for dense Cortex as well as Edge.
+    pub row_fp8: bool,
+    /// Fused U1 projections require thresholds fitted with the same arithmetic.
+    pub fused_u1: bool,
+    /// Number of leading Gemma layers with MLP or expert weights on the host.
+    pub gemma_host_layers: usize,
     /// When unavailable here, the application must call `calibration_provenance.check_identity` later.
     pub served_identity: Option<ServedIdentity<'a>>,
 }
@@ -129,6 +139,63 @@ pub struct ModelLoadOptions<'a> {
 pub(crate) fn read_json(path: &Path) -> Result<Value> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// serde_json::Value overwrites repeated object keys. Check them before interpreting calibration and rules
+/// files, including arbitrary metadata nested in arrays. Leave decoding of arbitrary-precision numbers to Value.
+pub(crate) fn read_distinct(bytes: &[u8]) -> Result<Value> {
+    use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+
+    struct Distinct;
+    impl<'de> Deserialize<'de> for Distinct {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_any(Distinct)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Distinct {
+        type Value = Self;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("JSON with unique object keys")
+        }
+        fn visit_unit<E>(self) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+            Ok(self)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+            while seq.next_element::<Self>()?.is_some() {}
+            Ok(self)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+            let mut keys = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if keys.contains(&key) {
+                    return Err(A::Error::custom(format!("duplicate key {key:?}")));
+                }
+                keys.insert(key);
+                map.next_value::<Self>()?;
+            }
+            Ok(self)
+        }
+    }
+
+    serde_json::from_slice::<Distinct>(bytes)?;
+    Ok(serde_json::from_slice(bytes)?)
 }
 
 fn usize_of(cfg: &Value, key: &str) -> Result<usize> {
@@ -199,6 +266,8 @@ pub fn parse_config(cfg: &Value) -> Result<LlamaConfig> {
     Ok(c)
 }
 
+const PLAIN_TYPES: [QType; 3] = [QType::Choice, QType::Noul, QType::Score];
+
 impl ModelManifest {
     pub fn load(dir: &Path) -> Result<Self> {
         Self::load_with_orders(dir, None)
@@ -210,6 +279,29 @@ impl ModelManifest {
     }
 
     pub fn load_with_options(dir: &Path, options: ModelLoadOptions<'_>) -> Result<Self> {
+        Self::load_readout(dir, options, false)
+    }
+
+    /// The separately pinned thinking checkpoint uses a dedicated calibration and canonical order-one readout.
+    /// No calibration from the base model is inherited if the P2 file is missing.
+    pub fn load_thinking(dir: &Path, calibration: CalibrationSource<'_>) -> Result<Self> {
+        let path =
+            dir.parent().context("missing base directory of thinking checkpoint")?.join("CALIBRATION.think.json");
+        let calibration = match calibration {
+            CalibrationSource::Automatic if path.try_exists()? => CalibrationSource::File(&path),
+            CalibrationSource::Automatic => CalibrationSource::Off,
+            source => source,
+        };
+        let options = ModelLoadOptions {
+            orders: Some("1"),
+            layout: Some(PromptLayout::Canonical),
+            calibration,
+            ..Default::default()
+        };
+        Self::load_readout(dir, options, true)
+    }
+
+    fn load_readout(dir: &Path, options: ModelLoadOptions<'_>, thinking: bool) -> Result<Self> {
         let cfg = read_json(&dir.join("config.json"))?;
         let config = crate::architecture::Architecture::parse(&cfg)?;
         let mut chat_style = match &config {
@@ -332,23 +424,51 @@ impl ModelManifest {
             );
         }
         let name = basal.get("name").and_then(Value::as_str).context("basal.json: name")?;
-        if name.starts_with("basal-cortex-") {
+        let cortex = name.starts_with("basal-cortex-");
+        if cortex {
             ensure!(
                 two_way.is_some() && dir.join("varloop.json").is_file(),
                 "Cortex requires two_way and varloop.json"
             );
-            if name.ends_with("-edge") || name.ends_with("-compact") {
-                let gauge = read_json(&dir.join("u1a16_gauge_meta.json"))?;
-                ensure!(gauge["name"] == name, "U1 metadata does not match the Cortex checkpoint");
-            }
         }
-        let profile = if two_way.is_some() && !matches!(options.calibration, CalibrationSource::Off) {
-            Some(crate::calibration::TwoWayProfile::load(dir, name, &cfg)?)
+        let required = cortex && (name.ends_with("-edge") || name.ends_with("-compact"));
+        let gauge_path = dir.join("u1a16_gauge_meta.json");
+        let gauge = if required || (two_way.is_some() && gauge_path.try_exists()?) {
+            let value = read_json(&gauge_path)?;
+            ensure!(!required || value["name"] == name, "U1 metadata does not match the Cortex checkpoint");
+            Some(value)
         } else {
             None
         };
-        let (calibration, calibration_provenance, calibration_unvalidated) =
-            crate::calibration::load(dir, options, layout, orders, profile.as_ref())?;
+        if options.row_fp8 {
+            ensure!(
+                cortex && gauge.as_ref().is_none_or(|v| v["physical_compact"] != true),
+                "row FP8 requires Cortex without physical Compact"
+            );
+        }
+        ensure!(!options.fused_u1 || (cortex && gauge.is_some()), "fused U1 requires Edge or Compact");
+        let profile = if thinking {
+            crate::calibration::Profile::thinking(name)
+        } else {
+            let model = options.served_identity.map_or(name, |identity| identity.model);
+            let llama_graph = two_way.is_some() && chat_style == ChatStyle::Llama;
+            let u1_host_mlp_layers = match (&gauge, &config) {
+                // MoE offloads the experts only. Its shared U1 MLP stays on CUDA.
+                (Some(gauge), crate::architecture::Architecture::Gemma4(cfg))
+                    if options.gemma_host_layers > 0 && cfg.moe.is_none() =>
+                {
+                    use serde::Deserialize;
+                    let mut layers = Vec::<usize>::deserialize(&gauge["u1_layers"])
+                        .context("u1a16_gauge_meta.json: invalid u1_layers")?;
+                    layers.retain(|&i| i < options.gemma_host_layers);
+                    layers
+                }
+                _ => Vec::new(),
+            };
+            crate::calibration::Profile::new(dir, model, llama_graph, options, gauge.as_ref(), &u1_host_mlp_layers)?
+        };
+        let (mut calibration, calibration_provenance, calibration_unvalidated) =
+            crate::calibration::load(dir, options, layout, orders, &profile)?;
         let calibration_prompt = match calibration.get("prompt") {
             None => prompt_format,
             Some(v) => PromptFormat::parse(v.as_u64().context("CALIBRATION.json: prompt must be an integer")?)?,
@@ -357,19 +477,20 @@ impl ModelManifest {
         let mut temperatures = HashMap::new();
         let mut temperature_buckets = HashMap::new();
         let temperature = |v: &Value| -> Result<f64> {
-            let t = v.as_f64().context("calibration temperature must be a number")?;
+            let t = crate::calibration::number(v).context("calibration temperature must be a number")?;
             ensure!(t.is_finite() && t > 0.0, "calibration temperature must be positive and finite");
             Ok(t)
         };
-        if let Some(value) = calibration.get("temperature_per_prim") {
+        if let Some(value) = calibration.get("temperature_per_prim").filter(|v| !v.is_null()) {
             for (k, v) in value.as_object().context("temperature_per_prim must be an object")? {
-                let kind = QType::parse(k).with_context(|| format!("calibration: unknown type {k}"))?;
-                temperatures.insert(kind, temperature(v)?);
+                if let Some(kind) = QType::parse(k) {
+                    temperatures.insert(kind, temperature(v).with_context(|| format!("temperature_per_prim.{k}"))?);
+                }
             }
         }
-        if let Some(value) = calibration.get("temperature_per_bucket") {
+        if let Some(value) = calibration.get("temperature_per_bucket").filter(|v| !v.is_null()) {
             for (k, buckets) in value.as_object().context("temperature_per_bucket must be an object")? {
-                let kind = QType::parse(k).with_context(|| format!("calibration: unknown type {k}"))?;
+                let kind = QType::parse(k);
                 let mut parsed = Vec::new();
                 for (key, v) in buckets.as_object().context("calibration buckets must be an object")? {
                     let (lo, hi) = key.split_once('-').with_context(|| format!("bad calibration bucket {key:?}"))?;
@@ -379,30 +500,21 @@ impl ModelManifest {
                     );
                     let (lo, hi) = (lo.parse::<usize>()?, hi.parse::<usize>()?);
                     ensure!(lo <= hi, "bad calibration bucket {key:?}");
-                    parsed.push(TemperatureBucket { lo, hi, temperature: temperature(v)? });
+                    if kind.is_some() {
+                        parsed.push(TemperatureBucket {
+                            lo,
+                            hi,
+                            temperature: temperature(v).with_context(|| format!("temperature_per_bucket.{k}.{key}"))?,
+                        });
+                    }
                 }
-                temperature_buckets.insert(kind, parsed);
+                if let Some(kind) = kind {
+                    temperature_buckets.insert(kind, parsed);
+                }
             }
         }
-        let map = |key| -> Result<serde_json::Map<String, Value>> {
-            match calibration.get(key) {
-                None => Ok(Default::default()),
-                Some(v) => Ok(v.as_object().with_context(|| format!("calibration {key} must be an object"))?.clone()),
-            }
-        };
-        let thresholds = if calibration_unvalidated.is_none() { map("thresholds")? } else { Default::default() };
-        let task_thresholds =
-            if calibration_unvalidated.is_none() { map("task_thresholds")? } else { Default::default() };
-        for (task, rates) in &task_thresholds {
-            let rates = rates.as_object().with_context(|| format!("task_thresholds.{task} must be an object"))?;
-            for (rate, value) in rates {
-                let risk: f64 = rate.parse().with_context(|| format!("invalid task error rate {rate:?}"))?;
-                ensure!(risk.is_finite() && risk > 0.0 && risk < 1.0, "task error rate must be in (0, 1)");
-                let threshold = value.as_f64().context("task threshold must be a number")?;
-                ensure!(threshold.is_finite() && (0.0..=1.0).contains(&threshold), "task threshold must be in [0, 1]");
-            }
-        }
-        let multi_calibration = if calibration_unvalidated.is_none() { map("multi")? } else { Default::default() };
+        let limits = crate::calibration::Limits::take(&mut calibration).context("invalid calibration limits")?;
+        let limits = if calibration_unvalidated.is_none() { limits } else { Default::default() };
         Ok(Self {
             dir: dir.to_path_buf(),
             name: name.to_string(),
@@ -411,18 +523,39 @@ impl ModelManifest {
             chat_style,
             two_way,
             temperatures,
-            thresholds,
-            task_thresholds,
+            thresholds: limits.thresholds,
+            conformal_levels: limits.levels,
+            rules: None,
             bos_token,
             prompt_format,
             layout,
             calibration_provenance,
+            varloop: profile.varloop,
+            execution_plan_sha256: None,
             orders,
             temperature_buckets,
-            multi_calibration,
+            multi_calibration: limits.multi,
             calibration_unvalidated,
             calibration_prompt,
         })
+    }
+
+    /// Compare the projection mode used to validate thresholds with the backend's effective mode.
+    pub fn matches_projection_mode(&self, execution: &Value) -> bool {
+        let native = self.varloop.as_ref().map(|point| &point.options["basal_rs"]);
+        native.is_some_and(|mode| mode["row_fp8"] == true) == (execution["gemma_fp8"] == "row")
+            && native.is_some_and(|mode| mode["fused_u1"] == true) == (execution["u1_gemm"] == "fused")
+            && native.and_then(|mode| mode.get("u1_host_mlp_layers")) == execution.get("u1_host_mlp_layers")
+    }
+
+    /// Read and cache the current native checkpoint's identity. Call during startup, before serving requests.
+    pub fn model_content_id(&self) -> Result<Option<String>> {
+        self.calibration_provenance.model_content_id(&self.dir)
+    }
+
+    /// Full checkpoint identity for on-disk caches. Calibration uses the upstream 16-digit prefix.
+    pub fn model_content_sha256(&self) -> Result<Option<String>> {
+        self.calibration_provenance.model_content_sha256(&self.dir)
     }
 
     pub fn temperature(&self, t: QType) -> f64 {
@@ -436,18 +569,64 @@ impl ModelManifest {
             .map_or_else(|| self.temperature(t), |b| b.temperature)
     }
 
+    /// A different execution profile can retain temperatures but must not reuse fitted limits.
+    pub fn invalidate_limits(&mut self, reason: &str) {
+        self.thresholds.clear();
+        self.conformal_levels.clear();
+        self.multi_calibration.clear();
+        self.calibration_unvalidated.get_or_insert_with(|| reason.to_owned());
+    }
+
     pub fn has_calibration(&self) -> bool {
         !self.temperatures.is_empty() || !self.temperature_buckets.is_empty()
     }
 
     /// Format-1 files predating per-type certificates retain their pooled certificate; format 2 never does.
     pub fn certified(&self, target: &str, kind: QType) -> Option<f64> {
-        let entry = self.thresholds.get(target)?;
+        let entry = self
+            .thresholds
+            .get(target)
+            .or_else(|| self.thresholds.get(&crate::pyjson::float_repr(target.trim().parse().ok()?)))?;
         let value = if entry.get("per_type").is_none() && self.calibration_prompt == PromptFormat::One {
             entry.get("confidence")
         } else {
-            entry.pointer(&format!("/per_type/{}/confidence", kind.as_str()))
+            entry["per_type"][kind.as_str()].get("confidence")
         };
         value.and_then(Value::as_f64).filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
     }
+
+    /// Certified confidence by target and primitive. Omit targets without a single certificate.
+    pub fn certified_table(&self) -> Value {
+        let mut table = Map::new();
+        for key in self.thresholds.keys() {
+            let mut row = Map::new();
+            for kind in PLAIN_TYPES {
+                if let Some(t) = self.certified(key, kind) {
+                    row.insert(kind.as_str().into(), t.into());
+                }
+            }
+            if !row.is_empty() {
+                table.insert(key.clone(), Value::Object(row));
+            }
+        }
+        Value::Object(table)
+    }
+
+    pub fn max_error_targets(&self) -> Vec<f64> {
+        sorted_levels(
+            self.thresholds
+                .keys()
+                .filter(|key| PLAIN_TYPES.into_iter().any(|kind| self.certified(key, kind).is_some())),
+        )
+    }
+
+    pub fn coverage_levels(&self) -> Vec<f64> {
+        sorted_levels(self.conformal_levels.keys())
+    }
+}
+
+fn sorted_levels<'a>(keys: impl Iterator<Item = &'a String>) -> Vec<f64> {
+    let mut levels: Vec<_> = keys.filter_map(|k| k.parse().ok()).collect();
+    levels.sort_by(f64::total_cmp);
+    levels
 }

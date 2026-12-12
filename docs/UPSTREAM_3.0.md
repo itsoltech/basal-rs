@@ -20,10 +20,37 @@ basal serve --model cortex-1.0-expert-edge --gemma-host-layers 10
 ```
 
 Każde polecenie uruchamia osobny serwer. Można też wskazać katalog checkpointu
-z kompletem oryginalnych plików. Warianty dystrybucyjne GGUF, MLX i ModelOpt FP8
-wymagają osobnych czytników i nie należą do obsługiwanych formatów. Zakres portu obejmuje
-decyzje modelu, bez dodatkowego serwera czatu upstreamu, opcjonalnych kontrolerów
-V6/V7 i ręcznego wymuszania przebiegów VarLoop.
+z kompletem oryginalnych plików.
+
+## Zakres zgodności z 3.0.5
+
+Natywny serwer Rust działa samodzielnie. Narzędzia korzystające z Pythona
+uruchamia się oddzielnie. Wymagają ustawienia `BASAL_PYTHON` i zainstalowania
+`basal-engine` oraz `basal-sdk` w wersji 3.0.5. [Instrukcja instalacji i lista
+20 poleceń](TOOLS.md) opisuje również wymagania sprzętowe i dodatkowe pakiety.
+
+| Funkcja | Wykonanie |
+|---|---|
+| Pytania i odpowiedzi | Rust obsługuje `choice`, `noul`, `score`, `multi`, `act`, `tool`, `rank`, zależności, pomijanie, błędy pojedynczych pytań i `trace`. Zobacz [API](SYSTEM_ONE.md#v1basal), [migrację](TASKS.md) i [cztery SDK](SDK.md). |
+| Kalibracja i reguły | Rust stosuje `coverage`, `max_error`, zbiory odpowiedzi, abstencję i reguły decyzji. [Log i dobór próby](REVIEW.md) obsługuje serwer. `calibrate`, `fit-decisions` i `feedback` wykonuje Python. |
+| HTTP i media | Rust udostępnia `/v1/capabilities`, multipart, cache odpowiedzi z TTL i [klasyfikację czatu](CHAT.md). Może też przekazywać czat do osobnego serwera. Zarządzanie procesem vLLM zapewnia `serve-upstream`. |
+| Ponowny odczyt i routing | Rust wykonuje warunkowy drugi odczyt tekstu i obrazów. `basal router` uruchamia w Pythonie kaskady, eskalację, łączenie odpowiedzi i model zapasowy. |
+| Obliczenia i pamięć | Rust udostępnia [FP8 row](FP8.md), [U1 W4A16](U1.md) i [cache stanu Llama](STATE_CACHE.md). Wybór dodatkowych trybów VarLoop, LoopCD, V6/V7, `dual`, `prefix_bidir` i izolacji opcji wymaga zgodnego modelu oraz `serve-upstream`. |
+| Nawigacja | [MCP w Rust](MCP.md) obsługuje `navigate` i `read_page` przez HTTP i stdio. Budowanie drzewa i czytanie PDF przez `basal navigate` wymaga Pythona. |
+| Trening i narzędzia | Trening LoRA, adaptery, interpolację, eksport GGUF, `selfcheck`, `agree` i `viz` wykonują oryginalne narzędzia Pythona. Natywny czytnik wag Rust nie przyjmuje dystrybucji GGUF, MLX ani ModelOpt FP8. |
+
+`basal serve --model 2.0-mini --reread 0.9` włącza drugi odczyt dla
+mało pewnych decyzji w modelu przyczynowym formatu 2. Domyślne
+`--reread-combine mean` łączy rozkłady obu odczytów przed kalibracją.
+`second` zachowuje tylko drugi. `--reread-max-tokens` ogranicza drugi
+prompt do 2048 tokenów domyślnie. Z procesorem obrazu i `--media` można
+ustawić `--reread-image` na 70, 140, 280, 560 lub 1120 tokenów.
+Ponowny odczyt wyklucza modele dwukierunkowe i obsługę Batch.
+
+`rank` działa w trybie online. Łączny limit to domyślnie 10 000 kandydatów
+na żądanie. Po rozwinięciu promptów obowiązuje także budżet 32 MiB liczony
+dla dwóch możliwych kolejności. Przy `chunk: 0` może on wymusić inny podział
+kandydatów niż u serwera Python. Zasady pracy w tle opisuje [Batch](BATCHES.md).
 
 ## Odczyt i kalibracja
 
@@ -75,8 +102,9 @@ Edge wymaga dostarczonego cache `u1_a16_cache_*.safetensors` oraz metadanych
 `u1a16_gauge_meta.json`. Czytnik kontroluje układ i opublikowany identyfikator
 cache. Nie regeneruje cache ani nie wylicza ponownie identyfikatora ze zmienionych
 wag. Ultra Compact zawiera spakowane tensory w shardach. Projekcje U1 na CUDA
-zajmują 4,5 bitu na wagę. Przed mnożeniem kernel odtwarza pojedynczą macierz
-w precyzji obliczeń. Osadzenia pozostają gęste. To może dać inne zaokrąglenia
+zajmują 4,5 bitu na wagę. Domyślnie kernel odtwarza pojedynczą macierz
+w precyzji obliczeń. Tryb `BASAL_U1_GEMM=fused` na CUDA z BF16
+rozpakowuje fragmenty w trakcie mnożenia. Osadzenia pozostają gęste. To może dać inne zaokrąglenia
 niż obrót aktywacji i FP8 w upstreamie.
 
 `--gemma-host-layers N` (YAML `gemma_host_layers`) przenosi na CPU wagi MLP
@@ -91,3 +119,7 @@ Należy zostawić zapas na dodatkowe wagi, aktywacje, media, transfery i bufory
 tymczasowe. Nowe ścieżki Gemmy nie kwalifikują się do pracy w tle z gwarantowanym
 limitem pamięci. Wyniki na dwóch kartach Ada i ograniczenia prób opisuje
 [raport porównawczy](../reports/upstream-305-2026-12-12/README.md).
+
+[Porównanie API i przepustowości](../reports/contract-305-2026-12-12/README.md)
+opisuje wyniki dla 2.0 Mini, 1.5 Mini, Omni Nano i Cortex Edge, w tym
+różnicę pozycji w rankingu BF16, koszt cache i ograniczenia próbki.

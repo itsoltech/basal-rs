@@ -13,6 +13,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/kernels.cu");
+    println!("cargo:rerun-if-changed=src/gemma/fp8.cu");
     println!("cargo:rerun-if-env-changed=CUDA_COMPUTE_CAP");
     println!("cargo:rerun-if-env-changed=CUDA_COMPUTE_CAPS");
     println!("cargo:rerun-if-env-changed=NVCC");
@@ -31,6 +32,13 @@ fn main() {
     println!("cargo:rustc-env=BASAL_CUDA_COMPUTE_CAPS={}", list.join(","));
     let nvcc = std::env::var("NVCC").unwrap_or_else(|_| "nvcc".into());
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    // FP8 MMA starts at sm89. The same PTX runs on newer GPUs and is never loaded for other modes.
+    let status = std::process::Command::new(&nvcc)
+        .args(["--ptx", "-O3", "-std=c++17", "-arch=compute_89", "src/gemma/fp8.cu", "-o"])
+        .arg(out_dir.join("gemma_fp8.ptx"))
+        .status()
+        .unwrap_or_else(|e| panic!("running {nvcc}: {e}"));
+    assert!(status.success(), "nvcc failed on src/gemma/fp8.cu (compute_89)");
     let mut table = String::from("pub const PTX: &[(u32, &str)] = &[\n");
     for cap in &caps {
         let out = out_dir.join(format!("kernels_{cap}.ptx"));

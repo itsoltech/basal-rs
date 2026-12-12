@@ -36,8 +36,8 @@ oraz [Intel Arc przez Vulkan](docs/INTEL.md) (Linux; pomiary wyłącznie na zint
 Arc Meteor Lake). Inne karty Arc nie mają jeszcze potwierdzonej poprawności;
 [sprawdzony sprzęt i zakres weryfikacji](docs/INTEL.md#sprawdzony-sprzęt-i-zakres-weryfikacji)
 opisujemy osobno.
-Serwer implementuje istniejący kontrakt API **TypeSafe System One** oraz
-endpoint zgodny z serwerem upstream. Atrybucję portowanych elementów Basala
+Serwer obsługuje **TypeSafe System One**, [natywne API Basala 3.0.5](docs/SYSTEM_ONE.md#v1basal)
+oraz [OpenAI Decisions](docs/OPENAI_DECISIONS.md). Atrybucję portowanych elementów Basala
 i modeli bazowych zawiera [NOTICE](NOTICE).
 
 Rozwijamy ten silnik, by ułatwiać korzystanie z polskich modeli na NVIDIA,
@@ -81,8 +81,54 @@ Docker: [niżej](#uruchomienie-w-dockerze). Wymagania, ścieżki i szczegóły:
 
 - **Wspólny stan liczony raz** — drzewo prefiksów współdzieli obliczenia między pytaniami i żądaniami w partii.
 - **Trzy backendy GPU** — własne kernele CUDA, Metal i Intel Vulkan, bez środowiska Pythona w runtime.
-- **Serwowanie istniejących API** — kontrakt TypeSafe System One i konwencje serwera Basal; kilka modeli w jednym procesie.
+- **Kilka modeli w jednym procesie** — wybór modelu w żądaniu i odczyt jego możliwości przez `GET /v1/capabilities`.
 - **Jawne pomiary** — porównania z upstream FP32, opóźnienia i przepustowość wraz z danymi w [reports/](reports/README.md).
+
+## Decyzje i SDK dla Basala 3.0.5
+
+Wyślij stan i nazwane pytania do `POST /v1/basal`. Możesz wybrać jedną
+odpowiedź (`choice`), oszacować P(tak) (`noul`), ocenić na skali (`score`)
+lub wskazać wiele etykiet (`multi`). Eksperymentalne typy pozwalają wybrać
+akcję według kosztu (`act`), narzędzie (`tool`) albo uporządkować kandydatów
+(`rank`). Dostępność opcji i limity sprawdzisz przez `GET /v1/capabilities`
+dla domyślnego modelu lub z parametrem `?model=` dla nazwy z `GET /v1/models`.
+
+Przykład dla lokalnego serwera po `basal serve`
+
+```sh
+curl --fail-with-body http://127.0.0.1:8000/v1/basal -H 'Content-Type: application/json' -d '{
+  "state": "Chcę zwrócić telefon. Ekran jest pęknięty.",
+  "questions": {
+    "zwrot": {"type": "noul", "instructions": "Czy klient chce zwrócić produkt?"},
+    "powod": {"type": "choice", "instructions": "Dlaczego klient chce zwrotu?",
+              "criteria": {"wada": "Uszkodzenie", "inne": "Inny powód"},
+              "ask_if": {"zwrot": ["yes"]}}
+  },
+  "trace": true
+}'
+```
+
+- `ask_if` warunkuje odpowiedź, a `depends_on` deklaruje zależności. Przy
+  `errors: "per_question"` sprawdź `usage.errors` także po HTTP 200.
+  Pominięte pytania mają wynik `null` i trafiają do `usage.skipped`.
+- `trace: true` dodaje uzasadnienia decyzji. Dla `choice`, `noul` i `score`
+  parametr `coverage` zwraca zbiór odpowiedzi, a `max_error` pozwala wstrzymać
+  automatyczną decyzję. Tekstowe `noul` i `score` obsługują też `decision_rule`.
+- W [Omni](docs/OMNI.md) z włączoną obsługą mediów można przesłać obrazy
+  lub audio zależnie od modelu. W żądaniu online dołącz pliki jako części
+  `media` obok części `request` z JSON-em.
+
+[Cztery SDK](docs/SDK.md#api-305) obsługują natywne decyzje, odczyt możliwości
+modelu, przesyłanie plików oraz Batch/Files API. Wersje źródłowe dla
+[OpenAPI 0.5.0](contracts/basal/openapi.json) to **0.8.0** dla
+[Pythona](sdk/python/README.md), [TypeScriptu/JavaScriptu](sdk/typescript/README.md)
+i [C#](sdk/csharp/README.md) oraz **0.9.0** dla [Rusta](sdk/rust/README.md).
+Wydania w rejestrach mogą pojawić się później.
+
+**Przy migracji z wcześniejszych wersji** usuń pole `facts` z żądań. Przenieś
+wywołania wycofanych typów `classify`, `verify`, `compress` i `extract` na
+[podstawowe pytania i logikę aplikacji](docs/TASKS.md). Zaktualizuj też
+wejścia JSONL. [Batch API](docs/BATCHES.md) wymaga nowej wersji planera.
 
 ## Modele
 
@@ -102,11 +148,8 @@ Docker: [niżej](#uruchomienie-w-dockerze). Wymagania, ścieżki i szczegóły:
 [Pico v4 na RTX 4060](reports/pico-parallel-rtx4060-2026-10-26/README.md):
 C1/5080 tokenów 536,42 ms wobec 553,58 ms eager upstream w ABBA.
 
-Nowe aliasy `omni-1.1-max` oraz `omni-ultra` i eksperymentalne zadania upstream 2.1
-opisuje [docs/TASKS.md](docs/TASKS.md). Zakres potwierdzenia GPU tych modeli jest
-oddzielny od kompilacji i zgodności logiki zadań na CPU.
-Pomiary nowych modeli, kontrolę FP32 i rzeczywiste wywołania czterech SDK opisuje
-[raport upstream 2.1](reports/upstream-2.1-2026-10-17/README.md).
+Aliasy `omni-1.1-max` i `omni-ultra` pozostają dostępne. [Raport upstream 2.1](reports/upstream-2.1-2026-10-17/README.md)
+opisuje pomiary tych modeli, porównania z FP32 i wywołania czterech SDK dla ówczesnego API.
 
 Modele format 2 mają natywny odczyt 2–255 opcji oraz typ `tool`.
 Domyślnie serwujemy `basal-2.0-4.5B`. Aliasy `mini`, `4.5B` i `max` nadal wskazują modele basal-1.5.
@@ -115,8 +158,9 @@ Pierwszy start pobiera około 9.1 GB wag, jeśli nie ma ich w cache.
 Aby zachować basal-1.5, użyj `basal serve --model 4.5B` lub `basal init --model 4.5B`.
 Jawna konfiguracja zachowuje swój wybór modeli.
 
-Typy pytań format 1: `choice` (2–10 opcji oraz 11–255 przybliżoną strategią grupową), `noul`,
-`score`, a z basal-1.5 także `multi`, `act`, `facts: "auto"` i `evidence`.
+W formacie 1 natywne `choice` przyjmuje 2–10 opcji. TypeSafe System One
+obsługuje też 11–255 opcji przybliżoną strategią grupową. W basal-1.5
+można dodatkowo poprosić o fragmenty stanu uzasadniające odpowiedź (`evidence`).
 Strategia dla ponad 10 opcji jest rozszerzeniem runtime'u, ocenianym osobno od
 zgodności z upstream: na zbiorach intencji z 59–150 opcjami basal-1.5-max
 odpowiada poprawnie na 156, 182 i 157 z 200 pytań, TypeSafe jev na 159, 185 i
@@ -127,6 +171,12 @@ odpowiada poprawnie na 156, 182 i 157 z 200 pytań, TypeSafe jev na 159, 185 i
 Porównujemy wykonanie tych samych modeli Basal przez dwa silniki inferencji.
 Poniższe wyniki opisują wydajność runtime'u i zgodność z upstream;
 zdolności modeli do podejmowania decyzji są zasługą ich autora.
+
+W [pomiarach 13 modeli dla upstream 3.0.5](reports/upstream-305-2026-12-12/README.md)
+na CUDA uzyskaliśmy 78/78 zgodnych decyzji w podstawowej próbie po sześć
+pytań na model. Raport opisuje też zmianę decyzji Nano w BF16 na RTX 4060
+i wyższe p95 dla Cortex Max przy jednym kliencie. Wyniki dotyczą wersji
+i konfiguracji wskazanych w raporcie.
 
 ### Zgodność z upstream FP32
 
@@ -225,8 +275,9 @@ Mniejsze modele przy 300 W, ten sam klient, upstream v1.5.0 `fast`
 Zgodność basal-1.5-max na CUDA z upstream FP32 na 44 przykładach basal-bench: te same decyzje
 44/44; maksymalna różnica logitu 1,3·10⁻⁴ dla ścieżki FP32 i 0,27 dla
 domyślnej FP16 (mediana 0,013, maks. różnica prawdopodobieństwa po
-kalibracji 0,0008). `multi`, `act`, `facts` i `evidence` dają te same pola
-odpowiedzi co upstream; `facts` jest zgodne co do bajtu na 432 stanach.
+kalibracji 0,0008). W tej kampanii `multi`, `act`, `facts` i `evidence` dały te
+same pola odpowiedzi co upstream 1.5. Wycofane dziś `facts` było zgodne co do
+bajtu na 432 stanach.
 W opisanych pomiarach CUDA z tabelą GEMM niezależną od partii wynik pytania
 nie zależy od tego, z czym trafi do partii (bitowo te same logity
 pojedynczo, w partii i pod obciążeniem HTTP).
@@ -690,20 +741,26 @@ Jeden model bez pliku konfiguracji:
 | Endpoint | Opis |
 |---|---|
 | `POST /v1/systemone` | TypeSafe System One: ścisła walidacja, odpowiedzi i confidence TypeSafe, rozszerzenia basal-1.5 |
-| `POST /v1/basal` | natywny kontrakt upstream v2.4.1: `confidence = max(p)`, validation/usage/unsupported 422, Internal 500, rozpoznany OOM 503, admission 529 + `Retry-After`; body błędów `{"error"}`. [Cztery SDK](docs/SDK.md) zachowują natywną trasę i raw dodatki thinking/early-exit. |
+| `POST /v1/basal` | [Natywne decyzje Basala 3.0.5](docs/SYSTEM_ONE.md#v1basal) w JSON lub multipart. Błędy żądania zwracają 422, błędy silnika 500, rozpoznany brak pamięci 503, przeciążenie 503 `OVERLOADED` z `Retry-After`. |
 | `POST /v1/decisions` | [OpenAI Decisions API](docs/OPENAI_DECISIONS.md) dla oficjalnych SDK OpenAI (`client.decisions.create`): `predicate`/`choice`/`score` tłumaczone na ścieżkę TypeSafe, błędy w kopercie OpenAI |
+| `POST /v1/chat/completions` | [Opcjonalny czat](docs/CHAT.md). `--chat-classify on` zwraca numer kategorii wybranej przez Basal. `--chat sidecar` przekazuje rozmowę do osobnego serwera. |
 | `GET /v1/models` | lista modeli TypeSafe z polami upstream `mode` i `early_exit` |
+| `GET /v1/capabilities` | Obsługiwane trasy, typy pytań, opcje i limity dla wybranego modelu |
 | `GET /health` | gotowość: 200 `{"status":"ok"}`; 503 `{"status":"device_lost"}` z `lost_models`, gdy backend modelu z jedną instancją (także z podziałem warstw) zgłosił trwałą utratę: Intel Vulkan po utracie urządzenia, CUDA gdy nie potwierdził końca własnej pracy GPU (dwie nieudane synchronizacje albo wiązania kontekstu); to nie test sprzętu. Grupy replik: 200 z `degraded_models`, gdy część replik jest niedostępna; 503 `{"status":"engine_stopped"}` z `unavailable_models`, gdy żadna. Wpis: `{"model", "replicas", "available", "unavailable": [{"replica", "device", "reason": "worker_closed" \| "device_lost"}]}` |
 | `GET /metrics` | opcjonalne metryki Prometheus: żądania, opóźnienia, tokeny, kolejka i partie, z podziałem na modele i ich repliki |
 
 `basal serve --mcp on` (YAML `mcp: "on"`, domyślnie `"off"`) dodaje
 stateless streamable HTTP `/mcp` z narzędziami `decide` i `decide_many`.
+Z `--mcp-tree tree.jsonl` agent może też wyszukiwać fragmenty (`navigate`)
+i pobierać strony dokumentów (`read_page`).
 `basal mcp --url http://127.0.0.1:8000 --timeout 60` jest mostem stdio do
 już działającego serwera, bez ładowania wag. Oba korzystają z natywnego
 domyślnego modelu. Kontrakt, limity i Host/Origin: [MCP](docs/MCP.md).
 
-Odpowiedzi `/v1/systemone`, `/v1/basal` i `/v1/decisions` mają nagłówki `x-basal-queue-ms`, `x-basal-compute-ms` i
-`x-basal-batch-requests`.
+W odpowiedziach `/v1/systemone`, `/v1/basal` i `/v1/decisions` serwer podaje
+dostępne pomiary w nagłówkach `x-basal-queue-ms`, `x-basal-compute-ms` i
+`x-basal-batch-requests`. Trafienie w pamięci odpowiedzi zwraca `x-basal-cache: hit`
+bez nowych pomiarów inferencji.
 
 Metryki są domyślnie wyłączone. Włącza je `basal serve --metrics` albo
 `metrics: true` w `basal-serve.yml`; endpoint działa na tym samym porcie co API.
@@ -711,8 +768,9 @@ Konfiguracja Prometheusa,
 definicje liczników oraz zapytania p50/p99: [Observability](docs/OBSERVABILITY.md).
 
 Opcjonalne `/v1/batches` i `/v1/files` obsługują trwałe zlecenia JSONL w formacie
-`/v1/basal`, z oknem 24h i pierwszeństwem ruchu online. Funkcja jest domyślnie
-wyłączona; wykonywanie GPU wymaga osobnej kwalifikacji profilu. Lokalny start,
+`/v1/basal`, z oknem 24h i pierwszeństwem ruchu online. Pytania `rank`
+i modele z włączonym ponownym odczytem (`--reread`) wymagają wywołania online.
+Batch API jest domyślnie wyłączone. Wykonywanie GPU wymaga osobnej kwalifikacji profilu. Lokalny start,
 magazyny SQLite/PostgreSQL/SQL Server/MongoDB, przestrzenie danych oraz bieżące ograniczenia:
 [Batch API](docs/BATCHES.md). Baza (backend, poświadczenia, TLS, pula, migracje)
 ma osobną, opcjonalną sekcję `database:` i polecenie `basal database migrate`:
@@ -756,7 +814,7 @@ w YAML, następnie wspólne `--orders`, następnie domyślna wartość formatu.
 Ścieżki kalibracji, jak lokalne ścieżki modeli, są względem katalogu procesu.
 
 `--context-overflow refuse|truncate` domyślnie odmawia przekroczenia kontekstu
-(upstream 2.4.1 domyślnie skraca). `truncate` usuwa środek stanu, zachowując
+(upstream 3.0.5 domyślnie skraca). `truncate` usuwa środek stanu, zachowując
 pytania i opcje; `--truncate-head` to skończony udział początku w [0,1], domyślnie
 1/3. Faktyczne skrócenie opisuje `usage.truncated`. Media nadal odmawiają
 przekroczenia kontekstu, a evidence ze skracanym stanem otrzymuje 422 przed GPU.
@@ -765,12 +823,14 @@ Rzeczywiste późniejsze rundy są sprawdzane przed GPU w obu politykach.
 Przekroczenie limitu odmawia całego danego planu (422), zachowując wyniki innych żądań mikroserii.
 Szczegóły i granice: [SYSTEM_ONE.md](docs/SYSTEM_ONE.md#długi-kontekst).
 
-Procesowy `--log-decisions FILE` lub YAML `log_decisions` dopisuje jeden JSONL
-z hashem oryginalnego wejścia i końcowymi prawdopodobieństwami żądania online
-w obu dialektach, po wszystkich rundach. Domyślnie jest wyłączony; błąd otwarcia
-blokuje gotowość. Pełna ograniczona kolejka czeka asynchronicznie; zatrzymany
-writer lub błąd zapisu daje 500. Zawartość i lifecycle:
-[OBSERVABILITY.md](docs/OBSERVABILITY.md#rejestr-decyzji).
+`--log-decisions FILE` lub YAML `log_decisions` włącza [rejestr decyzji](docs/REVIEW.md)
+online w formacie JSONL. Błąd otwarcia pliku blokuje start, a błąd zapisu
+powoduje HTTP 500. `--review-sample` losuje żądania do ręcznego przeglądu.
+Opcja `--log-requests` zapisuje stan i pytania także poza próbką.
+
+Przy powtarzanych żądaniach można włączyć [pamięć odpowiedzi HTTP](docs/REVIEW.md)
+przez `--response-cache-mb` i ustawić czas ważności przez `--response-cache-ttl`.
+Nie łącz jej z losowaniem. Bez uwierzytelniania wszyscy klienci współdzielą wpisy.
 
 | Klucz | Domyślnie | Znaczenie |
 |---|---|---|
@@ -833,7 +893,7 @@ encoderów i tabel GEMM są w [OMNI.md](docs/OMNI.md).
 
 Opcje procesu: `addr` (nadpisywany przez zmienną `BASAL_ADDR`; w obrazie
 `0.0.0.0:8000`), `default_model`, `max_inflight` (1024, limit żądań w
-kolejce i w trakcie wszystkich modeli; nadmiar dostaje 529 z `Retry-After`),
+kolejce i w trakcie wszystkich modeli; nadmiar dostaje 503 lub w TypeSafe 529 z `Retry-After`),
 `max_large_inflight` (4, wspólna pula dużych body i rozwiniętych promptów;
 CLI: `--max-large-inflight`), `long_slice_ms`
 (100, minimalny czas pracy toru długich żądań między oddaniami GPU),
@@ -907,7 +967,7 @@ payloady własnej aplikacji. Scenariusze, dane i pola JSON:
 
 | Katalog | Zawartość |
 |---|---|
-| `crates/basal-core` | kontrakt System One, prompt, tokenizer, pakowanie, decyzje, `facts`, `evidence`, silnik i trait `Backend` |
+| `crates/basal-core` | kontrakt System One, prompt, tokenizer, pakowanie, decyzje, ranking, `evidence`, silnik i trait `Backend` |
 | `crates/basal-gpu` | forward Llama na candle z własnymi kernelami CUDA i Metal, cuBLASLt, attention po węzłach drzewa |
 | `crates/basal-cli` | polecenie `basal` i serwer HTTP; `benchmark-data/` z danymi `basal benchmark` osadzanymi w binarce |
 | `docker/`, `docker-compose.yml`, `serve.yml` | obraz do uruchamiania serwera i domyślna konfiguracja modeli |
@@ -922,8 +982,14 @@ payloady własnej aplikacji. Scenariusze, dane i pola JSON:
 
 - [Instalacja](docs/INSTALL.md): Homebrew, skrypt, `basal doctor` / `setup` / `init` / `update`, ścieżki plików.
 - [Architektura](docs/ARCHITECTURE.md): potok żądania, pakowanie, kernele, harmonogram serwera.
-- [Zgodność API](docs/SYSTEM_ONE.md): TypeSafe System One, endpoint upstream, rozszerzenia basal-1.5.
+- [Modele Basal 3.0, Omni 2.0 i Cortex](docs/UPSTREAM_3.0.md) oraz [wejścia multimedialne](docs/OMNI.md).
+- [Zgodność API](docs/SYSTEM_ONE.md) i [migracja starszych integracji](docs/TASKS.md).
+- [Thinking](docs/THINKING.md) i [early-exit](docs/EARLY_EXIT.md).
 - [OpenAI Decisions API](docs/OPENAI_DECISIONS.md): `POST /v1/decisions` dla SDK OpenAI, mapowanie pytań, obrazy, błędy.
+- [Klasyfikacja i czat](docs/CHAT.md) oraz [narzędzia MCP i wyszukiwanie w dokumentach](docs/MCP.md).
+- [Przegląd decyzji i pamięć odpowiedzi](docs/REVIEW.md), [logi i metryki](docs/OBSERVABILITY.md).
+- [Batch i Files API](docs/BATCHES.md), [klucze API](docs/AUTH.md) i [interfejs w przeglądarce](docs/UI.md).
+- [Opcjonalne narzędzia upstream 3.0.5](docs/TOOLS.md) do kalibracji, przetwarzania JSONL, pracy z dokumentami i modelami. Wymagają osobnego środowiska Python z `basal-engine`.
 - [Klient do automatyzacji](docs/CLIENT.md): stdin, JSONL, pytania w CLI, lokalny model i przykłady Bash.
 - [SDK natywnego Basala](docs/SDK.md): paczki Python, npm, NuGet i crates.io dla `/v1/basal`, przykłady i publikacja.
 - [Wydajność](docs/PERFORMANCE.md): karty NVIDIA, Apple Silicon, limit mocy, długie dokumenty, konfiguracja.

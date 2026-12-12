@@ -4,19 +4,19 @@ Serwer domyślnie udostępnia dwa kontrakty decyzji:
 
 - `POST /v1/systemone`: kontrakt TypeSafe System One. Na nim opiera się
   integracja z aplikacjami.
-- `POST /v1/basal`: konwencje `Server.decide` upstream basal v2.4.1, dla
+- `POST /v1/basal`: konwencje `Server.decide` upstream basal 3.0.5, dla
   klientów napisanych pod serwer upstream.
 
 `basal serve --systemone-dialect upstream` (globalna flaga) lub YAML
 `systemone_dialect: upstream` przełącza `/v1/systemone` na rzeczywisty alias
-`/v1/basal`: ten sam handler, natywny dekoder JSON, limity i koperta błędów.
+`/v1/basal`: ten sam handler, natywne formaty danych, limity i koperta błędów.
 Oficjalny klient i most upstream mogą pominąć `model`; wybierany jest
 `default_model`, domyślnie pierwszy skonfigurowany model. Jawne `model`
 nadal wybiera jeden z wielu serwowanych modeli. Dialekt nie zależy od treści.
 Flaga CLI ma pierwszeństwo nad YAML. Domyślne `typesafe` zachowuje kontrakt
 opisany poniżej, w tym dekodowanie kompresji i multipart.
-Natywny alias przyjmuje ten sam surowy JSON co `/v1/basal`; nie korzysta
-z adaptera kompresji, multipart ani `assets` TypeSafe. Limit natywny wynosi
+Natywny alias przyjmuje JSON oraz multipart z częściami `request` i `media`.
+Adapter kompresji i `assets` działa tylko w dialekcie TypeSafe. Limit natywny wynosi
 2 MiB, a gdy serwer udostępnia media: 256 MiB ze wspólnym admission dużych ciał.
 Metryki zachowują faktyczną ścieżkę endpointu oraz rozwiązany model.
 Wybór dotyczy online HTTP; zapisany kontrakt rekordów Batch API nie zmienia się.
@@ -35,7 +35,7 @@ mapowanie body/wyników, limity i dostęp: [MCP.md](MCP.md).
 Opcjonalne [natywne thinking](THINKING.md) przyjmuje `think: off|auto|force`
 i boolean `think_text` w obu dialektach. Brak wybiera default serwera,
 `null` jest błędem. Aktywny tryb wymaga osobnego opublikowanego checkpointu;
-nieobsługiwane kombinacje, w tym tasks, odmawiają przed forwardem.
+serwer odrzuca nieobsługiwane kombinacje przed obliczeniami.
 P2 zachowuje formuły confidence dialektu. Każda odpowiedź enabled serwera ma
 `meta.think`; sukces dodatkowo `think` z liczbą tokenów, czasem, etykietą
 osobnej kalibracji i rozkładem P1, a tekst tylko na jawne żądanie.
@@ -44,7 +44,7 @@ Opcjonalne [wytrenowane early-exit](EARLY_EXIT.md) przyjmuje top-level
 `early_exit`: brak/null wybiera default backendu; jawny string musi być
 dostępny. Plain backend odmawia również `"off"`. TypeSafe wymaga string/null,
 native stosuje string coercion. Media odmawiają jawnego override. Aktywne
-plany mają izolowane units/chunks, także w kolejnych rundach i tasks.
+plany mają izolowane units/chunks, także w kolejnych rundach.
 
 `GET /v1/models` zwraca listę TypeSafe `ModelMetadataList` (`name`,
 `description`, `release_date`) z polami upstream `mode` i `early_exit`
@@ -81,9 +81,10 @@ fallbacki. Opcje i pierwszeństwo: [README](../README.md#serwer).
 - `noul.criteria`: opcjonalne `true` i `false`; puste wartości (`""`, `{}`,
   `[]`) są zachowane, nie zastępowane domyślnymi. Noul bez `instructions` i
   bez `criteria` (brak lub null) to błąd 400.
-- `score.criteria`: uporządkowana tablica poziomów 0..n-1 (1–10; jeden
-  poziom: score 0, confidence 1, bez modelu); jak w upstream także mapa
-  nazwa → opis (odpowiedź po nazwach) i alias `levels`.
+- `score.criteria` to uporządkowana tablica poziomów 0..n-1. Model przyjmuje
+  do 10 lub 255 poziomów. Dla jednego poziomu odpowiedź bez uruchamiania
+  modelu ma score 0 i confidence 1. Możesz też podać mapę nazwa → opis
+  (odpowiedź po nazwach) i użyć aliasu `levels`.
 
 ### Obrazy TypeSafe
 
@@ -128,8 +129,8 @@ Obecne ograniczenia adaptera:
   runtime'u zwraca `422 unsupported`; nie dopasowujemy obrazu przez obcięcie
   lub pominięcie referencji. TypeSafe stosuje własne przetwarzanie obrazów,
   więc nie deklarujemy identycznych granic jego rozmiaru po przetworzeniu.
-- Z assetami obsługiwane są `choice`, `noul` i `score`. Natywne typy zadań,
-  `facts: "auto"`, `evidence` i łączenie `assets` z natywnym `media` zwracają
+- Z assetami obsługiwane są `choice`, `noul` i `score`. `evidence` oraz
+  łączenie `assets` z natywnym `media` zwracają
   `422 unsupported`. Natywny kontrakt mediów nadal działa przez `/v1/basal`.
 - Obrazy przechodzą istniejący procesor Omni z budżetem `default`.
   Odpowiedzi zachowują `calibration: "text"` (lub `unvalidated`) oraz
@@ -143,9 +144,8 @@ i maksymalnie 64 poziomy obiektów/tablic w treści stanu i pytań.
 Nagłówek długiego kontekstu TypeSafe nie zwiększa limitu pozycji modelu;
 przekroczenie tego limitu nadal daje `422 unsupported`.
 
-SDK basal-rs i endpoint `/v1/basal` zachowują dotychczasowy kontrakt.
-Ta zmiana umożliwia przesłanie kontraktu obrazów z klienta TypeSafe;
-nie deklaruje zgodności wyników różnych modeli z Jev.
+Adapter obrazów umożliwia przesłanie danych z klienta TypeSafe.
+Zgodność wyników różnych modeli z Jev wymaga odrębnych pomiarów.
 
 Błędy mają postać i statusy API TypeSafe (sprawdzone na 38 przypadkach
 brzegowych, [raport](../reports/typesafe-api-edge-cases/README.md)):
@@ -156,7 +156,7 @@ brzegowych, [raport](../reports/typesafe-api-edge-cases/README.md)):
   spoza unii string/obiekt/tablica daje trzy błędy (`string_type`,
   `dict_type`, `list_type`), niepoprawny JSON daje `json_invalid`.
 - 400, poprawny schemat, ale żądanie odrzucone: `{"detail": "komunikat"}`
-  (choice bez opcji lub z ponad 255, score z ponad 10 poziomami, noul bez
+  (choice bez opcji lub z ponad 255, score ponad limit modelu, noul bez
   instrukcji i kryteriów) albo `{"detail": {"error_type": "api_usage_error",
   "message": ...}}` (nieznany model lub typ pytania). Przy błędach obu
   rodzajów odpowiedzią jest 422.
@@ -167,13 +167,13 @@ brzegowych, [raport](../reports/typesafe-api-edge-cases/README.md)):
   ten runtime nie obsługuje (np. `evidence` w modelu bez głowicy dowodów), w
   tym prompt dłuższy niż limit pozycji modelu (`context_length_exceeded`,
   komunikat zawiera „maximum context length”; sprawdzane przed forwardem).
-  `/v1/basal` zwraca wtedy 422 `{"error": ...}` z tym samym komunikatem.
+  `/v1/basal` zwraca wtedy 422 z kodem `INVALID_REQUEST` i tym samym komunikatem w `error`.
 
 ### Długi kontekst
 
 CLI `--context-overflow refuse|truncate` i per-model YAML `context_overflow`
 wybierają politykę przed inferencją. **Domyślnie `refuse`**, w odróżnieniu od
-domyślnego `truncate` upstream 2.4.1. `--truncate-head` / YAML `truncate_head`
+domyślnego `truncate` upstream. `--truncate-head` / YAML `truncate_head`
 to skończona liczba w [0,1], domyślnie 1/3. Jawne CLI nadpisuje odpowiednie
 pole każdego modelu YAML. Opcje działają również w lokalnym kliencie,
 prepare/check-prompts, eksporcie i poleceniach z opcjami GPU.
@@ -196,18 +196,12 @@ Jeśli wynik się nie mieści, odpowiedź to zwykła odmowa kontekstu 422; dług
 pytania/opcje lub zbyt mały stan mogą uniemożliwić skrócenie. Nie ma retry GPU.
 W obu politykach rzeczywiste przygotowane porządki późniejszych rund są
 sprawdzane przed ich forwardem. Przekroczenie limitu daje odmowę kontekstu 422
-całego planu i pomija jego pozostałe pytania oraz kontynuacje tasks.
+całego planu i pomija jego pozostałe pytania.
 Inne plany we wspólnej mikroserii zachowują swoje wyniki. Taka odmowa może
 nastąpić po wykonaniu wcześniejszych rund; nie oznacza sprawdzenia wszystkich
 rund zależnych przed pierwszym GPU.
 
 Pytania, opcje, ich kolejność i język wykryty z całego stanu pozostają zachowane.
-`facts: auto` jest wstrzykiwane przed cięciem. Zadania zachowują oryginalne
-teksty kandydatów, schema, source spans i metadane; cięciu podlega wyłącznie
-stan ich promptów decyzyjnych. Kontynuacja jest planowana tym samym mechanizmem
-z oryginalnego stanu. Jej tokeny/gałęzie nadal są doliczane, długość jest
-maksimum, a `usage.truncated` opisuje większe faktyczne cięcie obu rund.
-
 Media/TypeSafe assets zachowują odmowę kontekstu również w trybie `truncate`,
 tak jak ścieżka mediów upstream; placeholdery nie są przycinane. Evidence
 z faktycznie skracanym stanem otrzymuje 422 **przed forwardem**, bez przesuniętych
@@ -240,8 +234,7 @@ wykonane prompty po skróceniu. Brak skrócenia oznacza brak tego pola.
 łącznie z drugim porządkiem `orders: auto` i kolejnymi rundami grupowego `choice`.
 `branches` liczy początkowe gałęzie logiczne (jedną na etykietę `multi`),
 bez mnożenia przez liczbę porządków; `second_order_branches` przy `orders: auto`
-liczy dodatkowy drugi porządek. Kontynuacje zadań zachowują własne doliczanie
-tokenów i gałęzi oraz maksimum długości. Przy aktywnym torze długich żądań
+liczy dodatkowy drugi porządek. Przy aktywnym torze długich żądań
 `usage.lane` to `main` lub `long` według toru, który faktycznie wykonał żądanie,
 także po fallbacku do głównego toru i na replikach. Pola czasu pozostają dostępne.
 Przy enabled thinking `think_questions` liczy udane P2, a `output_tokens`
@@ -263,7 +256,7 @@ prawdopodobieństwa, score i confidence do dwóch miejsc po przecinku, a
 basal-rs zwraca pełną precyzję.
 
 Rozszerzenia przyjmowane przez basal-rs, które API TypeSafe odrzuca: typy
-`multi` i `act`, dodatkowe pola (`facts`, `evidence`, `option_keys`),
+`multi` i `act`, pola `evidence` i `option_keys`,
 kryteria choice jako lista nazw, kryteria score jako mapa. Klient pisany pod
 TypeSafe ich nie wysyła, więc nie zmieniają odpowiedzi na jego żądania.
 
@@ -273,10 +266,11 @@ TypeSafe ich nie wysyła, więc nie zmieniają odpowiedzi na jego żądania.
 |---|---|---|
 | `instructions: null` | tekst `null` w prompcie | brak instrukcji |
 | Noul z pustym opisem | domyślne Tak/Nie | podana wartość |
-| Nieznany lub brak `type` | `choice` | błąd (400 lub 422) |
-| Choice/Score z jedną opcją | błąd 2..10 | prawdopodobieństwo 1, jak TypeSafe |
-| Choice 11–255 opcji | błąd 2..10 | strategia grupowa ([opis](ARCHITECTURE.md#choice-11255)) |
-| Confidence | `max(p)` dla każdego typu | wzory TypeSafe; Noul bez confidence |
+| Brak `type` | `choice` | 422 |
+| Nieznany `type` | 422 | 400 |
+| Choice/Score z jedną opcją | 422 | prawdopodobieństwo 1, jak TypeSafe |
+| Choice 11–255 opcji | format 1 odrzuca, format 2 obsługuje | dla formatu 1 strategia grupowa ([opis](ARCHITECTURE.md#choice-11255)) |
+| Confidence | `max(p)` dla choice, noul i score | wzory TypeSafe; Noul bez confidence |
 | Legenda Score | tekst | oryginalne wartości JSON |
 
 ### Rozszerzenia basal-1.5
@@ -293,25 +287,195 @@ Nie są częścią TypeSafe System One; odpowiedzi mają format upstream.
   certyfikowanego progu z `CALIBRATION.json` zostaje zastąpiona odroczeniem.
   Odpowiedź `{type, action, expected_costs, answer, probabilities,
   confidence, [max_error|refused], calibration}`.
-- `facts: "auto"` (poziom żądania): fakty wyliczone ze stanu dopisane przed
-  wykryciem języka; błąd upstream wraca jako 422 z tym samym komunikatem.
 - `evidence` (w pytaniu): do 3 fragmentów stanu z offsetami znakowymi i
-  prawdopodobieństwem; przy `facts` fragmenty tylko z oryginalnego stanu.
+  prawdopodobieństwem.
   `multi` z `evidence` to błąd walidacji; model bez głowicy dowodów zwraca
   błąd `unsupported`.
 
 ## /v1/basal
 
-Odczyt jak `to_items` upstream: parser pytań ignoruje pole `model`, ale
-router HTTP basal-rs używa go do wyboru modelu (bez niego: `default_model`;
-nieznana nazwa: 422). Oryginalny serwer upstream ignoruje to pole. Brak lub nieznany
-`type` to `choice` (nieznany typ bez kalibracji), `instructions: null` jako
-tekst `"null"`, puste opisy noul zastąpione Tak/Nie, 2–10 opcji. Odpowiedzi
-jak upstream: `probabilities` i `confidence = max(p)` dla każdego typu,
-legenda score z tekstami opcji. Błędy żądania, także niepoprawny JSON, to 422
-`{"error": "..."}`; rozpoznany OOM: 503, inne błędy silnika: 500.
-Admission zachowuje 529 i `Retry-After`. Dla modelu basal-1.0 obowiązują reguły v1.5.0 (`type:
-"multi"` to multi).
+`POST /v1/basal` przyjmuje `state` i niepustą mapę `questions`. Klucz pytania
+identyfikuje wynik w `answers`. Opcjonalne `model` wybiera dokładną nazwę z
+`GET /v1/models`. Bez niej basal-rs używa `default_model`. Oryginalny serwer
+upstream ignoruje `model`. Identycznego kontraktu używa `/v1/systemone` tylko
+przy `systemone_dialect: upstream`.
+
+`GET /v1/capabilities` opisuje obsługiwane endpointy i typy pytań, zakres
+`options.min`–`options.max`, dostępne opcje `request` i limity `limits`.
+Aby sprawdzić inny model, podaj jego nazwę jako parametr zapytania, np.
+`GET /v1/capabilities?model=basal-2.0-mini`. Przed wysłaniem pliku sprawdź
+`request.media` i `request.media_upload`. `request.coverage` i
+`request.max_error` podają poziomy dostępne w kalibracji. Konkretny próg
+zależy też od typu pytania.
+
+### Pytania i decyzje
+
+Brak `type` oznacza `choice`. Nieznany typ jest błędem. `instructions: null`
+trafia do promptu jako tekst `"null"`. W pytaniu `noul` można opisać obie
+odpowiedzi lub tylko jedną, np. `"criteria":{"true":"Dokument jest fakturą"}`.
+Dla każdego brakującego lub pustego opisu w `criteria.true` i `criteria.false`
+serwer stosuje odpowiednio „Tak” i „Nie” albo „Yes” i „No” według `lang`.
+Opisy zmieniają tekst w prompcie. Klucze rozkładu pozostają takie same.
+Dla `choice` i `score` format promptu 1 przyjmuje 2–10 opcji, format 2
+przyjmuje 2–255. Zachowaj kolejność kryteriów.
+
+| Typ | Wynik |
+|---|---|
+| `choice` | Klucz `choice` i rozkład prawdopodobieństw. |
+| `noul` | `noul` to P(tak). Rozkład ma klucze `true` i `false`. |
+| `score` | `score` to wartość oczekiwana indeksu poziomu, licząc od zera. `legend` przechowuje teksty poziomów. |
+| `multi` | `selected` zawiera wybrane etykiety, `set_confidence` dotyczy całego zbioru. Można wybrać `objective` równy `threshold`, `iou`, `f1` lub `exact`. |
+| `act` | `action` minimalizuje oczekiwany koszt. Przy `max_error` może zostać zastąpiona akcją odroczenia. |
+| `tool` | `tool` lub `tools` oraz `call` opisują wybór. Serwer nie wykonuje narzędzi. Pole `rank` w tym pytaniu ogranicza ranking narzędzi. |
+| `rank` | `ranking` porządkuje kandydatów, `top` podaje klucz zwycięzcy. |
+
+W `choice`, `multi` i `act` opartym na `choice` można podać mapę opisów albo
+listę kluczy, np. `"criteria":[2,false,null,"inne"]`. Lista zachowuje typ
+każdego klucza w `choice`, jego `answer_set`, `multi.selected` i `act.answer`.
+W skróconym zapisie kosztów (`"costs":{"wrong":1,"defer":0.2}`) dotyczy to
+także `action` i `refused`, z wyjątkiem akcji `"defer"`. W pełnej macierzy
+nazwy akcji są tekstem. Klucze map `probabilities` i `expected_costs` zawsze
+są tekstem. Serwer odrzuca kolizje kluczy, np. `[1,"1"]` i `[1,true]`.
+
+W `multi` podaj w `exclusive` i `fallback` klucze etykiet z zachowaniem typu.
+`fallback: null` wyłącza etykietę zastępczą. W `score` lista zawiera opisy
+poziomów, a kluczami są tekstowe indeksy od `"0"`. W `noul` i `score` elementy
+`answer_set` są zawsze tekstowe. Pominięte pytanie ma wynik `null`, podczas
+gdy wybrany klucz `null` znajduje się wewnątrz obiektu odpowiedzi.
+
+Dla `choice`, `noul` i `score` pole `confidence` wynosi `max(probabilities)`.
+W tych pytaniach można podać dwa niezależne parametry liczbowe z przedziału
+otwartego (0, 1).
+
+- `coverage` dodaje `answer_set` z kluczami od najbardziej prawdopodobnego
+  oraz żądane `coverage`. Zbiór zawiera przynajmniej najlepszą opcję. Bez progu
+  konformalnego dla danego poziomu i typu zawiera wszystkie, z `coverage_note`.
+- `max_error` dodaje `abstain`. Wartość `true` oznacza, że decyzja nie
+  kwalifikuje się do automatyzacji. Bez certyfikowanego progu wynik zawiera
+  również wyjaśnienie w polu `max_error`. Dla `score` próg dotyczy
+  najbardziej prawdopodobnego poziomu. Zaokrąglenie średniej nie ma tej gwarancji.
+
+Eksperymentalne `decision_rule` przyjmuje identyfikator reguły dla tekstowych
+pytań `noul` i `score`. `builtin:argmax-v1` działa bez pliku reguł. Wynik
+`decision` podaje `key`, `index`, `method`, `probability` wybranego klucza,
+`rule_id`, `rules_id`, `rules_sha256`, `certification` i `experimental`.
+Pierwotny rozkład pozostaje dostępny. Przy `max_error` reguła bez certyfikatu
+powoduje wstrzymanie decyzji. Przy odmowie użycia reguły sprawdź
+`decision_rules_code`.
+
+### Warunki, błędy i ślad decyzji
+
+```json
+{
+  "state": "Zamówienie dotarło z pękniętym ekranem. Proszę o wymianę.",
+  "errors": "per_question",
+  "trace": true,
+  "questions": {
+    "szkoda": {
+      "type": "noul",
+      "instructions": "Czy produkt był uszkodzony?",
+      "decision_rule": "builtin:argmax-v1"
+    },
+    "cel": {
+      "type": "choice",
+      "instructions": "Czego chce klient?",
+      "criteria": {"wymiana": "Nowy produkt", "zwrot": "Zwrot pieniędzy", "inne": "Inna prośba"},
+      "ask_if": {"szkoda": ["yes"]},
+      "coverage": 0.9,
+      "max_error": 0.05
+    }
+  }
+}
+```
+
+`ask_if` wymaga spełnienia wszystkich warunków. Wystarczy jedna wartość
+z każdej niepustej listy. Użyj klucza `choice`, `yes`/`no` lub `true`/`false`
+dla `noul` albo klucza lub jednoznacznego tekstu poziomu `score`. Reguła
+decyzyjna dostarcza `decision.key`. Gdy warunek zawiedzie lub pytanie,
+do którego się odwołuje, pominięto, wynik to `null` i nazwa w `usage.skipped`.
+`depends_on` to lista nazw pytań. Serwer sprawdza nazwy oraz cykle łącznie
+z `ask_if`. Nie wstawia wyników do treści kolejnych pytań.
+
+Domyślnie `errors: "request"` oznacza błąd całego żądania przy niepoprawnym
+pytaniu. `errors: "per_question"` pozwala otrzymać HTTP 200 z odpowiedziami
+na poprawne pytania. Błędne pytanie ma w `answers` obiekt
+`{"error":"…","code":"INVALID_REQUEST"}`. Sprawdź również listę nazw
+`usage.errors`. Błąd pytania obejmuje też pytania zależne od niego.
+Błędy wspólne, np. niepoprawne ciało lub cykl zależności, dotyczą całego żądania.
+
+`trace: true` dodaje obok `answers` mapę `trace` pod tymi samymi kluczami.
+`action` opisuje wynik (`answer`, `abstain`, `defer`, `act`, `select`,
+`skip` lub `error`), a `reason` go uzasadnia. Zależnie od pytania występują
+`candidates`, `probabilities`, `chosen` i `threshold`, które mogą być `null`.
+Przy włączonym próbkowaniu (`--review-sample`) serwer oznacza `review: true` w automatycznych
+odpowiedziach wybranych do ręcznej kontroli. To pole wyniku, nie opcja żądania.
+
+### Ranking kandydatów
+
+```json
+{
+  "state": "Jak odesłać uszkodzony produkt?",
+  "questions": {
+    "artykuly": {
+      "type": "rank",
+      "instructions": "Czy {candidate} odpowiada na pytanie?",
+      "candidates": [
+        {"key": "zwrot", "text": "Procedura zwrotu towaru", "group": "Po zakupie"},
+        {"key": "status", "text": "Śledzenie przesyłki"}
+      ],
+      "top": 2
+    }
+  }
+}
+```
+
+Eksperymentalny `rank` wymaga `{candidate}` w instrukcji i niepustej mapy
+klucz → treść albo listy kandydatów. Elementem listy może być sam tekst.
+Domyślnym kluczem jest indeks od zera. Klucze muszą być unikatowe.
+`limits.rank_max_candidates` obejmuje wszystkie rankingi w żądaniu.
+
+`chunk` (domyślnie 50, zero dla automatycznego podziału) steruje wielkością
+grup pytań tak/nie. `score` to P(tak) pomnożone przez wagę `prior`
+(domyślnie 1). Przy wagach `yes` podaje wartość przed mnożeniem.
+`top` wybiera do finału `choice` od 2 kandydatów do limitu opcji modelu
+(domyślnie do 20). `top: 0` pomija finał. `choice` w pozycji rankingu
+to prawdopodobieństwo w finale. `limit` ogranicza liczbę zwróconych pozycji.
+Odpowiedź zawiera też liczbę kandydatów `candidates` i żądań `requests`.
+Nie łącz `rank` z mediami. W samym pytaniu `rank` pomiń `ask_if`,
+`depends_on`, `coverage`, `max_error`, `decision_rule` i `evidence`.
+
+### Natywne media multipart
+
+Na obu natywnych trasach można wysłać `multipart/form-data`. Dodaj jedną
+część `request` z JSON-em i części `media` z typami `image/*` lub `audio/*`.
+Pliki trafiają po elementach `media` z JSON-u, w kolejności wysłania.
+Obowiązują wspólne [limity mediów](OMNI.md), w tym osiem elementów łącznie
+i 20 MiB na element.
+
+```sh
+curl -fsS http://127.0.0.1:8000/v1/basal   -F 'request={"state":"","questions":{"paragon":{"type":"noul","instructions":"Czy to paragon?"}}};type=application/json'   -F 'media=@paragon.jpg;type=image/jpeg'
+```
+
+Batch przyjmuje rekordy JSONL. Nie obsługuje `rank`, złożonych reguł ani
+multipart w treści decyzji.
+
+### Błędy natywnego HTTP
+
+Przy błędzie decyzji serwer zwraca komunikat `error` i kod `code`.
+Dotyczy to `/v1/basal` oraz `/v1/systemone` w dialekcie upstream.
+
+| HTTP | `code` | Znaczenie |
+|---|---|---|
+| 422 | `INVALID_REQUEST` | Błąd walidacji, np. niepoprawny JSON lub nieznany model. Lista `detail` zawiera wpisy z `loc`, `msg` i `type`. |
+| 503 | `OVERLOADED` | Osiągnięto limit równoczesnych żądań. Przed ponowieniem odczekaj czas z nagłówka `Retry-After`. |
+| 503 | `OUT_OF_MEMORY` | Silnikowi zabrakło pamięci. |
+| 500 | `INTERNAL_ERROR` | Inny błąd wewnętrzny silnika. |
+
+W dialekcie TypeSafe przeciążenie nadal zwraca 529 z `Retry-After`.
+
+[OpenAPI 0.5.0](../contracts/basal/openapi.json) · [Migracja starszych integracji](TASKS.md)
+
+### Zakres wcześniejszych pomiarów
 
 Na 34 żądaniach referencji basal-1.5 błędy występują w tych samych miejscach
 co w upstream, a 55/55 pytań ma te same pola i decyzje (maks. różnica
@@ -344,5 +508,6 @@ walidacja jest ściślejsza od upstream: skończone liczby w `[0,1]`, LO ≤ HI.
   SHA-256 `ee599512…5c057c3`; [opis migawki](../contracts/typesafe/README.md)).
 - [Obrazy](https://docs.typesafe.ai/images), [Box](https://docs.typesafe.ai/primitives/box).
 - [Confidence](https://docs.typesafe.ai/confidence), [Score](https://docs.typesafe.ai/primitives/score).
-- [basal v1.5.0](https://github.com/rkinas/basal/tree/cd63c083636f94ce492ec1e6cc1e02144723b9b5):
-  `basal/server.py`, `basal/prompt.py`, `basal/facts.py`.
+- [basal 3.0.5](https://github.com/rkinas/basal/tree/88d443447eb8bdf759ba9cd68100082a95e9db10)
+  obejmuje `docs/API.md`, `docs/QUESTION_TYPES.md`, `basal/server.py`,
+  `basal/rank.py`, `basal/trace.py` i `basal/decision_rules.py`.

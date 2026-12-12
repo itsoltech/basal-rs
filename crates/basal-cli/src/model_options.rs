@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use basal_core::calibration::{CalibrationSource, ServedIdentity};
+use basal_core::calibration::{snapshot_identity, CalibrationSource, ServedIdentity};
 use basal_core::engine::AutoOrderSettings;
 use basal_core::manifest::ModelLoadOptions;
 use basal_core::overflow::{ContextOverflow, OverflowSettings};
@@ -60,7 +60,7 @@ pub(crate) struct ModelOptions {
     #[arg(long, conflicts_with = "calibration")]
     #[serde(default)]
     pub no_calibration: bool,
-    /// Refuse explicit calibration fitted on another model or known HF revision (otherwise warn)
+    /// Refuse mismatched calibration (otherwise keep temperatures and discard unverified limits)
     #[arg(long)]
     #[serde(default)]
     pub strict_calibration: bool,
@@ -302,16 +302,7 @@ impl ModelOptions {
                 "missing".into()
             }
         };
-        let manifest = ModelManifest::load_with_options(
-            &dir,
-            ModelLoadOptions {
-                orders: Some("1"),
-                layout: Some(PromptLayout::Canonical),
-                calibration: source,
-                strict_calibration: false,
-                served_identity: None,
-            },
-        )?;
+        let manifest = ModelManifest::load_thinking(&dir, source)?;
         ensure!(manifest.calibration_unvalidated.is_none(), "thinking calibration must fit canonical/order1");
         let settings = self.think_settings()?;
         basal_core::thinking::ThinkSettings::new(
@@ -412,15 +403,11 @@ impl ModelOptions {
     /// selection and GPU weight loading.
     pub(crate) fn load_manifest(&self, dir: &Path, orders: Option<&str>, source: &str) -> Result<ModelManifest> {
         self.validate()?;
-        let snapshot_repo = dir
-            .parent()
-            .filter(|p| p.file_name().is_some_and(|n| n == "snapshots"))
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_prefix("models--"))
-            .map(|n| n.replace("--", "/"));
-        let revision = snapshot_repo.as_ref().and_then(|_| dir.file_name()).and_then(|n| n.to_str());
+        let snapshot = snapshot_identity(dir);
+        let identity = match &snapshot {
+            Some((repo, revision)) => ServedIdentity { model: repo, revision: Some(revision) },
+            None => ServedIdentity { model: source, revision: None },
+        };
         let manifest = ModelManifest::load_with_options(
             dir,
             ModelLoadOptions {
@@ -434,18 +421,29 @@ impl ModelOptions {
                     CalibrationSource::Automatic
                 },
                 strict_calibration: self.strict_calibration,
-                served_identity: Some(ServedIdentity { model: snapshot_repo.as_deref().unwrap_or(source), revision }),
+                row_fp8: crate::row_fp8(),
+                fused_u1: crate::fused_u1(),
+                gemma_host_layers: self.gemma_host_layers.unwrap_or(0),
+                served_identity: Some(identity),
             },
         )
         .context("loading model prompt and calibration settings")?;
         self.check_host_layers(&manifest.config, manifest.two_way.is_some())?;
+        if crate::row_fp8() || crate::fused_u1() {
+            ensure!(
+                cfg!(feature = "cuda")
+                    && manifest.two_way.is_some()
+                    && matches!(&manifest.config, basal_core::architecture::Architecture::Gemma4(cfg) if cfg.text_only),
+                "native row FP8 and fused U1 require Cortex on CUDA"
+            );
+        }
         // Local log: unlike the metadata, it may name the fitted and served identities.
         let provenance = &manifest.calibration_provenance;
         if let Some(warning) = &manifest.calibration_unvalidated {
             crate::warn!("{}: {warning}", manifest.name);
         }
         if let Some(identity) = &provenance.identity_warning {
-            crate::warn!("{}: explicit calibration {identity}; calibration retained", manifest.name);
+            crate::warn!("{}: explicit calibration {identity}; only temperatures retained", manifest.name);
         }
         if !provenance.explicit && !provenance.off && provenance.content_sha256.is_none() {
             crate::warn!("{}: no calibration file; probabilities are uncalibrated", manifest.name);
@@ -475,6 +473,21 @@ fn content_hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Keep GPU models, stage order, overrides, GEMM table digest and fallback, but omit replica-local ordinals.
+/// Only the digest reaches public metadata, never raw environment overrides.
+pub(crate) fn execution_plan_sha256(mut identity: Value) -> Result<String> {
+    let gpus = identity.get_mut("gpus").and_then(Value::as_array_mut).context("execution plan without GPU stages")?;
+    for gpu in gpus {
+        gpu.as_object_mut().context("invalid execution plan GPU stage")?.remove("device");
+    }
+    Ok(content_hash(&serde_json::to_vec(&identity)?))
+}
+
+pub(crate) fn bind_execution_plan(manifest: &mut ModelManifest, plan: &basal_gpu::ResolvedExecutionPlan) -> Result<()> {
+    manifest.execution_plan_sha256 = Some(execution_plan_sha256(plan.identity())?);
+    Ok(())
+}
+
 fn file_hash(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
@@ -492,7 +505,8 @@ fn file_hash(path: &Path) -> Result<String> {
 }
 
 /// Effective prompt, calibration and adaptive-order settings that change results (batch fingerprints, benchmark
-/// reports): the calibration by exact content hash, never by path or identity. Absent hash without `off`: no file.
+/// reports). The same file can supply temperatures alone or also certified limits. Record that distinction
+/// and the exact content hash, without any path or model identifier.
 pub(crate) fn record_effective_settings(
     target: &mut Value,
     manifest: &ModelManifest,
@@ -502,8 +516,12 @@ pub(crate) fn record_effective_settings(
     let calibration = &manifest.calibration_provenance;
     target["orders"] = manifest.orders.metadata();
     target["layout"] = manifest.layout.as_str().into();
-    target["calibration"] =
-        json!({"content_sha256": calibration.content_sha256, "off": calibration.off, "strict": calibration.strict});
+    target["calibration"] = json!({
+        "content_sha256": calibration.content_sha256,
+        "off": calibration.off,
+        "strict": calibration.strict,
+        "validated": calibration.content_sha256.is_some() && manifest.calibration_unvalidated.is_none(),
+    });
     target["auto_orders"] = json!(auto);
     target["context_overflow"] = overflow.policy().as_str().into();
     target["truncate_head"] = overflow.head_share().into();
@@ -516,7 +534,7 @@ pub(crate) fn calibration_warning(manifest: &ModelManifest) -> Option<String> {
         warnings.push(warning.as_str());
     }
     if manifest.calibration_provenance.identity_warning.is_some() {
-        warnings.push("explicit calibration was fitted on another model or revision; calibration retained");
+        warnings.push("explicit calibration was fitted on another model or revision; only temperatures retained");
     }
     (!warnings.is_empty()).then(|| warnings.join("; "))
 }

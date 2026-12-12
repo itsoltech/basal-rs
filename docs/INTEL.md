@@ -87,8 +87,9 @@ i ponownie buduj z `--features basal-cli/intel`.
 - Wszystkie trzy architektury Basal 1.5, w tym bias w mini/4.5B i brak bias w max.
 - Pakowanie `single`, `budget`, `tree`, cache stałych prefiksów promptu,
   selektywny odczyt ostatniej warstwy oraz współdzielenie wag między workerami serwera.
-- Funkcje System One, `facts` i `evidence`; mała projekcja evidence wykonuje się na CPU
-  na stanach ukrytych wyliczonych na GPU.
+- [System One](SYSTEM_ONE.md) z obsługą `evidence`. Mała projekcja działa na CPU
+  na stanach ukrytych wyliczonych na GPU. Dla starszych wejść zastosuj
+  [zasady migracji do API 3.0.5](TASKS.md).
 - Obsługiwane opcje to `--dtype f16` i `--kernels fused`. `bf16`, `f32`,
   kernele Candle, tablice GEMM CUDA i `--state-cache-mb` większe od zera kończą się błędem.
   Cache stałych szablonów działa domyślnie; cache stanów między requestami nie jest zaimplementowany.

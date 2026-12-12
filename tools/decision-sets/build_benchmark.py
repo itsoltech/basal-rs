@@ -1,15 +1,14 @@
 """Freeze the public-900 and mixed HTTP workloads of `basal benchmark` (maintainer tool).
 
-    python3 tools/decision-sets/build_benchmark.py --set .cache/decision-sets/set.jsonl \
-        --out crates/basal-cli/benchmark-data/v2
+    python3 tools/decision-sets/build_benchmark.py --out .cache/decision-sets/benchmark-v3-check
 
 No network, tokenizer or GPU. Inputs must match the published public-900 SHA-256 and the lock of the
 profile. Outputs are model-independent UTF-8 JSONL with LF, plus a manifest; an existing directory is
-refused. Users do not run this: the binary embeds the v2 output from crates/basal-cli/benchmark-data/v2.
+refused. Users do not run this: the binary embeds the v3 output from crates/basal-cli/benchmark-data/v3.
 
---profile v2 (default) keeps the key order and number literals of the sources, so that each payload
-parses to the request the source produces. `model` is removed from the name but its position is kept
-as null; benchmark sets the selected model in place. Sequential requests have no `model` key.
+--profile v3 (default) replaces the 22 facts requests of v2 with single-question act requests.
+Both v2 and v3 keep the source key order and number literals. The benchmark replaces each null
+`model` value in place with the selected model name. Sequential requests have no `model` key.
 --profile v1 reproduces the historical v1 files byte for byte. v1 sorts keys at every level, which
 reorders object-valued states, criteria and questions of some mixed.jsonl requests (docs/BENCHMARKS.md).
 
@@ -25,6 +24,8 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+COMMON_FEATURES = ("m15-multi-pl", "m15-mixed", "m15-evidence-choice-en")
+LEGACY_FEATURES = (*COMMON_FEATURES, "m15-facts-dates")
 PROFILES = {
     "v1": {
         "name": "public_900_and_synthetic_mixed_v1",
@@ -32,6 +33,7 @@ PROFILES = {
         "schema_version": 1,
         "sort_keys": True,
         "model_slot": False,
+        "features": LEGACY_FEATURES,
     },
     "v2": {
         "name": "public_900_and_synthetic_mixed_v2",
@@ -39,6 +41,15 @@ PROFILES = {
         "schema_version": 2,
         "sort_keys": False,
         "model_slot": True,
+        "features": LEGACY_FEATURES,
+    },
+    "v3": {
+        "name": "public_900_and_synthetic_mixed_v3",
+        "lock": "tools/decision-sets/benchmark-v3.lock.json",
+        "schema_version": 3,
+        "sort_keys": False,
+        "model_slot": True,
+        "features": (*COMMON_FEATURES, "m15-act-short"),
     },
 }
 DATASETS = {
@@ -52,7 +63,6 @@ DATASETS = {
     "boolq",
     "sst5",
 }
-FEATURE_IDS = {"m15-multi-pl", "m15-mixed", "m15-evidence-choice-en", "m15-facts-dates"}
 ORDER_PREFIX = "mixed-v1/7/"
 
 
@@ -186,17 +196,12 @@ def generate(set_path, profile):
         return records(raw)
 
     fanout = fixture("tools/reference/requests_fanout.jsonl")
-    features = [
-        row
-        for row in fixture("tools/reference/systemone_cases_1.5.jsonl")
-        if row["id"] in FEATURE_IDS
-    ]
-    if {row["id"] for row in features} != FEATURE_IDS or len(features) != len(
-        FEATURE_IDS
-    ):
-        raise ValueError(
-            "the mixed profile needs each of the four selected feature cases exactly once"
-        )
+    cases = fixture("tools/reference/systemone_cases_1.5.jsonl")
+    by_id = {row["id"]: row for row in cases}
+    if len(by_id) != len(cases):
+        raise ValueError("feature case IDs must be unique")
+    # Keep the cycle independent of fixture order so only the fourth slot changes in v3.
+    features = [by_id[name] for name in profile["features"]]
     docs = fixture("tools/bench/long_states.jsonl")
     mixed = [
         {
@@ -315,7 +320,7 @@ def main():
     parser.add_argument(
         "--set", type=Path, default=Path(".cache/decision-sets/set.jsonl")
     )
-    parser.add_argument("--profile", choices=sorted(PROFILES), default="v2")
+    parser.add_argument("--profile", choices=sorted(PROFILES), default="v3")
     parser.add_argument(
         "--out", type=Path, required=True, help="new directory; refuses overwriting"
     )

@@ -214,7 +214,7 @@ public sealed class BatchInputLine
     [JsonPropertyName("method")] public string Method { get; init; } = "POST";
     /// <summary>Route identifier <c>/v1/basal</c>; never fetched.</summary>
     [JsonPropertyName("url")] public string Url { get; init; } = "/v1/basal";
-    /// <summary>Native /v1/basal request, e.g. <c>JsonSerializer.SerializeToNode(decisionRequest)</c>.
+    /// <summary>Native /v1/basal request, e.g. <c>decisionRequest.ToJson()</c>.
     /// All lines must resolve to the same model; <c>stream: true</c> is refused.</summary>
     [JsonPropertyName("body")] public required JsonNode Body { get; init; }
     /// <summary>Additional fields. The current server refuses unknown fields.</summary>

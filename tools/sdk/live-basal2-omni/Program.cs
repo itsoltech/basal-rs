@@ -2,6 +2,7 @@
 using ITSOL.Basal;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using static ITSOL.Basal.Questions;
 
 var rootIndex=Array.IndexOf(args,"--measurement-artifacts");
@@ -17,6 +18,10 @@ try {await client.DecideAsync(JsonValue.Create("diagnostic")!,diagnostic,new Dec
 catch(ArgumentException){rejected=true;}
 if(!rejected)throw new InvalidOperationException("Empty media accepted");
 Emit(new {sdk="csharp-map",check="empty-media",status="local-rejection"});
+var wire = new JsonSerializerOptions {
+    PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+    Converters = { new JsonStringEnumConverter(JsonNamingPolicy.SnakeCaseLower) }
+};
 foreach(var line in File.ReadLines(Path.Combine(root,"inputs/cases.jsonl"))) {
     var c=JsonNode.Parse(line)!.AsObject();
     if(c["media"] is not null&&Environment.GetEnvironmentVariable("BASAL_MEDIA")!="1")continue;
@@ -30,11 +35,7 @@ foreach(var line in File.ReadLines(Path.Combine(root,"inputs/cases.jsonl"))) {
         if(encoding=="data-url")data=$"data:{TextValue(m,"mime")};base64,{data}";
         return type=="image"?Media.Image(data):Media.Audio(data);
     }).ToArray();
-    var facts=c["facts"]?.GetValue<string>() switch {
-        null=> (FactsMode?)null, "off"=>FactsMode.Off, "auto"=>FactsMode.Auto,
-        _=>throw new ArgumentException("Invalid diagnostic facts")
-    };
-    var options=new DecisionOptions(Model:Environment.GetEnvironmentVariable("BASAL_MODEL"),Facts:facts,Lang:c["lang"]?.GetValue<string>(),Media:media,Detail:c["detail"]?.GetValue<string>()) {
+    var options=new DecisionOptions(Model:Environment.GetEnvironmentVariable("BASAL_MODEL"),Errors:c["errors"]?.GetValue<string>(),Trace:c["trace"]?.GetValue<bool>(),Lang:c["lang"]?.GetValue<string>(),Media:media,Detail:c["detail"]?.GetValue<string>()) {
         Think=c["think"]?.GetValue<string>(),ThinkText=c["think_text"]?.GetValue<bool>(),EarlyExit=c["early_exit"]?.GetValue<string>()
     };
     var response=await client.DecideAsync(c["state"]!.DeepClone(),definitions,options);
@@ -53,29 +54,30 @@ foreach(var line in File.ReadLines(Path.Combine(root,"inputs/cases.jsonl"))) {
 static void Emit(object value)=>Console.WriteLine(JsonSerializer.Serialize(value));
 static string TextValue(JsonObject o,string key)=>o[key]!.GetValue<string>();
 static Dictionary<string,string> Criteria(JsonObject o)=>o["criteria"]!.Deserialize<Dictionary<string,string>>()!;
-static MultiOptions Selection(JsonObject q)=>new(q["threshold"]?.GetValue<double>(),q["min"]?.GetValue<int>(),q["max"]?.GetValue<int>(),q["objective"]?.GetValue<string>()??"threshold",q["exclusive"]?.Deserialize<string[]>(),q["fallback"]?.GetValue<string>(),q["fallback_threshold"]?.GetValue<double>());
-static QuestionSpec Definition(JsonObject q) {
-    var instruction=q["instructions"]?.GetValue<string>()??"";
-    return TextValue(q,"type") switch {
-        "choice"=>Choice(instruction,Criteria(q)),
-        "noul"=>Noul(instruction),
-        "score"=>Score(instruction,q["criteria"]!.Deserialize<string[]>()!),
-        "multi"=>Multi(instruction,Criteria(q),Selection(q)),
-        "act"=>Act(instruction,q["costs"]!.Deserialize<Dictionary<string,Dictionary<string,double>>>()!,new ActOptions(q["criteria"]?.Deserialize<Dictionary<string,string>>(),DeferAction:q["defer_action"]?.GetValue<string>(),MaxError:q["max_error"]?.GetValue<double>())),
-        "tool"=>Tool(instruction,q["tools"]!.AsArray().Select(v=>v!.AsObject()).ToArray(),new ToolOptions(q["extra"]?.Deserialize<string[]>(),q["rank"]?.GetValue<int>(),q["multi"]?.GetValue<bool>()??false,q["max_error"]?.GetValue<double>(),Selection(q),q["description_chars"]?.GetValue<int>())),
-        "classify"=>Classify(instruction,q["labels"]!,new ClassifyOptions(q["multi_label"]?.GetValue<bool>()??false,q["none"]?.GetValue<bool>()??false,Risks(q),q["option_keys"]?.GetValue<string>()=="hide"?OptionKeys.Hide:OptionKeys.Show,Selection(q))),
-        "verify"=>Verify(instruction,q["claims"]!,new VerifyOptions(q["binary"]?.GetValue<bool>()??false,Risks(q))),
-        "compress"=>Compress(instruction,new CompressOptions(q["unit"]?.GetValue<string>()??"sentence",q["keep_ratio"]?.GetValue<double>(),q["threshold"]?.GetValue<double>(),q["min_keep"]?.GetValue<int>())),
-        "extract"=>Extract(instruction,q["schema"]!.AsObject()),
-        _=>throw new ArgumentException("Unsupported diagnostic question")
+QuestionSpec Definition(JsonObject q) {
+    var instruction = TextValue(q, "instructions");
+    T Options<T>() => q.Deserialize<T>(wire)!;
+    return TextValue(q, "type") switch {
+        "choice" => Choice(instruction, Criteria(q), Options<ChoiceOptions>()),
+        "noul" => Noul(instruction, Options<EvidenceOptions>()),
+        "score" => Score(instruction, q["criteria"]!.Deserialize<string[]>()!, Options<EvidenceOptions>()),
+        "multi" => Multi(instruction, Criteria(q), Options<MultiOptions>()),
+        "act" => Act(instruction, q["costs"]!.Deserialize<Dictionary<string,Dictionary<string,double>>>()!, Options<ActOptions>()),
+        "tool" => Tool(instruction, q["tools"]!.AsArray().Select(v => v!.AsObject()).ToArray(),
+            Options<ToolOptions>() with { Selection = Options<MultiOptions>() with { AskIf = null, DependsOn = null } }),
+        "rank" => q["candidates"] switch {
+            JsonObject map => Rank(instruction, map.Deserialize<Dictionary<string,string>>()!, Options<RankOptions>()),
+            JsonArray list when list.All(v => v is JsonObject) => Rank(instruction, list.Deserialize<RankCandidate[]>()!, Options<RankOptions>()),
+            JsonArray list => Rank(instruction, list.Deserialize<string[]>()!, Options<RankOptions>()),
+            _ => throw new ArgumentException("Unsupported rank candidates")
+        },
+        _ => throw new ArgumentException("Unsupported diagnostic question")
     };
 }
-static IReadOnlyList<double>? Risks(JsonObject q)=>q["max_error"] switch {null=>null,JsonArray a=>a.Deserialize<double[]>(),var v=>new[]{v.GetValue<double>()}};
-static object Project(AnswerResult a)=>a switch {
-    ClassifyResult v=>new {type="classify",experimental=v.Experimental,scores=v.Scores,label=v.Label,top_label=v.TopLabel,confidence=v.Confidence,automated=v.Automated,labels=v.Labels,set_confidence=v.SetConfidence},
-    VerifyResult v=>new {type="verify",experimental=v.Experimental,claims=v.Claims,all_supported=v.AllSupported,not_supported=v.NotSupported},
-    CompressResult v=>new {type="compress",experimental=v.Experimental,compressed=v.Compressed,kept=v.Kept,units=v.Units,unit=v.Unit,original_chars=v.OriginalChars,compressed_chars=v.CompressedChars,ratio=v.Ratio},
-    ExtractResult v=>new {type="extract",experimental=v.Experimental,data=v.Data,fields=v.Fields},
+static object? Project(AnswerResult? a) => a switch {
+    null => null,
+    QuestionError v => new { error=v.Error, code=v.Code, decision_rules_code=v.DecisionRulesCode },
+    RankResult v => new { type="rank", experimental=v.Experimental, top=v.Top, ranking=v.Ranking, candidates=v.Candidates, requests=v.Requests },
     ChoiceResult v=>new {type="choice",choice=v.Choice,confidence=v.Confidence,probabilities=v.Probabilities},
     NoulResult v=>new {type="noul",noul=v.Noul,confidence=v.Confidence,probabilities=v.Probabilities},
     ScoreResult v=>new {type="score",score=v.Score,confidence=v.Confidence,legend=v.Legend,probabilities=v.Probabilities},

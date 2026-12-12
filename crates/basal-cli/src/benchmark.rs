@@ -129,6 +129,7 @@ impl Server {
             std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).context("binding benchmark listener")?;
         let addr = listener.local_addr()?;
         let opts = ServeOptions {
+            api: Default::default(),
             mcp: crate::mcp::Switch::Off,
             systemone_dialect: crate::serve::SystemOneDialect::TypeSafe,
             log_decisions: None,
@@ -297,6 +298,7 @@ fn model_files(model: &ModelArgs, g: &GpuArgs, report: &mut Value) -> Result<(Pa
     } else {
         model.dir()?
     };
+    g.state_store.check_location(&dir)?;
     let checkpoint_bytes = basal_core::checkpoint::bytes(&dir).context("checkpoint size")?;
     report["model"]["checkpoint_bytes"] = json!(checkpoint_bytes);
     let source = crate::config::model_ref(&model.model)?.source_name();
@@ -329,6 +331,8 @@ pub(crate) fn gemma_decoder_bytes(
         u1_layers: Vec<usize>,
         #[serde(default)]
         u1_embed: bool,
+        #[serde(default)]
+        physical_compact: bool,
     }
 
     ensure!(host_layers <= cfg.layers.len(), "gemma_host_layers exceeds the layer count");
@@ -358,6 +362,7 @@ pub(crate) fn gemma_decoder_bytes(
     } else {
         bytes.host += table;
     }
+    let fp8 = crate::row_fp8() && !gauge.physical_compact && cfg.text_only && cfg.moe.is_none() && host_layers == 0;
     for (i, layer) in cfg.layers.iter().enumerate() {
         let mut heads = 2 * layer.heads as u64; // Q and O
         if !layer.shared_kv {
@@ -374,7 +379,15 @@ pub(crate) fn gemma_decoder_bytes(
             projections += mlp;
         }
         // 32 weights per U1 group on CUDA: 16 bytes of codes and one FP16 scale.
-        bytes.gpu += if packed { projections / 32 * 18 } else { projections * 2 };
+        bytes.gpu += if packed {
+            projections / 32 * 18
+        } else if fp8 && (2..cfg.layers.len().saturating_sub(2)).contains(&i) {
+            // FP8 codes plus one FP32 scale per output row of Q, K, V, O, gate, up and down.
+            let rows = (heads - layer.heads as u64) * layer.head_dim as u64 + 2 * h + 2 * layer.intermediate as u64;
+            projections + 4 * rows
+        } else {
+            projections * 2
+        };
         if let Some(moe) = &cfg.moe {
             let router = 2 * h * moe.experts as u64;
             let experts = router * 3 * moe.intermediate as u64;
@@ -651,6 +664,8 @@ fn execute(
         loaded?;
         monitored.push((d, other, probe));
     }
+    // Hash the checkpoint before monitoring and the HTTP readiness deadline.
+    engine.manifest.model_content_id()?;
     // runtime watermarks: from here through the drained shutdown of every phase
     for pool in &mut pools {
         pool.reset("reset before the workloads");

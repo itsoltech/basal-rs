@@ -20,6 +20,7 @@ use crate::planner::{
 };
 use crate::prompt::{render_model_with_layout, ChatStyle, OptionOrders, PromptFormat, PromptLayout};
 use crate::request::{DecideError, Item};
+use crate::reread;
 use crate::tokenize::BasalTokenizer;
 
 /// A forward implementation: packed rows in, letter logits (float32, before softmax) of every readout out.
@@ -333,7 +334,7 @@ impl AutoOrderSettings {
 
 pub struct Engine<B: Backend> {
     pub manifest: ModelManifest,
-    pub tok: BasalTokenizer,
+    pub tok: Arc<BasalTokenizer>,
     pub backend: B,
     /// How the questions of one request are run by `decide` (default: shared-prefix tree).
     pub request_batching: Batching,
@@ -350,6 +351,7 @@ pub struct Engine<B: Backend> {
     /// Keep the joint fit after the first round of grouped large choices in [`PlanOutput::first_round`] (evaluation).
     pub trace_large_choice: bool,
     auto_orders: AutoOrderSettings,
+    reread: Option<reread::Settings>,
     overflow: crate::overflow::OverflowSettings,
     thinking: Option<crate::thinking::Thinking<B>>,
     /// Stop token of background work, checked between rounds ([`Engine::set_stop_token`]); `None` online.
@@ -357,14 +359,28 @@ pub struct Engine<B: Backend> {
 }
 
 impl<B: Backend> Engine<B> {
-    pub fn new(manifest: ModelManifest, backend: B) -> Result<Self> {
+    pub fn new(mut manifest: ModelManifest, backend: B) -> Result<Self> {
+        // A library caller can load a generic manifest before choosing a CUDA implementation.
+        if manifest.two_way.is_some()
+            && manifest.calibration_provenance.content_sha256.is_some()
+            && manifest.calibration_unvalidated.is_none()
+        {
+            let execution = backend.describe();
+            if !manifest.matches_projection_mode(&execution) {
+                ensure!(
+                    !manifest.calibration_provenance.strict,
+                    "native FP8/U1 is not certified by the supplied calibration"
+                );
+                manifest.invalidate_limits("native FP8/U1 execution is not certified, only temperatures retained");
+            }
+        }
         let tok = BasalTokenizer::load_for(&manifest.dir.join("tokenizer.json"), manifest.chat_style)?;
         if manifest.chat_style != ChatStyle::Qwen35 && tok.token_id(&manifest.bos_token).is_none() {
             bail!("bos token {} is not in the vocabulary", manifest.bos_token);
         }
         Ok(Self {
             manifest,
-            tok,
+            tok: Arc::new(tok),
             backend,
             request_batching: Batching::Tree,
             mark_state: false,
@@ -374,6 +390,7 @@ impl<B: Backend> Engine<B> {
             large_choice_strategy: crate::large_choice::Strategy::DEFAULT,
             trace_large_choice: false,
             auto_orders: AutoOrderSettings::default(),
+            reread: None,
             overflow: crate::overflow::OverflowSettings::default(),
             thinking: None,
             stop: None,
@@ -391,6 +408,7 @@ impl<B: Backend> Engine<B> {
         e.large_choice_strategy = self.large_choice_strategy;
         e.trace_large_choice = self.trace_large_choice;
         e.auto_orders = self.auto_orders;
+        e.reread = self.reread;
         e.overflow = self.overflow;
         e.thinking = self.thinking.as_ref().map(crate::thinking::Thinking::fork).transpose()?;
         Ok(e)
@@ -430,6 +448,9 @@ impl<B: Backend> Engine<B> {
         gate: Arc<crate::gate::Gate>,
         class: WorkClass,
     ) -> std::result::Result<(), ExecutionError> {
+        if class == WorkClass::Background && self.reread.is_some() {
+            return Err(ExecutionError::Unsupported { reason: reread::UNBOUNDED.into() });
+        }
         self.backend.set_device_work_class(device, gate.clone(), class)?;
         if let Some(t) = &mut self.thinking {
             t.backend.set_device_work_class(device, gate, class)?;
@@ -452,6 +473,26 @@ impl<B: Backend> Engine<B> {
 
     pub fn auto_orders(&self) -> AutoOrderSettings {
         self.auto_orders
+    }
+
+    /// Configure conditional second reads before planning requests. None restores single-pass decisions.
+    pub fn set_reread(
+        &mut self,
+        settings: Option<reread::Settings>,
+    ) -> std::result::Result<(), reread::InvalidSettings> {
+        if let Some(settings) = settings {
+            if self.stop.is_some() {
+                return Err(reread::InvalidSettings::Background);
+            }
+            settings.validate(self)?;
+        }
+        self.reread = settings;
+        Ok(())
+    }
+
+    /// Upstream model metadata and decision-rule signature, or JSON null when disabled.
+    pub fn reread_profile(&self) -> Value {
+        json!(self.reread)
     }
 
     pub fn set_context_overflow(&mut self, settings: crate::overflow::OverflowSettings) {
@@ -708,7 +749,11 @@ impl<B: Backend> Engine<B> {
         let (probs, p_avg, p_cal) = if self.manifest.prompt_format == PromptFormat::Two {
             let probs: Vec<Vec<f64>> = letter_logits.iter().map(|l| decision::softmax32(l)).collect();
             let p_avg = decision::canonical_average32(&perms, &probs);
-            let p_cal = decision::calibrate32(&p_avg, temperature);
+            let p_cal = if self.reread.is_some() {
+                reread::calibrate(&p_avg, temperature)
+            } else {
+                decision::calibrate32(&p_avg, temperature)
+            };
             (probs, p_avg, p_cal)
         } else {
             let probs: Vec<Vec<f64>> = if exit {
@@ -727,6 +772,7 @@ impl<B: Backend> Engine<B> {
     pub fn plan_options(&self) -> PlanOptions {
         PlanOptions {
             overflow: self.overflow,
+            reread: self.reread,
             mark_state: self.mark_state && self.manifest.two_way.is_none(),
             large_choice: self.large_choice,
             large_choice_strategy: self.large_choice_strategy,
@@ -785,14 +831,6 @@ impl<B: Backend> Engine<B> {
         self.with_planner(|p| p.plan_request_as(body, dialect)).map_err(PlanError::into_decide)
     }
 
-    fn plan_decision_request_as(
-        &self,
-        body: &Value,
-        dialect: crate::request::Dialect,
-    ) -> Result<RequestPlan, DecideError> {
-        self.with_planner(|p| p.plan_decision_request_as(body, dialect)).map_err(PlanError::into_decide)
-    }
-
     /// Plan validated items (see [`Engine::plan_request`]).
     pub fn plan_items(&self, items: Vec<Item>) -> Result<RequestPlan> {
         self.with_planner(|p| p.plan_items(items)).map_err(|e| match e.into_decide() {
@@ -804,6 +842,9 @@ impl<B: Backend> Engine<B> {
     /// Whether this engine can run background work (its backend's support for forwards of up to
     /// `forward_max_tokens`).
     pub fn background_support(&self) -> BackgroundSupport {
+        if self.reread.is_some() {
+            return BackgroundSupport::Unsupported(reread::UNBOUNDED.into());
+        }
         if let Some(t) = &self.thinking {
             let support = t.backend.background_support(t.caps.settings.max_len);
             if !support.is_supported() {
@@ -870,6 +911,9 @@ impl<B: Backend> Engine<B> {
     /// Prepare this engine (a background fork) for background work: [`Backend::configure_background`]. Call it
     /// before setting the background work class of its devices.
     pub fn configure_background(&mut self) -> std::result::Result<(), ExecutionError> {
+        if self.reread.is_some() {
+            return Err(ExecutionError::Unsupported { reason: reread::UNBOUNDED.into() });
+        }
         if self.backend.work_health().is_none() {
             return Err(ExecutionError::Unsupported {
                 reason: "this backend reports no health of its GPU work, needed after a failed background call".into(),
@@ -923,7 +967,7 @@ impl<B: Backend> Engine<B> {
     /// candidates. Returns the final (calibrated) distribution of every planned question.
     /// Evidence spans of one question (upstream `Evidence.spans`): a separate canonical prompt forward in the
     /// original option order, including when decisions use another layout; empty when no token lies in the state.
-    fn evidence_for(&mut self, item: &Item, limit: Option<usize>) -> Result<Value> {
+    fn evidence_for(&mut self, item: &Item) -> Result<Value> {
         ensure!(self.manifest.two_way.is_none(), "evidence requires a causal decision prompt");
         let Some(inp) =
             crate::evidence::input_format(&self.tok, &self.manifest.bos_token, item, self.manifest.prompt_format)?
@@ -931,7 +975,7 @@ impl<B: Backend> Engine<B> {
             return Ok(Value::Array(vec![]));
         };
         let (ls, le) = self.backend.evidence_scores(&inp.ids, inp.t0, inp.t1)?;
-        Ok(crate::evidence::spans(&ls, &le, &inp, &item.state, limit))
+        Ok(crate::evidence::spans(&ls, &le, &inp, &item.state))
     }
 
     pub fn run_plan(&mut self, plan: &RequestPlan) -> Result<PlanOutput> {
@@ -971,101 +1015,36 @@ impl<B: Backend> Engine<B> {
     /// (first round, then the final round of grouped large choices), as a server batches waiting requests.
     pub fn run_plans(&mut self, plans: &[&RequestPlan]) -> Result<Vec<PlanOutput>> {
         self.check_stop()?;
-        ensure!(
-            plans.iter().all(|plan| plan.isolated_prompts == self.manifest.two_way.is_some()),
-            "request plan and engine disagree on two-way reading"
-        );
+        for plan in plans {
+            ensure!(
+                plan.isolated_prompts == self.manifest.two_way.is_some(),
+                "request plan and engine disagree on two-way reading"
+            );
+            ensure!(plan.reread == self.reread, "request plan and engine disagree on reread settings");
+        }
         let mut outputs = self.run_decision_plans(plans)?;
         self.apply_thinking(plans, &mut outputs)?;
-        if !plans.iter().any(|p| p.tasks.is_some()) {
-            return Ok(outputs);
-        }
-        let mut continuations = Vec::new();
-        let mut owners = Vec::new();
-        for (i, plan) in plans.iter().enumerate() {
-            if !outputs[i].context_errors.is_empty() || outputs[i].thinking_error.is_some() {
-                continue;
-            }
-            let Some(mut task) = plan.tasks.clone() else { continue };
-            let raw = plan_response(&self.manifest.name, plan, &outputs[i])?;
-            if let Some(mut body) = task.second_round(&raw, self.manifest.prompt_format.max_options())? {
-                body["model"] = self.manifest.name.clone().into();
-                if let Some(policy) = &plan.early_exit {
-                    body["early_exit"] = policy.clone().into();
-                }
-                if self.thinking.is_some() {
-                    body["think"] = "off".into();
-                }
-                match self.plan_decision_request_as(&body, plan.dialect) {
-                    Ok(next) => {
-                        continuations.push(next);
-                        owners.push((i, task, raw));
-                    }
-                    Err(DecideError::Unsupported(errors))
-                        if errors.iter().any(|e| e.kind == "context_length_exceeded") =>
-                    {
-                        outputs[i].context_errors = errors;
-                    }
-                    Err(error) => outputs[i].task_error = Some(error.to_string()),
-                }
-            } else {
-                let empty = serde_json::Map::new();
-                let thresholds = if plan.media.is_some() { &empty } else { &self.manifest.task_thresholds };
-                outputs[i].task_response = Some(task.finish(raw, None, thresholds)?);
-            }
-        }
-        if !continuations.is_empty() {
-            self.check_stop()?;
-            // These are primitive plans only: extraction has exactly one dependent continuation, on this engine.
-            let refs: Vec<_> = continuations.iter().collect();
-            let second = self.run_decision_plans(&refs)?;
-            for ((next, output), (i, task, mut raw)) in continuations.iter().zip(second).zip(owners) {
-                if !output.context_errors.is_empty() {
-                    outputs[i].context_errors = output.context_errors;
-                    continue;
-                }
-                let next = plan_response(&self.manifest.name, next, &output)?;
-                for key in ["input_tokens", "branches", "second_order_branches"] {
-                    if let Some(n) = next["usage"][key].as_u64() {
-                        let old = raw["usage"][key].as_u64().unwrap_or(0);
-                        raw["usage"][key] = old.saturating_add(n).into();
-                    }
-                }
-                if let Some(n) = next["usage"]["longest_prompt_tokens"].as_u64() {
-                    raw["usage"]["longest_prompt_tokens"] =
-                        n.max(raw["usage"]["longest_prompt_tokens"].as_u64().unwrap_or(0)).into();
-                }
-                // Continuations use the original state too. Report the most extensive actual cut of either round.
-                if next["usage"]["truncated"]["dropped_tokens"].as_u64().unwrap_or(0)
-                    > raw["usage"]["truncated"]["dropped_tokens"].as_u64().unwrap_or(0)
-                {
-                    raw["usage"]["truncated"] = next["usage"]["truncated"].clone();
-                }
-                let empty = serde_json::Map::new();
-                let thresholds = if plans[i].media.is_some() { &empty } else { &self.manifest.task_thresholds };
-                outputs[i].task_response = Some(task.finish(raw, Some(&next), thresholds)?);
-            }
-        }
         Ok(outputs)
     }
 
     fn run_decision_plans(&mut self, plans: &[&RequestPlan]) -> Result<Vec<PlanOutput>> {
         self.check_stop()?;
-        // Isolate active requests before flattening. Off siblings retain their ordinary joint Tree batches.
-        if plans.len() > 1 && plans.iter().any(|p| p.early_exit.as_deref().is_some_and(|s| s != "off")) {
-            let mut out: Vec<Option<PlanOutput>> = (0..plans.len()).map(|_| None).collect();
-            let ordinary: Vec<_> =
-                plans.iter().enumerate().filter(|(_, p)| p.early_exit.as_deref().is_none_or(|s| s == "off")).collect();
-            let refs: Vec<_> = ordinary.iter().map(|(_, p)| **p).collect();
-            for ((i, _), result) in ordinary.into_iter().zip(self.run_decision_plans(&refs)?) {
-                out[i] = Some(result);
-            }
-            for (i, plan) in
-                plans.iter().enumerate().filter(|(_, p)| p.early_exit.as_deref().is_some_and(|s| s != "off"))
-            {
-                out[i] = Some(self.run_decision_plans(&[plan])?.remove(0));
-            }
-            return out.into_iter().map(|v| v.context("missing isolated request output")).collect();
+        // Active exits are request-local. With reread enabled, isolate media sessions too so the
+        // remaining text requests can share both the first and the conditional forwards.
+        let reread = self.reread.is_some();
+        let isolated = |plan: &RequestPlan| {
+            plan.early_exit.as_deref().is_some_and(|s| s != "off") || (reread && plan.media.is_some())
+        };
+        if plans.len() > 1 && plans.iter().any(|p| isolated(p)) {
+            let shared: Vec<_> = plans.iter().copied().filter(|p| !isolated(p)).collect();
+            let mut outputs = self.run_decision_plans(&shared)?.into_iter();
+            return plans
+                .iter()
+                .map(|p| {
+                    if isolated(p) { self.run_decision_plans(std::slice::from_ref(p))?.pop() } else { outputs.next() }
+                        .context("missing isolated request output")
+                })
+                .collect();
         }
         if plans.iter().any(|p| p.media.is_some()) {
             let mut results = Vec::with_capacity(plans.len());
@@ -1089,7 +1068,7 @@ impl<B: Backend> Engine<B> {
         let request_of = |i| offs.partition_point(|&off| off <= i);
         let mut results = self.run_with_policy(&all, self.request_batching, policy, request_of)?;
         // A dependent prompt may overflow even after the planner's heuristic probe. Refuse its whole plan,
-        // including sibling grouped questions and task continuations, while keeping other requests in the batch.
+        // including sibling grouped questions, while keeping other requests in the batch.
         let mut context_errors = vec![Vec::new(); plans.len()];
         let mut second_tokens = vec![0usize; all.len()];
         if self.manifest.orders == OptionOrders::Auto {
@@ -1111,11 +1090,12 @@ impl<B: Backend> Engine<B> {
                             self.manifest.prompt_format,
                             self.manifest.chat_style,
                             self.manifest.layout,
+                            2,
                             None,
                             None,
                         )?;
                         redo.orders.remove(0);
-                        if let Some(error) = self.prepared_context_error(&redo) {
+                        if let Some(error) = self.prepared_context_error(&redo, || plan.owner(i - off)) {
                             // Discard the reversed orders already queued for this plan; skip its other questions.
                             reverse.truncate(queued);
                             owners.truncate(queued);
@@ -1143,6 +1123,13 @@ impl<B: Backend> Engine<B> {
                 results[i] = self.finish_readout(&both, logits, policy.is_some_and(|s| s != "off"));
             }
         }
+        let mut rereads = if let Some(settings) = self.reread {
+            // Free the flattened copy before rendering any doubled states.
+            drop(all);
+            self.reread_pass(settings, plans, &offs, &mut results, &mut context_errors)?
+        } else {
+            Vec::new()
+        };
         // grouped large choices: further rounds until each has asked its final group; the questions of all plans
         // share the forwards of a round
         let strategy = self.large_choice_strategy;
@@ -1191,10 +1178,11 @@ impl<B: Backend> Engine<B> {
                 for g in round {
                     self.check_stop()?;
                     let mut sub = l.item.clone();
+                    sub.scalar_keys = None;
                     sub.keys = g.iter().map(|&i| l.item.keys[i].clone()).collect();
                     sub.options = g.iter().map(|&i| l.item.options[i].clone()).collect();
                     let p = self.prepare_orders(sub, if last { 2 } else { strategy.screen_orders })?;
-                    if let Some(error) = self.prepared_context_error(&p) {
+                    if let Some(error) = self.prepared_context_error(&p, || &l.item.name) {
                         // `large` is in plan order, so this plan's queued groups (also those of its other grouped
                         // questions) form the tail. Discard them all, keeping both vectors aligned.
                         while owners.last().is_some_and(|&(queued, _, _)| large[queued].owner == l.owner) {
@@ -1300,13 +1288,10 @@ impl<B: Backend> Engine<B> {
                 self.check_stop()?;
             }
             for (item, _) in &finals {
-                evidence.push(if item.evidence { Some(self.evidence_for(item, plan.evidence_limit)?) } else { None });
+                evidence.push(if item.evidence { Some(self.evidence_for(item)?) } else { None });
             }
-            outs.push(PlanOutput {
+            let mut out = PlanOutput {
                 context_errors: Vec::new(),
-                task_response: None,
-                task_error: None,
-                asset_media_tokens: None,
                 longest_prompt_tokens,
                 finals,
                 final_round_tokens,
@@ -1316,25 +1301,119 @@ impl<B: Backend> Engine<B> {
                 evidence,
                 second_order_branches,
                 ..Default::default()
-            });
+            };
+            if let Some(usage) = rereads.get_mut(pi) {
+                out.include_reread(std::mem::take(usage));
+            }
+            outs.push(out);
         }
         Ok(outs)
     }
 
-    fn prepared_context_error(&self, prepared: &Prepared) -> Option<crate::request::FieldError> {
+    /// Run one shared batch of uncertain text branches or a single request's higher-detail image pass.
+    /// The initial and adaptive orders have already been merged into each first readout.
+    fn reread_pass(
+        &mut self,
+        settings: reread::Settings,
+        plans: &[&RequestPlan],
+        offsets: &[usize],
+        first: &mut [ItemResult],
+        errors: &mut [Vec<crate::request::FieldError>],
+    ) -> Result<Vec<reread::Usage>> {
+        let mut usage = vec![reread::Usage::default(); plans.len()];
+        let mut prepared = Vec::new();
+        let mut owners = Vec::new();
+        let mut images = None;
+        for (pi, (plan, &off)) in plans.iter().zip(offsets).enumerate() {
+            if !errors[pi].is_empty() {
+                continue;
+            }
+            if plan.media.is_none()
+                && plan.prepared.iter().flat_map(|p| &p.orders).any(|o| o.input_ids.len() > settings.max_tokens)
+            {
+                continue;
+            }
+            let mut candidates = settings.candidates(plan, &first[off..off + plan.prepared.len()]).peekable();
+            if candidates.peek().is_none() {
+                continue;
+            }
+            let layout = if let Some(media) = &plan.media {
+                ensure!(plans.len() == 1, "media reread requires one isolated request");
+                let Some(budget) = settings.higher_image_budget() else { continue };
+                if media.high_detail || media.image_count() == 0 {
+                    continue;
+                }
+                let processor = self.backend.media_processor().context("missing image processor for reread")?;
+                images = Some(processor.reread_images(media, budget)?);
+                PromptLayout::Canonical
+            } else {
+                PromptLayout::StateTwice
+            };
+            for (qi, i) in candidates {
+                let orders = first[off + i].probs.len();
+                if let Some(error) = images.as_ref().and_then(|m| usage[pi].asset_error(m, &plan.prepared[i], orders)) {
+                    errors[pi].push(error);
+                    return Ok(usage);
+                }
+                // No state-cache cut for state_twice. The first read's actual order count includes
+                // the reverse only on branches that ran it, including with --orders auto.
+                let redo = prepare_protocol(
+                    &self.tok,
+                    &self.manifest.bos_token,
+                    plan.prepared[i].item.clone(),
+                    self.manifest.prompt_format,
+                    self.manifest.chat_style,
+                    layout,
+                    orders,
+                    images.as_ref(),
+                    None,
+                )?;
+                if let Some(error) = self.prepared_context_error(&redo, || plan.owner(i)) {
+                    if images.is_some() {
+                        // Media never truncates. Refuse before starting the higher-detail session.
+                        errors[pi].push(error);
+                        return Ok(usage);
+                    }
+                    // A doubled state may overflow even though the original prompt fit.
+                    continue;
+                }
+                usage[pi].record(qi, &redo, images.as_ref());
+                owners.push(off + i);
+                prepared.push(redo);
+            }
+        }
+        if !prepared.is_empty() {
+            self.check_stop()?;
+            let second = if let Some(media) = &images {
+                self.run_prepared(&prepared, Some(media), self.request_batching)?
+            } else {
+                // Active early-exit requests were isolated by run_decision_plans. Two-way models
+                // cannot use the state_twice layout.
+                let policy = plans.first().and_then(|p| p.early_exit.as_deref());
+                self.run_with_policy(&prepared, self.request_batching, policy, |_| 0)?
+            };
+            for (i, result) in owners.into_iter().zip(second) {
+                first[i].p_cal = settings.combine(&first[i], result)?;
+            }
+        }
+        Ok(usage)
+    }
+
+    fn prepared_context_error<'a>(
+        &self,
+        prepared: &Prepared,
+        owner: impl FnOnce() -> &'a str,
+    ) -> Option<crate::request::FieldError> {
         let limit = self.manifest.config.max_positions();
         let longest = prepared.orders.iter().map(|o| o.input_ids.len()).max().unwrap_or(0);
-        (longest > limit).then(|| {
-            let name = prepared.item.name.split('#').next().unwrap_or(&prepared.item.name);
-            crate::planner::context_error(name, longest, limit, &self.manifest.name)
-        })
+        (longest > limit).then(|| crate::planner::context_error(owner(), longest, limit, &self.manifest.name))
     }
 
     fn run_media_plan(&mut self, plan: &RequestPlan) -> Result<PlanOutput> {
         let media = plan.media.as_deref().ok_or_else(|| anyhow::anyhow!("missing media plan"))?;
         self.check_stop()?;
         self.backend.begin_media(media)?;
-        let result = (|| -> Result<PlanOutput> {
+        let result = (|| -> Result<(PlanOutput, Vec<ItemResult>)> {
             self.check_stop()?;
             let prompts: Vec<&[u32]> =
                 plan.prepared.iter().flat_map(|p| p.orders.iter().map(|o| o.input_ids.as_slice())).collect();
@@ -1364,12 +1443,13 @@ impl<B: Backend> Engine<B> {
                             self.manifest.prompt_format,
                             self.manifest.chat_style,
                             self.manifest.layout,
+                            2,
                             Some(media),
                             None,
                         )?;
                         reverse.orders.remove(0);
-                        if let Some(error) = self.prepared_context_error(&reverse) {
-                            return Ok(PlanOutput { context_errors: vec![error], ..Default::default() });
+                        if let Some(error) = self.prepared_context_error(&reverse, || plan.owner(i)) {
+                            return Ok((PlanOutput { context_errors: vec![error], ..Default::default() }, Vec::new()));
                         }
                         owners.push(i);
                         redo.push(reverse);
@@ -1397,25 +1477,14 @@ impl<B: Backend> Engine<B> {
                     results[i] = self.finish(&both, all);
                 }
             }
-            let mut finals = Vec::with_capacity(plan.questions.len());
-            for question in &plan.questions {
-                match question {
-                    QuestionPlan::Direct(i) => finals.push((plan.prepared[*i].item.clone(), results[*i].p_cal.clone())),
-                    QuestionPlan::Multi { item, parts } => {
-                        finals.push((item.clone(), parts.iter().map(|&i| results[i].p_cal[0]).collect()))
-                    }
-                    QuestionPlan::Fixed(item) => finals.push((item.clone(), vec![1.0])),
-                    QuestionPlan::Groups { .. } => anyhow::bail!("grouped large choices are not supported with media"),
-                }
-            }
-            let n = finals.len();
-            Ok(PlanOutput {
-                context_errors: Vec::new(),
-                task_response: None,
-                task_error: None,
-                asset_media_tokens,
+            let media_tokens = asset_media_tokens.unwrap_or_else(|| {
+                media.items.iter().map(crate::media::Input::soft_tokens).sum::<usize>() * (prompts.len() + second)
+            });
+            let n = plan.questions.len();
+            let out = PlanOutput {
+                media_tokens,
                 longest_prompt_tokens,
-                finals,
+                finals: Vec::with_capacity(n),
                 final_round_tokens: extra_tokens,
                 extra_prompts: second,
                 finalists: vec![None; n],
@@ -1423,10 +1492,33 @@ impl<B: Backend> Engine<B> {
                 evidence: vec![None; n],
                 second_order_branches: (self.manifest.orders == OptionOrders::Auto).then_some(second),
                 ..Default::default()
-            })
+            };
+            Ok((out, results))
         })();
         self.backend.end_media();
-        result
+        let (mut out, mut results) = result?;
+        if !out.context_errors.is_empty() {
+            return Ok(out);
+        }
+        if let Some(settings) = self.reread.filter(|r| r.image.is_some()) {
+            let mut usage =
+                self.reread_pass(settings, &[plan], &[0], &mut results, std::slice::from_mut(&mut out.context_errors))?;
+            if !out.context_errors.is_empty() {
+                return Ok(out);
+            }
+            out.include_reread(usage.pop().context("missing media reread usage")?);
+        }
+        for question in &plan.questions {
+            match question {
+                QuestionPlan::Direct(i) => out.finals.push((plan.prepared[*i].item.clone(), results[*i].p_cal.clone())),
+                QuestionPlan::Multi { item, parts } => {
+                    out.finals.push((item.clone(), parts.iter().map(|&i| results[i].p_cal[0]).collect()))
+                }
+                QuestionPlan::Fixed(item) => out.finals.push((item.clone(), vec![1.0])),
+                QuestionPlan::Groups { .. } => anyhow::bail!("grouped large choices are not supported with media"),
+            }
+        }
+        Ok(out)
     }
 
     fn apply_thinking(&mut self, plans: &[&RequestPlan], outputs: &mut [PlanOutput]) -> Result<()> {
@@ -1434,7 +1526,11 @@ impl<B: Backend> Engine<B> {
         let Some(thinking) = &mut self.thinking else { return Ok(()) };
         for (plan, out) in plans.iter().zip(outputs) {
             out.thoughts = vec![None; out.finals.len()];
-            if plan.thinking.mode == ThinkMode::Off || plan.truncated.is_some() || !out.context_errors.is_empty() {
+            if plan.thinking.mode == ThinkMode::Off
+                || plan.truncated.is_some()
+                || plan.media.is_some()
+                || !out.context_errors.is_empty()
+            {
                 continue;
             }
             // Complete p1 answer validation too (e.g. act without a required defer action) before any generation.
@@ -1484,19 +1580,48 @@ impl<B: Backend> Engine<B> {
                 out.think_questions += 1;
                 *probabilities = p2;
                 recalibrate_item(item, &thinking.manifest);
+                if let Some(mut policy) = plan.options.as_ref().and_then(|o| o.policy(&item.name)).cloned() {
+                    policy.recalibrate(&thinking.manifest);
+                    out.thought_policies.insert(item.name.clone(), policy);
+                }
                 out.thoughts[i] = Some(thought.details);
             }
         }
         Ok(())
     }
 
-    /// Prompts of the final rounds are not known before the first round; `usage.input_tokens` counts the first round.
+    /// Run a complete request, including dependent rounds and conditional second reads.
     pub fn decide(&mut self, body: &Value) -> Result<Value, DecideError> {
         self.decide_as(body, crate::request::Dialect::TypeSafe)
     }
 
+    /// Lightweight rank planner using this engine's existing tokenizer and limits.
+    pub fn rank_settings(&self) -> crate::ranking::Settings {
+        crate::ranking::Settings {
+            model: self.manifest.name.clone(),
+            max_options: self.manifest.prompt_format.max_options(),
+            context: self.manifest.config.max_positions(),
+            tokenizer: self.tok.clone(),
+            thinking: self.thinking.as_ref().map(|t| t.caps.clone()),
+            early_exit: self.backend.early_exit_caps().cloned(),
+            orders: self.manifest.orders,
+            max_prompt_bytes: crate::budget::MAX_TEXT_BYTES,
+        }
+    }
+
     /// [`Engine::decide`] with the conventions of an endpoint dialect.
     pub fn decide_as(&mut self, body: &Value, dialect: crate::request::Dialect) -> Result<Value, DecideError> {
+        if dialect == crate::request::Dialect::Upstream && crate::ranking::needs_session(body) {
+            let mut session = self.rank_settings().start(body.clone(), crate::rank::MAX_CANDIDATES)?;
+            while let Some((part, sub)) = session.work()? {
+                session.accept(part, self.decide_ordinary(&sub, dialect))?;
+            }
+            return session.finish();
+        }
+        self.decide_ordinary(body, dialect)
+    }
+
+    fn decide_ordinary(&mut self, body: &Value, dialect: crate::request::Dialect) -> Result<Value, DecideError> {
         let plan = self.plan_request_as(body, dialect)?;
         let finals = self.run_plan(&plan)?;
         plan_response(&self.manifest.name, &plan, &finals)
@@ -1567,7 +1692,7 @@ pub fn prepare_format_with_layout(
     fmt: PromptFormat,
     layout: PromptLayout,
 ) -> Result<Prepared> {
-    prepare_protocol(tok, bos, item, fmt, ChatStyle::Llama, layout, None, None)
+    prepare_protocol(tok, bos, item, fmt, ChatStyle::Llama, layout, 2, None, None)
 }
 
 /// Upper bound of a rendered prompt of `item` with `opts` (template text, the item's strings and media
@@ -1608,6 +1733,7 @@ pub(crate) fn prepare_protocol(
     fmt: PromptFormat,
     chat: ChatStyle,
     layout: PromptLayout,
+    order_count: usize,
     media: Option<&crate::media::ProcessedMedia>,
     budget: Option<&PlanBudget>,
 ) -> Result<Prepared> {
@@ -1627,7 +1753,7 @@ pub(crate) fn prepare_protocol(
     let question = tok.defang(&item.question);
     let options: Vec<_> = item.options.iter().map(|o| tok.defang(o)).collect();
     let mut orders = Vec::new();
-    for perm in decision::orders(k) {
+    for perm in decision::orders(k).into_iter().take(order_count) {
         let opts: Vec<&str> = perm.iter().map(|&j| options[j].as_ref()).collect();
         let mut rendered = match budget {
             Some(b) => Some(b.reserve(PlanStage::Tokens, render_bound(bos, &state, &question, &opts, media))?),
@@ -1713,26 +1839,27 @@ struct Large {
     first_round: Option<Vec<f64>>,
 }
 
-/// Answers of a planned request: final distribution per question, and the prompt tokens of the rounds after the
-/// first of grouped large choices (counted in `usage.input_tokens`).
+/// Answers of a planned request, including prompt tokens of all rounds after the first.
 #[derive(Default)]
 pub struct PlanOutput {
+    thought_policies: std::collections::HashMap<String, crate::risk::Policy>,
     thoughts: Vec<Option<Value>>,
     think_tokens: usize,
     think_questions: usize,
     /// Full cause-chain text of a request-local thinking failure, preserved for repeated response building.
     thinking_error: Option<String>,
-    /// Context refusal of this plan only; no partial answers or further task rounds are served.
+    /// Context refusal of this plan only; no partial answers are served.
     context_errors: Vec<crate::request::FieldError>,
-    task_response: Option<Value>,
-    task_error: Option<String>,
-    asset_media_tokens: Option<usize>,
+    /// Count all media occurrences at the actual budget of each read.
+    media_tokens: usize,
+    /// Sorted in question order, present even for zero branches when the pass was enabled.
+    reread_questions: Option<Vec<usize>>,
     pub finals: Vec<(Item, Vec<f64>)>,
     pub second_order_branches: Option<usize>,
-    /// Longest executed prompt, including an adaptive reversed order.
+    /// Longest executed prompt, including adaptive orders and second reads.
     pub longest_prompt_tokens: usize,
     pub final_round_tokens: usize,
-    /// Prompts of the rounds after the first (grouped large choices).
+    /// Additional prompts (grouped large choices, adaptive orders and second reads).
     pub extra_prompts: usize,
     /// Final group of each grouped large choice (same order as `finals`).
     pub finalists: Vec<Option<Vec<usize>>>,
@@ -1757,32 +1884,44 @@ pub enum QuestionPlan {
 
 #[derive(Clone, Debug)]
 pub struct RequestPlan {
+    pub(crate) options: Option<Box<crate::options::Options>>,
+    /// Image preparation and background admission depend on these settings.
+    pub(crate) reread: Option<reread::Settings>,
     /// A two-way model charges and executes each option order separately even when the record falls back.
     pub(crate) isolated_prompts: bool,
     /// Effective trained-exit policy frozen at planning, None for a plain backend.
     pub early_exit: Option<String>,
     pub thinking: crate::thinking::ThinkRequest,
     pub(crate) thinking_caps: Option<crate::thinking::ThinkCaps>,
-    pub(crate) tasks: Option<crate::tasks::TaskPlan>,
     pub prepared: Vec<Prepared>,
     pub questions: Vec<QuestionPlan>,
-    /// Characters of the request's own state when facts were appended (evidence spans stay inside it).
-    pub evidence_limit: Option<usize>,
     /// Answer conventions of the endpoint.
     pub dialect: crate::request::Dialect,
     pub calibration_unvalidated: bool,
     pub media: Option<Arc<crate::media::ProcessedMedia>>,
     pub truncated: Option<crate::overflow::Truncation>,
-    /// Conservative retained task-expansion bytes captured before expansion under a bounded budget.
-    pub(crate) task_bytes: u64,
     /// With adaptive option orders: token lengths of the reversed-order prompts an uncertain first-round answer may
     /// run (computed by the context check, which tokenizes both orders anyway); bounds the device shape of that
     /// round ([`crate::planner::DeviceWorkShape`]).
     pub(crate) auto_reverse: Option<crate::planner::ReverseTokens>,
 }
 
+impl RequestPlan {
+    /// Resolve a branch via the plan, never by parsing a user-supplied name. Only used on errors.
+    pub(crate) fn owner(&self, index: usize) -> &str {
+        for question in &self.questions {
+            if let QuestionPlan::Multi { item, parts } = question {
+                if parts.contains(&index) {
+                    return &item.name;
+                }
+            }
+        }
+        &self.prepared[index].item.name
+    }
+}
+
 /// `meta.think` of an enabled server's answer: `tokens` of a successful thought, otherwise unused (off, ineligible,
-/// skipped or a task answer).
+/// skipped).
 fn set_think_meta(answer: &mut Value, tokens: Option<u64>) {
     if !answer["meta"].is_object() {
         answer["meta"] = json!({});
@@ -1790,28 +1929,32 @@ fn set_think_meta(answer: &mut Value, tokens: Option<u64>) {
     answer["meta"]["think"] = json!({"used": tokens.is_some(), "tokens": tokens.unwrap_or(0)});
 }
 
+impl PlanOutput {
+    fn include_reread(&mut self, usage: reread::Usage) {
+        self.media_tokens += usage.media_tokens;
+        self.reread_questions = Some(usage.questions);
+        self.extra_prompts += usage.prompts;
+        self.final_round_tokens += usage.tokens;
+        self.longest_prompt_tokens = self.longest_prompt_tokens.max(usage.longest);
+    }
+
+    pub(crate) fn policy<'a>(
+        &'a self,
+        options: &'a crate::options::Options,
+        name: &str,
+    ) -> Option<&'a crate::risk::Policy> {
+        self.thought_policies.get(name).or_else(|| options.policy(name))
+    }
+}
 pub fn plan_response(model: &str, plan: &RequestPlan, out: &PlanOutput) -> Result<Value, DecideError> {
     if !out.context_errors.is_empty() {
         return Err(DecideError::Unsupported(out.context_errors.clone()));
     }
     if let Some(error) = &out.thinking_error {
-        // Keep Internal (including native OOM mapping), rather than the task validation-error path.
         return Err(DecideError::Internal(anyhow::anyhow!(error.clone())));
     }
-    if let Some(error) = &out.task_error {
-        return Err(crate::tasks::invalid(error));
-    }
-    if let Some(response) = &out.task_response {
-        let mut response = response.clone();
-        if plan.thinking.enabled {
-            response["usage"]["think_questions"] = 0.into();
-            for answer in response["answers"].as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
-                set_think_meta(answer, None);
-            }
-        }
-        return Ok(response);
-    }
     let mut answers = serde_json::Map::new();
+    let mut rereads = out.reread_questions.iter().flatten().copied().peekable();
     for (i, ((it, p), ev)) in out.finals.iter().zip(&out.evidence).enumerate() {
         let a = crate::decision::answer_checked(it, p, plan.dialect).map_err(|msg| {
             DecideError::Validation(vec![crate::request::FieldError::new(
@@ -1821,11 +1964,15 @@ pub fn plan_response(model: &str, plan: &RequestPlan, out: &PlanOutput) -> Resul
             )])
         })?;
         let mut a = a;
+        let thought = out.thoughts.get(i).and_then(Option::as_ref);
+        let thought_tokens = thought.and_then(|t| t["tokens"].as_u64());
+        // A successful thought replaces the answer. A skipped thought keeps the reread annotation.
+        if rereads.next_if_eq(&i).is_some() && thought_tokens.is_none() {
+            a["reread"] = true.into();
+        }
         if let (Some(ev), Some(obj)) = (ev, a.as_object_mut()) {
             obj.insert("evidence".into(), ev.clone());
         }
-        let thought = out.thoughts.get(i).and_then(Option::as_ref);
-        let thought_tokens = thought.and_then(|t| t["tokens"].as_u64());
         if plan.calibration_unvalidated && thought_tokens.is_none() {
             a["calibration"] = "unvalidated".into();
         }
@@ -1834,6 +1981,9 @@ pub fn plan_response(model: &str, plan: &RequestPlan, out: &PlanOutput) -> Resul
         }
         if plan.thinking.enabled {
             set_think_meta(&mut a, thought_tokens);
+        }
+        if let Some(policy) = plan.options.as_ref().and_then(|o| out.policy(o, &it.name)) {
+            policy.apply(&mut a);
         }
         answers.insert(it.name.clone(), a);
     }
@@ -1848,12 +1998,16 @@ pub fn plan_response(model: &str, plan: &RequestPlan, out: &PlanOutput) -> Resul
         .sum();
     let input_tokens: usize =
         plan.prepared.iter().flat_map(|p| &p.orders).map(|o| o.input_ids.len()).sum::<usize>() + out.final_round_tokens;
-    let mut response = json!({"model": model, "answers": answers, "usage": {"input_tokens": input_tokens, "output_tokens": 0,
+    let mut response = json!({"model": model, "answers": null, "usage": {"input_tokens": input_tokens, "output_tokens": 0,
                                                              "questions": plan.questions.len(), "branches": branches}});
+    response["answers"] = Value::Object(answers);
     response["usage"]["longest_prompt_tokens"] = out.longest_prompt_tokens.into();
     if plan.thinking.enabled {
         response["usage"]["think_questions"] = out.think_questions.into();
         response["usage"]["output_tokens"] = out.think_tokens.into();
+        if out.think_questions != 0 {
+            response["usage"]["reasoning_tokens"] = out.think_tokens.into();
+        }
     }
     if let Some(truncated) = plan.truncated {
         response["usage"]["truncated"] = json!(truncated);
@@ -1861,12 +2015,17 @@ pub fn plan_response(model: &str, plan: &RequestPlan, out: &PlanOutput) -> Resul
     if let Some(n) = out.second_order_branches {
         response["usage"]["second_order_branches"] = n.into();
     }
+    if let Some(questions) = &out.reread_questions {
+        response["usage"]["reread_branches"] = questions.len().into();
+    }
     if let Some(media) = &plan.media {
         for answer in response["answers"].as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
             answer["calibration"] = if plan.calibration_unvalidated { "unvalidated" } else { "text" }.into();
         }
-        let prompts = plan.prepared.iter().map(|p| p.orders.len()).sum::<usize>() + out.extra_prompts;
-        response["usage"]["media"] = json!({"images":media.image_count(),"audio":media.audio_count(),"media_tokens":out.asset_media_tokens.unwrap_or_else(|| media.items.iter().map(crate::media::Input::soft_tokens).sum::<usize>()*prompts),"detail":if media.high_detail {"high"} else {"default"}});
+        response["usage"]["media"] = json!({"images":media.image_count(),"audio":media.audio_count(),"media_tokens":out.media_tokens,"detail":if media.high_detail {"high"} else {"default"}});
+    }
+    if let Some(options) = &plan.options {
+        options.complete(&mut response, out);
     }
     Ok(response)
 }

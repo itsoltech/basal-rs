@@ -2,8 +2,6 @@
 //! `auth.enabled` also needs `ClientOptions::api_key`.
 //! Flat methods retain raw JSONL bytes. Resource helpers add opt-in encoding, polling and result parsing.
 
-use std::hash::{BuildHasher, Hasher};
-
 use http::{
     header::{HeaderMap, HeaderValue, ACCEPT},
     Method,
@@ -334,19 +332,7 @@ impl Client {
         if options.expires_after_seconds.is_some_and(|s| !(3600..=2_592_000).contains(&s)) {
             return Err(Error::InvalidRequest("file expiry must be 3600-2592000 seconds"));
         }
-        // A per-call randomized standard-library hasher provides an unpredictable boundary without adding a
-        // dependency. Check the actual input for collisions before constructing the multipart body.
-        let random = std::collections::hash_map::RandomState::new();
-        let mut counter = 0u64;
-        let boundary = loop {
-            let mut h = random.build_hasher();
-            h.write_u64(counter);
-            let candidate = format!("basal-sdk-{:016x}-{counter:016x}", h.finish());
-            if !data.windows(candidate.len()).any(|w| w == candidate.as_bytes()) {
-                break candidate;
-            }
-            counter = counter.checked_add(1).ok_or(Error::InvalidRequest("multipart boundary unavailable"))?;
-        };
+        let boundary = crate::media::multipart_boundary(std::iter::once(data))?;
         let mut form = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n");
         if let Some(seconds) = options.expires_after_seconds {
             for (name, value) in

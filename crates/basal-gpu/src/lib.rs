@@ -57,6 +57,7 @@ mod quant;
 mod qwen35;
 mod runtime;
 mod split;
+mod state_cache;
 pub use memory::{gpu_memory, pci_bus_id, pool_probe, GpuMemory, GpuMemoryProbe, PoolProbe, PoolUsage};
 pub use quant::{estimated_stage_weight_bytes, estimated_weight_bytes, ParseQuantizationError, Quantization};
 use quant::{ProjWeight, Projection};
@@ -88,6 +89,8 @@ pub fn metal_info() -> Option<(String, u64)> {
 
 /// Token id written into padding columns (never attended to by real tokens). Matches the upstream pad token `</s>`.
 const PAD_ID: u32 = 2;
+/// Minimum number of tokens after the template for a new state capture.
+const MIN_STATE_TOKENS: usize = 32;
 /// Additive mask value of a blocked (query, key) pair. Finite so that a key block that is fully masked for a query in
 /// a tiled attention kernel cannot produce `-inf - -inf`; every query sees at least itself.
 const MASKED: f32 = -1e30;
@@ -352,10 +355,22 @@ pub fn architecture_projection_shapes(cfg: &basal_core::architecture::Architectu
     let Architecture::Gemma4(c) = cfg else {
         return Ok(projection_shapes(cfg.llama()?));
     };
+    gemma_projection_shapes(c, |_| true)
+}
+
+/// Dense GEMMs needed by the selected decoder layers, deduplicated after excluding
+/// projections handled by dedicated quantized kernels.
+pub fn gemma_projection_shapes(
+    c: &basal_core::architecture::GemmaConfig,
+    dense: impl Fn(usize) -> bool,
+) -> Result<Vec<(usize, usize)>> {
     c.validate()?;
     let h = c.hidden;
     let mut shapes = std::collections::BTreeSet::new();
-    for layer in &c.layers {
+    for (i, layer) in c.layers.iter().enumerate() {
+        if !dense(i) {
+            continue;
+        }
         let q = layer.heads.checked_mul(layer.head_dim).context("Gemma query shape overflow")?;
         let kv = layer.kv_heads.checked_mul(layer.head_dim).context("Gemma KV shape overflow")?;
         shapes.extend([(q, h), (h, q), (layer.intermediate, h), (h, layer.intermediate)]);
@@ -565,6 +580,8 @@ pub struct GpuBackend {
     generation: Option<PrefixKv>,
     /// Byte budget of non-pinned prefixes (0 = no state cache).
     pub state_cache_bytes: usize,
+    /// Only for compressed or persistent states. The ordinary cache stays in `prefixes`.
+    state_store: Option<Box<state_cache::StateStore>>,
     clock: u64,
     /// Forwards that used a cached state prefix / that inserted one.
     pub state_cache_hits: u64,
@@ -2171,6 +2188,7 @@ impl GpuBackend {
             two_way_model,
             generation: None,
             state_cache_bytes: 0,
+            state_store: None,
             clock: 0,
             state_cache_hits: 0,
             state_cache_inserts: 0,
@@ -3075,7 +3093,6 @@ impl GpuBackend {
     /// ends on the last stage, and an evicted entry frees each part with its stage's context bound (no computation:
     /// no gate needed).
     fn cache_state(&mut self, gates: &mut StageGates<'_>, row: &Packed, past: Option<usize>) -> Result<Option<usize>> {
-        const MIN_STATE_TOKENS: usize = 32;
         let np = past.map_or(0, |i| self.prefixes[i].ids.len());
         let root = row.state_len.min(row.ids.len() - 1);
         if self.state_cache_bytes == 0 || self.kernels != Kernels::Fused || root < np + MIN_STATE_TOKENS {
@@ -3473,12 +3490,21 @@ impl GpuBackend {
                 // even in a batch that also contains causal rows.
                 self.clock += 1;
                 let mut past = Vec::with_capacity(b);
+                // Materialized states remain live through the last attention even if a later row of
+                // the batch evicts one. In this mode only template prefixes live in self.prefixes.
+                let mut active = Vec::new();
                 for row in rows {
                     if self.two_way_model || row.two_way {
                         past.push(None);
                         continue;
                     }
                     let mut p = self.best_prefix(row);
+                    if self.state_store.is_some() {
+                        if let Some(i) = self.stored_state(gates, row, p, b == 1, &mut active)? {
+                            past.push(Some(self.prefixes.len() + i));
+                            continue;
+                        }
+                    }
                     let state = p.is_some_and(|i| !self.prefixes[i].pinned);
                     if let Some(i) = p {
                         self.prefixes[i].last_use = self.clock;
@@ -3491,22 +3517,20 @@ impl GpuBackend {
                     if !state && self.state_cache_bytes > 0 {
                         self.state_cache_misses += 1;
                     }
-                    if b == 1 && !state {
+                    if b == 1 && !state && self.state_store.is_none() {
                         p = self.cache_state(gates, row, p)?;
                     }
                     past.push(p);
                 }
-                let total: usize = rows
-                    .iter()
-                    .zip(&past)
-                    .map(|(r, p)| r.ids.len() - p.map_or(0, |i| self.prefixes[i].ids.len()))
-                    .sum();
+                let prefix = |i: usize| self.prefixes.get(i).unwrap_or_else(|| &active[i - self.prefixes.len()]);
+                let total: usize =
+                    rows.iter().zip(&past).map(|(r, p)| r.ids.len() - p.map_or(0, |i| prefix(i).ids.len())).sum();
                 let mut ids = Vec::with_capacity(total);
                 let mut cs = vec![0f32; 2 * total * half];
                 let mut read = Vec::new();
                 let mut segs = Vec::with_capacity(b);
                 for (p, pi) in rows.iter().zip(&past) {
-                    let np = pi.map_or(0, |i| self.prefixes[i].ids.len());
+                    let np = pi.map_or(0, |i| prefix(i).ids.len());
                     let off = ids.len();
                     let n = p.ids.len() - np;
                     ids.extend_from_slice(&p.ids[np..]);
@@ -3538,7 +3562,7 @@ impl GpuBackend {
                     }
                     read.extend(p.last.iter().map(|&c| (off + c - np) as u32));
                     let units = if tree { row_units(p, np)? } else { Vec::new() };
-                    segs.push(Segment { off, len: n, past: pi.map(|i| &self.prefixes[i]), mask, units });
+                    segs.push(Segment { off, len: n, past: pi.map(prefix), mask, units });
                 }
                 let t1 = Instant::now();
                 (self.forward_ragged(gates, &ids, &cs, &segs, &read, None)?.0.context("readout")?, t1)
@@ -4017,6 +4041,7 @@ impl Backend for GpuBackend {
     }
 
     fn fork(&self) -> Result<Self> {
+        ensure!(self.state_store.is_none(), "8-bit and disk state caches require a single execution lane");
         ensure!(self.profile.is_none() && self.residual_max.is_none(), "fork: diagnostics are per backend");
         ensure!(!self.lineage.health.is_lost(), "fork: {LOST}");
         Ok(Self {
@@ -4037,6 +4062,7 @@ impl Backend for GpuBackend {
             two_way_model: self.two_way_model,
             generation: None,
             state_cache_bytes: self.state_cache_bytes,
+            state_store: None,
             clock: 0,
             state_cache_hits: 0,
             state_cache_inserts: 0,
@@ -4082,6 +4108,11 @@ impl Backend for GpuBackend {
         gate: Arc<Gate>,
         class: WorkClass,
     ) -> std::result::Result<(), ExecutionError> {
+        if self.state_store.is_some() && class != WorkClass::OnlineMain {
+            return Err(ExecutionError::Unsupported {
+                reason: "8-bit and disk state caches require a single online lane".into(),
+            });
+        }
         let devices: Vec<usize> = self.stages.iter().map(|s| s.device).collect();
         let stage = self
             .stages
@@ -4120,6 +4151,11 @@ impl Backend for GpuBackend {
     }
 
     fn configure_background(&mut self) -> std::result::Result<(), ExecutionError> {
+        if self.state_store.is_some() {
+            return Err(ExecutionError::Unsupported {
+                reason: "8-bit and disk state caches do not support background work".into(),
+            });
+        }
         if self.profile.is_some() || self.residual_max.is_some() {
             return Err(ExecutionError::Unsupported { reason: "diagnostics are enabled on this backend".into() });
         }
@@ -4175,6 +4211,9 @@ impl Backend for GpuBackend {
             }
         }
         stats.state_budget_bytes = self.state_cache_bytes as u64;
+        if let Some(store) = &self.state_store {
+            store.record_usage(&mut stats);
+        }
         stats.state_hits = self.state_cache_hits;
         stats.state_misses = self.state_cache_misses;
         stats.state_inserts = self.state_cache_inserts;
@@ -4245,6 +4284,8 @@ impl Backend for GpuBackend {
             "gemm": if cuda { self.gemm_desc() } else { "MLX steel GEMM (candle); 32-row tiles when M mod 64 is in 1..=32 and M <= 600" },
             "prefix_kv": self.prefixes.iter().filter(|p| p.pinned).map(|p| p.ids.len()).collect::<Vec<_>>(),
             "state_cache_bytes": self.state_cache_bytes,
+            "state_cache_bits": self.state_store.as_ref().map_or(16, |s| s.bits),
+            "state_cache_disk_bytes": self.state_store.as_ref().map_or(0, |s| s.disk_budget()),
             "last_layer": match self.kernels {
                 Kernels::Fused => "o_proj and MLP of the last layer only at the readout positions",
                 Kernels::Candle => "full",

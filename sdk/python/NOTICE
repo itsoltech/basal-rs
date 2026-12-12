@@ -6,9 +6,11 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 This project reimplements in Rust the inference protocol of basal
 (https://github.com/rkinas/basal, Copyright 2026 Remigiusz Kinas, Apache License 2.0) and ports parts of it:
 the prompt format and letter readout (basal/prompt.py), the System One request handling and answer semantics
-including multi and act (basal/server.py), facts injection (basal/facts.py -> crates/basal-core/src/facts.rs),
+including multi and act (basal/server.py),
 evidence spans (basal/evidence.py -> crates/basal-core/src/evidence.rs) and shared-prefix packing (basal/engine.py).
 Reference requests in tools/reference include examples from basal/examples.
+The Python SDK adapts multipart media type detection from basal 3.0.5
+(clients/python/basal_sdk/client.py) for its own file handling and request validation.
 
 The basal model weights (Remek/basal-1.0-*, Remek/basal-1.5-*) are not part of this repository; they are released by
 their author under the Apache License 2.0.

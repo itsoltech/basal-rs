@@ -298,7 +298,10 @@ impl RuntimeBackend {
 
     pub fn set_state_cache_bytes(&mut self, bytes: usize) -> Result<()> {
         match self {
-            Self::Llama(b) => b.state_cache_bytes = bytes,
+            Self::Llama(b) => {
+                anyhow::ensure!(b.state_store.is_none(), "set the state cache budget before configuring its storage");
+                b.state_cache_bytes = bytes;
+            }
             Self::Gemma(_) | Self::Qwen35(_) => {
                 anyhow::ensure!(bytes == 0, "this architecture does not support cross-request state cache; use 0")
             }
@@ -309,6 +312,30 @@ impl RuntimeBackend {
             }
         }
         Ok(())
+    }
+
+    /// Opt in after [`Self::set_state_cache_bytes`], before warmup or creating lanes. For disk reuse,
+    /// `identity` must fingerprint the model contents, adapters, runtime and all execution settings.
+    /// The default (16, no directory) leaves the ordinary backend unchanged.
+    pub fn configure_state_cache(
+        &mut self,
+        bits: usize,
+        dir: Option<&Path>,
+        disk_bytes: u64,
+        identity: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(matches!(bits, 8 | 16), "--state-cache-bits must be 8 or 16");
+        if bits == 16 && dir.is_none() {
+            anyhow::ensure!(
+                !matches!(self, Self::Llama(b) if b.state_store.is_some()),
+                "state cache already configured"
+            );
+            return Ok(());
+        }
+        let Self::Llama(b) = self else {
+            anyhow::bail!("8-bit and disk state caches require the native fused Llama backend");
+        };
+        b.configure_state_cache(bits, dir, disk_bytes, identity)
     }
 
     pub fn state_cache_stats(&self) -> (u64, u64) {
