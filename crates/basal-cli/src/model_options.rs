@@ -423,6 +423,7 @@ impl ModelOptions {
                 strict_calibration: self.strict_calibration,
                 row_fp8: crate::row_fp8(),
                 fused_u1: crate::fused_u1(),
+                gemma_host_layers: self.gemma_host_layers.unwrap_or(0),
                 served_identity: Some(identity),
             },
         )

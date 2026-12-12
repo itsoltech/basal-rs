@@ -130,6 +130,8 @@ pub struct ModelLoadOptions<'a> {
     pub row_fp8: bool,
     /// Fused U1 projections require thresholds fitted with the same arithmetic.
     pub fused_u1: bool,
+    /// Number of leading Gemma layers with MLP or expert weights on the host.
+    pub gemma_host_layers: usize,
     /// When unavailable here, the application must call `calibration_provenance.check_identity` later.
     pub served_identity: Option<ServedIdentity<'a>>,
 }
@@ -450,7 +452,20 @@ impl ModelManifest {
         } else {
             let model = options.served_identity.map_or(name, |identity| identity.model);
             let llama_graph = two_way.is_some() && chat_style == ChatStyle::Llama;
-            crate::calibration::Profile::new(dir, model, llama_graph, options, gauge.as_ref())?
+            let u1_host_mlp_layers = match (&gauge, &config) {
+                // MoE offloads the experts only. Its shared U1 MLP stays on CUDA.
+                (Some(gauge), crate::architecture::Architecture::Gemma4(cfg))
+                    if options.gemma_host_layers > 0 && cfg.moe.is_none() =>
+                {
+                    use serde::Deserialize;
+                    let mut layers = Vec::<usize>::deserialize(&gauge["u1_layers"])
+                        .context("u1a16_gauge_meta.json: invalid u1_layers")?;
+                    layers.retain(|&i| i < options.gemma_host_layers);
+                    layers
+                }
+                _ => Vec::new(),
+            };
+            crate::calibration::Profile::new(dir, model, llama_graph, options, gauge.as_ref(), &u1_host_mlp_layers)?
         };
         let (mut calibration, calibration_provenance, calibration_unvalidated) =
             crate::calibration::load(dir, options, layout, orders, &profile)?;
@@ -530,6 +545,7 @@ impl ModelManifest {
         let native = self.varloop.as_ref().map(|point| &point.options["basal_rs"]);
         native.is_some_and(|mode| mode["row_fp8"] == true) == (execution["gemma_fp8"] == "row")
             && native.is_some_and(|mode| mode["fused_u1"] == true) == (execution["u1_gemm"] == "fused")
+            && native.and_then(|mode| mode.get("u1_host_mlp_layers")) == execution.get("u1_host_mlp_layers")
     }
 
     /// Read and cache the current native checkpoint's identity. Call during startup, before serving requests.

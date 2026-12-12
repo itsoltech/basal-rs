@@ -434,6 +434,7 @@ impl<'a> Profile<'a> {
         llama_graph: bool,
         options: ModelLoadOptions<'_>,
         gauge: Option<&Value>,
+        u1_host_mlp_layers: &[usize],
     ) -> Result<Self> {
         let engine = if llama_graph {
             "llamagraph"
@@ -447,9 +448,13 @@ impl<'a> Profile<'a> {
             let config = read_json(&path)?;
             let mut varloop_options = Self::varloop_options(gauge);
             // Edge's published FP8 profile is distinct even from our default dequantized projections.
-            if engine == "fp8" || options.fused_u1 {
+            if engine == "fp8" || options.fused_u1 || !u1_host_mlp_layers.is_empty() {
                 varloop_options["basal_rs"] =
                     serde_json::json!({"row_fp8": options.row_fp8, "fused_u1": options.fused_u1});
+                // Preserve existing fits and decision signatures when all U1 MLPs stay on CUDA.
+                if !u1_host_mlp_layers.is_empty() {
+                    varloop_options["basal_rs"]["u1_host_mlp_layers"] = serde_json::json!(u1_host_mlp_layers);
+                }
             }
             Some(VarLoopPoint {
                 passes: config["default_passes"].as_u64().context("varloop.json: missing default_passes")?,

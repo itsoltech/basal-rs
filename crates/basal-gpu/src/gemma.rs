@@ -668,8 +668,9 @@ impl GemmaBackend {
             let up = self.project(input, &layer.up, adapters.map(|a| &a.up), Some(&mut shared))?;
             (gate, up)
         };
-        let down = adapters.map(|a| &a.down);
-        self.project(&self.gelu_mul(&gate, &up)?, &layer.down, down, None)
+        let hidden = self.gelu_mul(&gate, &up)?;
+        drop((gate, up));
+        self.project(&hidden, &layer.down, adapters.map(|a| &a.down), None)
     }
 
     fn gelu_mul(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
@@ -1925,8 +1926,24 @@ impl Backend for GemmaBackend {
             description["gemm"] = json!("native E4M3 MMA for dense row FP8 projections");
         }
         #[cfg(feature = "cuda")]
-        if self.weights.get().layers.iter().any(|l| matches!(l.gate, packed::Matrix::U1 { fused: Some(_), .. })) {
-            description["u1_gemm"] = json!("fused");
+        {
+            // Every U1 layer keeps attention on CUDA. Its three MLP projections move together.
+            let mut fused = false;
+            let mut host_mlp = Vec::new();
+            for (i, layer) in self.range.clone().zip(&self.weights.get().layers) {
+                if let packed::Matrix::U1 { fused: mode, .. } = &layer.q {
+                    fused |= mode.is_some();
+                    if matches!(&layer.gate, packed::Matrix::Dense(w) if w.device().is_cpu()) {
+                        host_mlp.push(i);
+                    }
+                }
+            }
+            if fused {
+                description["u1_gemm"] = json!("fused");
+            }
+            if !host_mlp.is_empty() {
+                description["u1_host_mlp_layers"] = json!(host_mlp);
+            }
         }
         if let Some(vl) = &self.weights.get().varloop {
             description["architecture"] = json!(if self.cfg.unified { "gemma4_unified_text" } else { "gemma4_text" });

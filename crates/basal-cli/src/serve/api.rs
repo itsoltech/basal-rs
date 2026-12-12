@@ -168,7 +168,10 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
     }
     if config["varloop"].is_object() {
         let point = manifest.varloop.as_ref().context("missing VarLoop operating point")?;
-        ensure!(manifest.matches_projection_mode(&config), "VarLoop projection mode differs from the loaded backend");
+        ensure!(
+            manifest.matches_projection_mode(&config),
+            "VarLoop projection mode or U1 host MLP layers differ from the loaded backend"
+        );
         entry["varloop_passes"] = point.passes.into();
         entry["varloop_exit_tau"] = point.exit_tau.into();
         entry["varloop_contrast_omega"] = Value::Null;
