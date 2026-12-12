@@ -12,44 +12,127 @@ basal serve --model pico --addr 127.0.0.1:8000 --mcp on
 claude mcp add --transport http basal http://127.0.0.1:8000/mcp
 ```
 
-## Narzędzia
+## Decyzje
 
-- `decide(state, question, type="choice", options=null, lang=null)`:
-  `state` jest tekstem lub obiektem JSON, `question` tekstem,
-  `type` jednym z `choice`, `noul`, `score`, `multi`. `options` to mapa
-  klucz → opis tekstowy/null, lista stringów lub null; kolejność jest
-  zachowana. `lang` przyjmuje `pl`, `en` lub null (automatyczne wykrywanie).
-  Powstaje natywne `questions.answer` z `type`, `instructions` i opcjonalnym
-  `criteria`. Wynik zawiera `model` oraz pola `answers.answer`, bez `usage`.
-- `decide_many(state, questions, lang=null, facts=null)`: `questions` to mapa
-  nazwa → natywny obiekt pytania. Przyjmuje wszystkie typy HTTP, także `act`,
-  `tool` i zadania `classify`, `verify`, `compress`, `extract`, z ich natywnymi
-  polami. `facts` to `off`, `auto` lub null. Wynik to pełne natywne
-  `model`, `answers`, `usage`.
+- `decide(state, question, type="choice", options=null, lang=null)` zadaje
+  jedno pytanie o tekst lub obiekt JSON. Typ to `choice`, `noul`, `score` lub
+  `multi`. Opcje można podać jako mapę klucz → opis tekstowy/null albo listę
+  napisów. Narzędzie zachowuje kolejność opcji i tworzy `questions.answer`
+  z polami `type`, `instructions` i opcjonalnym `criteria`. Zwraca `model`
+  i pola `answers.answer`, bez `usage`.
+- `decide_many(state, questions, lang=null)` przyjmuje mapę nazw na natywne
+  obiekty pytań HTTP. Obsługuje `choice`, `noul`, `score`, `multi`, `act`,
+  `tool` i `rank`. Zwraca pełną odpowiedź HTTP, w tym `model`, `answers`,
+  `usage` i przy `trace: true` także `trace`. Opcja `errors` przyjmuje
+  `request` (domyślnie) lub `per_question`. W tym drugim trybie błędy
+  poszczególnych pytań można odczytać w odpowiedziach oraz w `usage.errors`.
+  Narzędzie przekazuje również natywne `media` (base64) i `detail`.
 
-Oba narzędzia przyjmują opcjonalne `think: off|auto|force` oraz boolean
-`think_text`, przekazywane do wspólnego dispatchera bez zmiany znaczenia.
-Brak `think` wybiera ustawienie serwera; null jest błędem. Aktywne thinking
-wymaga załadowanej pary base + think i nie obsługuje tasks (dla nich `off`).
-Przy aktywacji model może wygenerować ograniczone notatki i wykonać drugi
-readout. `decide` zachowuje pola `think`/`meta.think` pojedynczej odpowiedzi;
-`decide_many` także usage. Szczegóły: [THINKING.md](THINKING.md).
+W `decide_many` pola specyficzne dla typu należą do obiektu danego pytania.
+Przykładowo `decision_rule` w `noul` i `score` dodaje do odpowiedzi pole
+`decision`. W pytaniu `rank` szablon `instructions` musi zawierać
+`{candidate}`. Przykładowe argumenty narzędzia
 
-Oba narzędzia przekazują też opcjonalne `early_exit` string/null do tego
-samego dispatchera. Missing/null wybiera default; jawny string, w tym `off`,
-wymaga head-capable backendu i dostępnej polityki. Units/chunks pozostają
-izolowane per request; obsługiwany model, opt-in i GAP: [EARLY_EXIT.md](EARLY_EXIT.md).
+```json
+{
+  "state": "Klient pyta o zwrot produktu.",
+  "questions": {
+    "zwrot": {"type": "noul", "instructions": "Czy chodzi o zwrot?", "decision_rule": "builtin:argmax-v1"},
+    "pomoc": {
+      "type": "rank",
+      "instructions": "Czy {candidate} odpowiada na pytanie klienta?",
+      "candidates": {"a": "Warunki zwrotu", "b": "Sposoby płatności"},
+      "top": 2
+    }
+  },
+  "trace": true,
+  "errors": "per_question"
+}
+```
 
-Oba narzędzia deklarują `readOnlyHint=true`, `destructiveHint=false`,
-`idempotentHint=true`, `openWorldHint=false`. SDK zwraca obiekt
+Oba narzędzia przyjmują `lang` (`pl`, `en` lub null dla automatycznego
+wykrywania), `think` (`off`, `auto`, `force`), `think_text` (boolean)
+i `early_exit` (nazwa polityki lub null). Dostępność opcji zależy od modelu
+i konfiguracji serwera. Opisy zawierają [SYSTEM_ONE.md](SYSTEM_ONE.md),
+[THINKING.md](THINKING.md) i [EARLY_EXIT.md](EARLY_EXIT.md).
+
+Gdy serwer HTTP obsługuje kilka modeli, `list_models()` zwraca ich identyfikatory
+w tablicy `models`. Wtedy `decide`, `decide_many` i `navigate` przyjmują także
+`model`. Brak identyfikatora wybiera model domyślny serwera. W stdio model
+dla wszystkich wywołań można ustalić przez `--model`.
+
+## Wyszukiwanie w dokumentach
+
+Najpierw zbuduj drzewo, potem wskaż jego plik procesowi MCP. Serwer HTTP
+i most stdio odczytują niezależnie swoje lokalne drzewa.
+
+```sh
+basal navigate build docs/ -o tree.jsonl
+basal serve --model pico --mcp on --mcp-tree tree.jsonl \
+  --mcp-navigate '{"levels":[{"keep":5}],"final":{"top":5}}'
+```
+
+Most stdio może użyć tego samego pliku przy działającym API HTTP.
+
+```sh
+basal mcp --url http://127.0.0.1:8000 --tree tree.jsonl \
+  --navigate '{"levels":[{"keep":5}],"final":{"top":5}}'
+```
+
+Bez drzewa MCP nie udostępnia poniższych dwóch narzędzi. Ustawienia wymagają
+drzewa, a w `serve` drzewo wymaga włączonego MCP. Przy starcie Rust wczytuje
+JSONL (UTF-8 lub UTF-16 z BOM), sprawdza typy pól, unikalność `id`, istnienie
+rodziców, brak cykli i poprawność ustawień. Każdy węzeł wymaga tekstowych
+`id` i `text`. Opcjonalne `parent`, `kind`, `title` i `path` są napisami albo
+null. Łańcuch nagłówków może zajmować do 64 KiB. Zmiana drzewa wymaga
+restartu procesu MCP.
+
+- `navigate` przyjmuje dokładnie jedno z pól `query` (pytanie) lub `turns`
+  (niepusta lista wypowiedzi od najstarszej, napisy lub obiekty z `text`
+  i opcjonalnym `role`, np. `user` lub `agent`). `k` wynosi od 1 do 100,
+  domyślnie 10. Lista `pin` wskazuje węzły do zachowania na ich poziomie,
+  `extra` dodaje identyfikatory fragmentów do końcowego rankingu.
+  Odpowiedź zawiera `passages` od najlepszego wyniku z polami `id`, `text`,
+  `score`, `page`, `group` i opcjonalnymi `choice`, `path`. Pole `requests`
+  sumuje żądania rankingu według `usage.requests`, a `latency_ms` podaje czas
+  wyszukiwania. Przykład wywołania to `{"query":"Jak ustawić język?","k":3}`.
+- `read_page` wymaga `id` dowolnego węzła, np. wartości `page` z wyniku.
+  Zwraca jego metadane, tekst, pierwsze 100 dzieci (`children_total` przy
+  większej liczbie) i `passages` w kolejności czytania. `max_chars` wynosi
+  od 100 do 1 000 000, domyślnie 20 000. Ten sam limit znaków obowiązuje
+  osobno dla tekstu węzła i łącznie dla fragmentów. Gdy pierwszy fragment
+  przekracza limit, narzędzie zwraca jego początek. Kolejne fragmenty
+  zwraca w całości do wyczerpania budżetu. Pole `truncated` sygnalizuje
+  skrócenie tekstu lub pominięcie fragmentów. Budżet danych odpowiedzi
+  wraz z metadanymi wynosi 32 MiB. Jeśli go przekroczysz, zmniejsz
+  `max_chars` albo wskaż węzeł niżej w drzewie.
+
+Ustawienia `--mcp-navigate` i `--navigate` mają postać obiektu JSON.
+
+| Pole | Działanie |
+| --- | --- |
+| `levels` | Lista budżetów kolejnych głębokości. Ostatni budżet powtarza się. `keep` domyślnie 10, `min_p` odrzuca słabsze wyniki z zachowaniem najlepszego, `sure` zostawia tylko zwycięzcę po przekroczeniu lub osiągnięciu progu. Opcjonalny `chunk` zastępuje globalny na danym poziomie. |
+| `chunk`, `split_at` | Domyślnie 50 kandydatów na porcję rankingu. `split_at` (domyślnie 0, wyłączony) dzieli duże poziomy na osobne żądania na granicach porcji. Etap z wyborem końcowym lub `chunk: 0` musi zmieścić się w jednym żądaniu. |
+| `final` | Domyślnie `{"top":20,"chunk":0,"multiply":false,"choice_context":"auto"}`. Dostosuj `top` do limitu opcji modelu albo ustaw 0, by wyłączyć wybór. `multiply` uwzględnia wynik najbliższego ocenionego przodka. `per_page`, np. `[[3,0],[10,5]]`, zachowuje wszystkie fragmenty pierwszych trzech stron i po pięć kolejnych siedmiu. |
+| `style`, `lang`, `turns` | Styl `question` lub `dialog` domyślnie zależy od wejścia. Język `pl` lub `en` domyślnie zależy od treści. Do modelu trafia ostatnich 6 wypowiedzi, chyba że podasz inną liczbę. |
+| `wording`, `order` | Mapa rodzaju węzła na szablon z `{candidate}` (dla `choice` wystarczy tekst). Kolejność to `state_first` lub `candidates_first`. |
+
+**Dostęp do treści.** Każdy klient z dostępem do tych narzędzi może odczytać
+całe wskazane drzewo. Udostępniaj tylko przeznaczony dla niego zbiór, w tym
+identyfikatory i nagłówki. Pole `path` zawiera ciąg nagłówków z drzewa.
+Narzędzia nie otwierają plików na podstawie argumentów, nie uruchamiają
+Pythona ani nie pobierają dokumentów. `read_page` działa lokalnie bez modelu.
+`navigate` wysyła zapytanie i treść kandydatów do skonfigurowanego modelu.
+Dotyczy to także zdalnego API w stdio.
+
+## Wyniki MCP
+
+Narzędzia deklarują `readOnlyHint=true`, `destructiveHint=false`,
+`idempotentHint=true` i `openWorldHint=false`. SDK zwraca obiekt
 `structuredContent` oraz tekstowy JSON dla starszych klientów. Błędy
-argumentów, walidacji, inferencji i przeciążenia są wynikami narzędzia
-z `isError=true` i przyczyną API, w tym 529/`Retry-After`. Błędy protokołu
-pozostają błędami MCP/JSON-RPC. Nie ma argumentu `model`: wybór jest taki
-sam jak przy `/v1/basal` bez `model`, a wynik wskazuje faktycznie użyty model.
-Instrukcje narzędzi opisują zadawanie pytań i używanie confidence.
-Nie zastępują walidacji ani ograniczeń załadowanego modelu.
-Natywne pytania i zadania: [SYSTEM_ONE.md](SYSTEM_ONE.md).
+argumentów, walidacji, inferencji i przeciążenia dają `isError=true`
+i przyczynę API, w tym 529/`Retry-After`. Błędy protokołu pozostają
+błędami MCP/JSON-RPC.
 
 ## Most stdio
 
@@ -63,12 +146,14 @@ Domyślny URL to `http://127.0.0.1:8000`, timeout decyzji 60 sekund.
 `--timeout` musi być skończony i dodatni. Most dopisuje `/v1/basal`
 i `/v1/models` do ścieżki `--url`, zachowując jej segmenty (także
 percent-encoded); `http://proxy/basal/` daje `http://proxy/basal/v1/basal`.
-URL z query lub fragmentem jest odrzucany przy starcie. Most zawsze wysyła
-natywne body do `/v1/basal`, niezależnie od `systemone_dialect`. Nie wymaga
+Most rozpoznaje też końcowe `/v1/basal` lub `/v1/systemone`. URL z query,
+fragmentem lub danymi logowania jest odrzucany przy starcie. Most nie podąża
+za przekierowaniami. Wysyła natywne żądania do `/v1/basal`, niezależnie od `systemone_dialect`. Nie wymaga
 `--mcp on` na zdalnym serwerze. Nie ładuje wag, nie uruchamia serwera i nie
 deleguje wykonania do binarki CUDA ani procesu sidecar.
 
-Odczyt `/v1/models` jest best effort z limitem 5 sekund; fallback to `basal`.
+Bez `--model` most próbuje odczytać `/v1/models` z limitem 5 sekund.
+W razie błędu używa nazwy `basal`.
 Pierwsza nazwa modelu służy tylko instrukcjom MCP i nie zmienia żądania ani
 wyboru domyślnego modelu. Stdout zawiera wyłącznie protokół; komunikaty CLI
 trafiają na stderr. Ctrl-C i SIGTERM zamykają transport i anulują
@@ -86,7 +171,11 @@ przy braku Content-Length. Odmowa admission to HTTP 529 z `Retry-After: 1`.
 Permity żyją również w kontekście zadania SDK, a duże dane przekazane do
 silnika zachowują permit do końca pracy. Odłączenie klienta anuluje odbiornik
 wyniku; rozpoczęty forward kończy się według istniejącego lifecycle silnika.
-Oba narzędzia używają wspólnej kolejki, `/health`, limitów, metryk modelu
+Jednocześnie trwa najwyżej 16 wywołań nawigacji, pozostałe oczekują.
+Każdy etap `navigate` używa tego samego modelu i kontekstu. Anulowanie
+przerywa oczekiwanie na wynik i dalsze etapy. Tekst kandydatów z zapytaniem
+jest ograniczony do 32 MiB na żądanie, obowiązują też limity serwera.
+Decyzje i rankingi używają wspólnej kolejki, `/health`, limitów, metryk modelu
 i finalnego rejestru decyzji. `decide` rejestruje jeden pełny wynik przed
 wybraniem pojedynczej odpowiedzi. Shutdown anuluje transport SDK, zwalnia
 nadawców, a writer decyzji kończy drain/join poza executorem.
@@ -98,7 +187,11 @@ narzędzia dostaje błąd narzędzia, inne żądanie błąd protokołu. Zablokow
 stdout stosuje backpressure, bez nieograniczonej kolejki odpowiedzi.
 
 Bez [kluczy API](AUTH.md) endpoint nie ma uwierzytelniania. Z `auth.enabled: true`
-wymaga klucza z zakresem `mcp`; `basal mcp` wysyła klucz z `BASAL_API_KEY` (`--key-env`).
+wymaga klucza z zakresem `mcp`, także dla `read_page`. Z kolei `basal mcp`
+używa dla żądań API klucza z zakresem `inference` z `BASAL_API_KEY`
+(`--key-env` zmienia nazwę zmiennej). Jawne `--api-key` ma pierwszeństwo,
+ale może ujawnić klucz na liście procesów. Lokalny dostęp przez stdio
+kontroluje host uruchamiający proces.
 SDK sprawdza Host oraz obecny Origin
 przeciw jawnym allowlistom, bez zaufania do `X-Forwarded-*`. Dopuszczone są
 `localhost`, `127.0.0.1`, `[::1]` oraz konkretny adres bind, z faktycznym

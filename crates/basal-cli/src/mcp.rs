@@ -1,5 +1,9 @@
 //! Official MCP SDK tools, optional embedded HTTP transport and remote stdio bridge.
 
+mod navigation;
+
+pub(crate) use navigation::{Navigation, NavigationArgs};
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -45,6 +49,18 @@ pub(crate) struct Args {
     /// Environment variable with the API key (`basal keys`, scope inference); unset or empty sends no key
     #[arg(long, default_value = "BASAL_API_KEY")]
     key_env: String,
+    /// Explicit API key (prefer the environment to keep it out of process arguments)
+    #[arg(long)]
+    api_key: Option<String>,
+    /// Model id to use on a server with several models
+    #[arg(long)]
+    model: Option<String>,
+    /// Expose navigate and read_page over this local basal navigate tree
+    #[arg(long, value_name = "TREE.jsonl")]
+    tree: Option<std::path::PathBuf>,
+    /// Navigator settings as a JSON object
+    #[arg(long, value_name = "JSON", requires = "tree")]
+    navigate: Option<String>,
 }
 
 fn positive_timeout(value: &str) -> std::result::Result<Duration, String> {
@@ -69,6 +85,38 @@ enum Backend {
 pub(crate) struct Tools {
     backend: Backend,
     model_name: String,
+    models: Arc<[String]>,
+    fixed_model: Option<String>,
+    navigation: Option<Navigation>,
+}
+
+/// One MCP call keeps the same model and HTTP context across all ranking stages.
+struct Decision<'a> {
+    backend: &'a Backend,
+    context: &'a RequestContext<RoleServer>,
+    model: Option<&'a str>,
+}
+
+impl Decision<'_> {
+    async fn ask(&self, mut body: Value) -> Result<Value> {
+        anyhow::ensure!(!self.context.ct.is_cancelled(), "MCP request cancelled");
+        if let Some(model) = self.model {
+            body["model"] = model.into();
+        }
+        match self.backend {
+            Backend::Embedded(dispatch) => dispatch.decide(body, self.context).await,
+            Backend::Remote { client, url } => remote_decide(client, url, body).await,
+        }
+    }
+}
+
+impl Tools {
+    fn names(&self) -> impl Iterator<Item = &'static str> {
+        ["decide", "decide_many"]
+            .into_iter()
+            .chain((self.models.len() > 1).then_some("list_models"))
+            .chain(self.navigation.is_some().then_some(["navigate", "read_page"]).into_iter().flatten())
+    }
 }
 
 impl ServerHandler for Tools {
@@ -86,8 +134,12 @@ impl ServerHandler for Tools {
                  numbers and dates yourself, then ask a decision about them. Use decide_many for questions over \
                  the same state. Confidence is the calibrated probability of the returned answer; below your \
                  task's required confidence, check the case or ask the user. 2–255 options per question (basal-1.x: \
-                 2–10). The configured default model handles execution; this model name is informative only.",
-                self.model_name
+                 2–10).{}{}",
+                self.model_name,
+                if self.models.len() > 1 { " Use list_models and pass a loaded model id as model." } else { "" },
+                if self.navigation.is_some() {
+                    " Use navigate with the user's question or conversation to find passages, then read_page with a page or node id."
+                } else { "" }
             ))
     }
 
@@ -96,15 +148,54 @@ impl ServerHandler for Tools {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> std::result::Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult { tools: vec![tool(false), tool(true)], ..Default::default() })
+        Ok(ListToolsResult {
+            tools: self.names().filter_map(|name| self.get_tool(name)).collect(),
+            ..Default::default()
+        })
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        match name {
-            "decide" => Some(tool(false)),
-            "decide_many" => Some(tool(true)),
-            _ => None,
-        }
+        let name = self.names().find(|&n| n == name)?;
+        let multi = self.models.len() > 1;
+        Some(match name {
+            "list_models" => tool(name, "List the loaded model ids.", json!({}), &[], false),
+            "read_page" => tool(
+                name,
+                "Read a node, its first 100 children and passages in reading order. Its own text and passages \
+                 each have a separate max_chars budget.",
+                json!({
+                    "id": {"type":"string", "description":"A page id from navigate or any node id in this collection."},
+                    "max_chars": {"type":"integer", "minimum":100, "maximum":1000000, "default":20000}
+                }),
+                &["id"],
+                false,
+            ),
+            "navigate" => tool(
+                name,
+                "Find passages that answer a query or the latest conversation turns. Returns passages best first, \
+                 rank request count and latency_ms.",
+                json!({
+                    "query": {"type":["string","null"], "description":"The user's question. Give either query or turns."},
+                    "turns": {
+                        "type":["array","null"], "description":"Conversation, oldest first.",
+                        "items":{"anyOf":[
+                            {"type":"string"},
+                            {"type":"object","required":["text"],"properties":{
+                                "text":{"type":"string"}, "role":{"type":"string","description":"user or agent"}
+                            }}
+                        ]}
+                    },
+                    "k": {"type":"integer","minimum":1,"maximum":100,"default":10},
+                    "pin": {"type":["array","null"],"items":{"type":"string"},
+                            "description":"Node ids kept at their level."},
+                    "extra": {"type":["array","null"],"items":{"type":"string"},
+                              "description":"Passage ids added before final ranking."}
+                }),
+                &[],
+                multi,
+            ),
+            _ => decision_tool(name == "decide_many", multi),
+        })
     }
 
     async fn call_tool(
@@ -112,20 +203,35 @@ impl ServerHandler for Tools {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
-        if request.name != "decide" && request.name != "decide_many" {
+        let Some(name) = self.names().find(|&name| name == request.name) else {
             return Err(ErrorData::invalid_params(format!("unknown tool: {}", request.name), None));
-        }
+        };
         let result = async {
-            let body = native_body(&request.name, request.arguments.unwrap_or_default())?;
-            let response = match &self.backend {
-                Backend::Embedded(dispatch) => dispatch.decide(body, &context).await?,
-                Backend::Remote { client, url } => remote_decide(client, url, body).await?,
+            let mut args = request.arguments.unwrap_or_default();
+            if name == "list_models" {
+                anyhow::ensure!(args.is_empty(), "list_models takes no arguments");
+                return Ok(json!({"models": self.models.as_ref()}));
+            }
+            let selected = if self.models.len() > 1 && name != "read_page" {
+                args.remove("model").filter(|v| !v.is_null())
+            } else {
+                None
             };
+            let model = match &selected {
+                Some(v) => Some(v.as_str().context("model must be a string")?),
+                None => self.fixed_model.as_deref(),
+            };
+            let decision = Decision { backend: &self.backend, context: &context, model };
+            if matches!(name, "navigate" | "read_page") {
+                let navigation = self.navigation.as_ref().context("navigation is disabled")?;
+                return navigation.call(name, Value::Object(args), &decision).await;
+            }
+            let response = decision.ask(native_body(name, args)?).await?;
             let mut response = match response {
                 Value::Object(response) => response,
                 _ => anyhow::bail!("basal response is not an object"),
             };
-            if request.name == "decide_many" {
+            if name == "decide_many" {
                 return Ok(Value::Object(response));
             }
             let model = response.remove("model").context("basal response has no model")?;
@@ -142,8 +248,9 @@ impl ServerHandler for Tools {
         };
         // SDK cancellation drops the native receiver / reqwest future and all attached permits.
         let result = tokio::select! {
-            result = result => result,
+            biased;
             _ = context.ct.cancelled() => Err(anyhow::anyhow!("MCP request cancelled")),
+            result = result => result,
         };
         Ok(match result {
             Ok(value) => CallToolResult::structured(value),
@@ -153,7 +260,7 @@ impl ServerHandler for Tools {
     }
 }
 
-fn tool(many: bool) -> Tool {
+fn decision_tool(many: bool, multi: bool) -> Tool {
     let mut properties = Map::new();
     properties.insert(
         "state".into(),
@@ -165,17 +272,26 @@ fn tool(many: bool) -> Tool {
     let (name, description, required) = if many {
         properties.insert("questions".into(), json!({
             "type": "object", "additionalProperties": {"type":"object"},
-            "description": "name -> native HTTP question: type choice|noul|score|multi|act|tool, instructions, criteria, \
-             plus type fields (multi: threshold, min, max, objective; act: costs, max_error; tool: tools, extra, rank, \
-             max_error; any: option_keys, evidence). Rank accepts candidates and optional screening settings."
+            "description": "Named HTTP questions: choice, noul, score, multi, act, tool or rank. Use instructions and criteria. \
+                Choice/noul/score accept coverage and max_error; noul/score also decision_rule. Multi accepts threshold, \
+                min, max, objective, exclusive, fallback and fallback_threshold. Act takes costs. Tool takes tools, extra, \
+                rank or multi. Rank requires candidates and instructions containing {candidate}, with optional chunk, top, \
+                limit, label, list_title, prior, order, choice_context and choice_instructions. Pass ask_if, depends_on, \
+                option_keys and evidence where supported."
         }));
-        properties.insert("trace".into(), json!({"type":"boolean"}));
+        properties.insert("trace".into(), json!({"type":"boolean","description":"Include a trace for each question."}));
+        properties.insert(
+            "media".into(),
+            json!({"type":"array","items":{"type":"object","required":["type","data"],
+            "properties":{"type":{"enum":["image","audio"]},"data":{"type":"string","description":"Base64 data"}}}}),
+        );
+        properties.insert("detail".into(), json!({"enum":["default","high"]}));
         properties.insert("errors".into(), json!({"enum":["request","per_question"]}));
         (
             "decide_many",
             "Answer several typed questions about one state, all native HTTP question types, \
          including cost-aware actions with deferral, and next-tool selection. Returns the full native response: \
-         answers, model and usage.",
+         answers, model, usage and optional trace.",
             vec!["state", "questions"],
         )
     } else {
@@ -217,7 +333,7 @@ fn tool(many: bool) -> Tool {
     properties.insert(
         "think".into(),
         json!({"enum":["off","auto","force"],
-        "description":"Optional native thinking override; requires an enabled supported server. Tasks require off."}),
+        "description":"Optional native thinking override; requires an enabled supported server."}),
     );
     properties.insert(
         "think_text".into(),
@@ -226,8 +342,21 @@ fn tool(many: bool) -> Tool {
     );
     properties.insert("early_exit".into(), json!({"type":["string","null"],
         "description":"Trained exit policy from model metadata, or null for its default. Requires an enabled trained-head backend, even for explicit off."}));
-    let schema = json!({"type": "object", "properties": properties, "required": required});
-    Tool::new(name, description, schema.as_object().expect("object schema").clone())
+    tool(name, description, Value::Object(properties), &required, multi)
+}
+
+fn tool(name: &'static str, description: &'static str, mut properties: Value, required: &[&str], multi: bool) -> Tool {
+    if multi {
+        properties["model"] = json!({"type":["string","null"],"description":"A loaded model id from list_models."});
+    }
+    let mut schema = Map::new();
+    schema.insert("type".into(), "object".into());
+    schema.insert("properties".into(), properties);
+    schema.insert("additionalProperties".into(), false.into());
+    if !required.is_empty() {
+        schema.insert("required".into(), json!(required));
+    }
+    Tool::new(name, description, schema)
         .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true).open_world(false))
 }
 
@@ -254,7 +383,7 @@ fn native_body(name: &str, mut args: Map<String, Value>) -> Result<Value> {
             "questions must map names to native question objects"
         );
         body.insert("questions".into(), questions);
-        for field in ["trace", "errors"] {
+        for field in ["trace", "errors", "media", "detail"] {
             if let Some(value) = args.remove(field) {
                 body.insert(field.into(), value);
             }
@@ -285,6 +414,9 @@ fn native_body(name: &str, mut args: Map<String, Value>) -> Result<Value> {
         questions.insert("answer".into(), Value::Object(answer));
         body.insert("questions".into(), Value::Object(questions));
     }
+    if let Some(field) = args.keys().next() {
+        anyhow::bail!("unknown {name} argument: {field}");
+    }
     Ok(Value::Object(body))
 }
 
@@ -293,6 +425,7 @@ pub(crate) fn http_service(
     addr: SocketAddr,
     model_name: String,
     stop: CancellationToken,
+    navigation: Option<Navigation>,
 ) -> StreamableHttpService<Tools, LocalSessionManager> {
     // Explicit allowlists keep Origin validation enabled and include the actual listening port, IPv6 brackets,
     // and a concrete non-loopback bind. Wildcard binds do not turn DNS rebinding protection off.
@@ -314,7 +447,8 @@ pub(crate) fn http_service(
         .with_allowed_hosts(hosts)
         .with_allowed_origins(origins)
         .enforce_origin_validation();
-    let tools = Tools { backend: Backend::Embedded(dispatch), model_name };
+    let models = dispatch.model_names().into();
+    let tools = Tools { backend: Backend::Embedded(dispatch), model_name, models, fixed_model: None, navigation };
     StreamableHttpService::new(move || Ok(tools.clone()), Arc::new(LocalSessionManager::default()), config)
 }
 
@@ -324,7 +458,9 @@ async fn response_bytes(mut response: reqwest::Response, limit: usize) -> Result
         "basal response exceeds {limit} bytes"
     );
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.context("reading basal response")? {
+    while let Some(chunk) =
+        response.chunk().await.map_err(reqwest::Error::without_url).context("reading basal response")?
+    {
         anyhow::ensure!(chunk.len() <= limit.saturating_sub(bytes.len()), "basal response exceeds {limit} bytes");
         bytes.extend_from_slice(&chunk);
     }
@@ -340,12 +476,15 @@ fn endpoint(base: &reqwest::Url, path: [&str; 2]) -> Result<reqwest::Url> {
 }
 
 async fn remote_decide(client: &reqwest::Client, url: &reqwest::Url, body: Value) -> Result<Value> {
+    let bytes = serde_json::to_vec(&body)?;
+    drop(body);
     let response = client
         .post(url.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::to_vec(&body)?)
+        .body(bytes)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("POST /v1/basal")?;
     let status = response.status();
     let retry = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(str::to_owned);
@@ -353,8 +492,11 @@ async fn remote_decide(client: &reqwest::Client, url: &reqwest::Url, body: Value
     if status != reqwest::StatusCode::OK {
         let message = serde_json::from_slice::<Value>(&bytes)
             .ok()
-            .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
-            .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+            .and_then(|v| {
+                let error = v.get("error")?;
+                error.as_str().or_else(|| error.get("message")?.as_str()).map(str::to_owned)
+            })
+            .unwrap_or_else(|| status.canonical_reason().unwrap_or("decision failed").into());
         anyhow::bail!(
             "basal server {}: {message}{}",
             status.as_u16(),
@@ -554,12 +696,19 @@ impl Transport<RoleServer> for BoundedStdio {
 }
 
 pub(crate) fn run(args: Args) -> Result<()> {
-    let url = reqwest::Url::parse(&args.url).context("--url")?;
+    let mut url = reqwest::Url::parse(&args.url).context("--url")?;
     anyhow::ensure!(
         matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
         "--url requires an HTTP(S) host"
     );
     anyhow::ensure!(url.query().is_none() && url.fragment().is_none(), "--url must not contain a query or fragment");
+    anyhow::ensure!(url.username().is_empty() && url.password().is_none(), "--url cannot include credentials");
+    let path = url.path().trim_end_matches('/');
+    if let Some(base) = path.strip_suffix("/v1/basal").or_else(|| path.strip_suffix("/v1/systemone")) {
+        let base = base.to_owned();
+        url.set_path(&base);
+    }
+    let navigation = NavigationArgs { mcp_tree: args.tree, mcp_navigate: args.navigate }.load()?;
     let decide = endpoint(&url, ["v1", "basal"])?;
     let models = endpoint(&url, ["v1", "models"])?;
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -567,10 +716,10 @@ pub(crate) fn run(args: Args) -> Result<()> {
         let stop = CancellationToken::new();
         let _stop = stop.clone().drop_guard();
         let mut headers = reqwest::header::HeaderMap::new();
-        match std::env::var(&args.key_env) {
+        match args.api_key.map(Ok).unwrap_or_else(|| std::env::var(&args.key_env)) {
             Ok(key) if !key.is_empty() => {
                 let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
-                    .map_err(|_| anyhow::anyhow!("{} contains an invalid API key", args.key_env))?;
+                    .map_err(|_| anyhow::anyhow!("invalid API key"))?;
                 authorization.set_sensitive(true);
                 headers.insert(reqwest::header::AUTHORIZATION, authorization);
             }
@@ -579,16 +728,27 @@ pub(crate) fn run(args: Args) -> Result<()> {
         }
         let client = reqwest::Client::builder()
             .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(args.timeout)
             .build()
             .context("basal HTTP client")?;
-        let name = tokio::select! {
-            name = model_name(&client, &models) => name.unwrap_or_else(|| "basal".into()),
-            _ = crate::serve::shutdown_signal() => return Ok(()),
+        let name = if let Some(model) = &args.model {
+            model.clone()
+        } else {
+            tokio::select! {
+                name = model_name(&client, &models) => name.unwrap_or_else(|| "basal".into()),
+                _ = crate::serve::shutdown_signal() => return Ok(()),
+            }
         };
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let tools = StdioTools {
-            tools: Tools { backend: Backend::Remote { client, url: decide }, model_name: name },
+            tools: Tools {
+                backend: Backend::Remote { client, url: decide },
+                model_name: name,
+                models: Arc::from([]),
+                fixed_model: args.model,
+                navigation,
+            },
             pending: pending.clone(),
         };
         let (read, write) = rmcp::transport::stdio_pipes();
