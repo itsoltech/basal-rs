@@ -48,7 +48,10 @@ routing = choice("Do którego działu skierować zgłoszenie?", {"returns": "Zwr
 class TicketQuestions(Questions):
     department = routing
     second_department = routing
-    urgent = noul("Czy sprawa jest pilna?")
+    urgent = noul("Czy sprawa jest pilna?", criteria={
+        "true": "Wymaga reakcji dziś",
+        "false": "Może poczekać do jutra",
+    })
 
 with BasalClient("http://127.0.0.1:8000") as client:
     response = client.decide("Klient prosi o zwrot pieniędzy za uszkodzony telefon.", TicketQuestions)
@@ -61,6 +64,8 @@ with BasalClient("http://127.0.0.1:8000") as client:
 
 Pass the class itself, without `()`. No response class, field annotations, casts, type-checker
 plugin or code generator is needed. The same definition may appear under several names.
+`noul` accepts a description for either or both of `"true"` and `"false"` in `criteria`.
+The server supplies the default wording for each omitted side.
 
 For dynamic question sets, use a dictionary and read answers by their request keys:
 
@@ -80,7 +85,7 @@ with BasalClient() as client:
 Dictionary values have the static union `AnswerResult`, including `QuestionError` and `None`.
 Use `isinstance(answer, ChoiceAnswer)` to narrow that union when needed. Python cannot infer
 an individual answer type from an arbitrary string key; the class form supplies that information.
-Choice/label keys remain `str` in Python, rather than inferred literal unions.
+The typed factories use `str` for option keys.
 `answer()` now takes a request key, not a question object (a change before the initial release).
 
 Native asynchronous HTTP with connection pooling supports both forms:
@@ -113,7 +118,9 @@ Malformed or excessively nested JSON raises `BasalProtocolError`.
 `BasalTransportError`; malformed successful JSON raises `BasalProtocolError`. Original exceptions are
 available through `__cause__`. There are no automatic retries or redirects. Type hints describe the native
 contract; successful responses are checked to be JSON objects, without full schema validation. Unknown
-JSON fields are preserved. Server validation errors (422) and overload (529) remain distinct.
+JSON fields are preserved. Server validation errors use HTTP 422. For overload on
+`/v1/basal`, look for HTTP 503 with the top-level `code` set to `"OVERLOADED"`.
+The client exposes the server's `Retry-After` header as `retry_after`. Other failures can also use 503.
 
 Supports `choice`, `noul`, `score`, `multi`, `act`, `tool` and `rank`. Evidence support depends on the model. Criterion order matters. Native
 choice/score accepts 2–255 options for format-2 models (older model limits are checked by the server); multi has independent probabilities and `set_confidence`. Evidence
@@ -126,6 +133,14 @@ JSON and extensions. The one-argument `decide(request)` remains available for fu
 JSON dictionaries. Supply request options such as `model`, `errors` and `trace` inside a raw
 dictionary or as keyword arguments with either typed form. For a raw request the result is
 a dictionary with the original `answers`, `usage` and optional top-level `trace` fields.
+
+Use a raw request for lists of scalar option keys (`JsonScalar` covers strings,
+numbers, booleans and `None`). For example, with
+`{"type": "choice", "criteria": [10, 20], "coverage": 0.9}`, `choice` and the entries
+of `answer_set` are integers. The keys of `probabilities` are `"10"` and `"20"`.
+The same scalar types are preserved in `multi.selected`, `act.answer`
+and, with short-form costs such as `{"wrong": 1, "defer": 0.2}`, the automatic
+`action` or `refused` value. Keys of `expected_costs` are always strings.
 
 Schema fields may be inherited and overridden with the same question kind for compatibility
 with both mypy and Pyright. Changing a field's kind or removing it with `None` is not supported

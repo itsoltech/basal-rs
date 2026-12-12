@@ -462,13 +462,20 @@ class ChoiceQuestion(QuestionSpec[ChoiceAnswer]):
 
 
 class NoulQuestion(QuestionSpec[NoulAnswer]):
-    def __init__(self, instructions: str, *, evidence: bool = False, coverage: float | None = None,
+    def __init__(self, instructions: str, *, criteria: Mapping[str, str] | None = None,
+                 evidence: bool = False, coverage: float | None = None,
                  max_error: float | None = None, decision_rule: str | None = None,
                  ask_if: AskIf | None = None, depends_on: Sequence[str] | None = None):
-        super().__init__("noul", instructions, {
+        fields = {
             **_display(evidence, "show"), **_limits(coverage, max_error, decision_rule),
             **_conditions(ask_if, depends_on),
-        })
+        }
+        if criteria is not None:
+            descriptions = _criteria(criteria, 0, 2)
+            if not descriptions.keys() <= {"true", "false"}:
+                raise ValueError("noul criteria may only describe 'true' and 'false'")
+            fields["criteria"] = descriptions
+        super().__init__("noul", instructions, fields)
 
 
 class ScoreQuestion(QuestionSpec[ScoreAnswer]):

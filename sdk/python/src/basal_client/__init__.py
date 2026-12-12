@@ -13,7 +13,7 @@ from .questions import (
 )
 from .types import (
     Answer, Calibration, CapabilitiesResponse, CapabilityLimits, ChoiceContext, ConditionValue, Decision,
-    DecisionRequest, DecisionResponse, ErrorAnswer, ErrorMode, EvidenceSpan, JsonValue, MediaInput, MediaUsage,
+    DecisionRequest, DecisionResponse, ErrorAnswer, ErrorMode, EvidenceSpan, JsonScalar, JsonValue, MediaInput, MediaUsage,
     ModelMetadata, ModelsResponse, MultiObjective, Question, QuestionType, RankCandidate, RankEntry, RankOrder,
     RequestCapabilities, ToolRanking, Trace, Usage,
 )
@@ -26,7 +26,7 @@ __all__ = [
     "RankAnswer", "RankQuestion", "SchemaDecisionResponse", "ScoreAnswer", "ScoreQuestion", "ToolAnswer",
     "ToolQuestion", "TypedDecisionResponse", "act", "choice", "multi", "noul", "rank", "score", "tool",
     "Answer", "Calibration", "CapabilitiesResponse", "CapabilityLimits", "ChoiceContext", "ConditionValue",
-    "Decision", "DecisionRequest", "DecisionResponse", "ErrorAnswer", "ErrorMode", "EvidenceSpan", "JsonValue",
+    "Decision", "DecisionRequest", "DecisionResponse", "ErrorAnswer", "ErrorMode", "EvidenceSpan", "JsonScalar", "JsonValue",
     "MediaInput", "MediaUsage", "ModelMetadata", "ModelsResponse", "MultiObjective", "Question", "QuestionType",
     "RankCandidate", "RankEntry", "RankOrder", "RequestCapabilities", "ToolRanking", "Trace", "Usage",
 ]

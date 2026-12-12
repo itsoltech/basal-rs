@@ -3,12 +3,13 @@
 from typing import Literal, NotRequired, TypedDict
 
 # Python 3.11 syntax keeps these aliases usable on the minimum supported version.
-JsonValue = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
+JsonScalar = str | int | float | bool | None
+JsonValue = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 Calibration = Literal["validated", "unvalidated", "text"]
 MultiObjective = Literal["threshold", "exact", "iou", "f1"]
 QuestionType = Literal["choice", "noul", "score", "multi", "act", "tool", "rank"]
 ErrorMode = Literal["request", "per_question"]
-ConditionValue = str | int | float | bool | None
+ConditionValue = JsonScalar
 ChoiceContext = Literal["auto", "screen", "shortlist"]
 RankOrder = Literal["state_first", "candidates_first"]
 
@@ -43,7 +44,7 @@ class Trace(TypedDict):
     reason: str
     candidates: NotRequired[list[str] | None]
     probabilities: NotRequired[dict[str, float] | None]
-    chosen: NotRequired[JsonValue]
+    chosen: NotRequired[JsonScalar | list[JsonScalar]]
     threshold: NotRequired[float | None]
 
 
@@ -85,8 +86,8 @@ class Question(TypedDict, total=False):
     coverage: float
     decision_rule: str
     objective: MultiObjective
-    exclusive: list[str]
-    fallback: str
+    exclusive: list[str] | list[JsonScalar]
+    fallback: JsonScalar
     fallback_threshold: float
     tools: list[dict[str, JsonValue]]
     extra: list[Literal["answer_directly", "ask_user", "none"]]
@@ -127,21 +128,23 @@ class EvidenceSpan(TypedDict):
 
 
 class Answer(TypedDict):
+    """Choice, multi and act preserve scalar option keys. JSON object keys are always strings."""
+
     type: QuestionType
     probabilities: NotRequired[dict[str, float]]
     confidence: NotRequired[float]
-    choice: NotRequired[str]
+    choice: NotRequired[JsonScalar]
     noul: NotRequired[float]
     score: NotRequired[float]
     legend: NotRequired[dict[str, str]]
-    selected: NotRequired[list[str]]
+    selected: NotRequired[list[JsonScalar]]
     threshold: NotRequired[float]
     set_confidence: NotRequired[float]
-    action: NotRequired[str]
-    answer: NotRequired[str]
+    action: NotRequired[JsonScalar]
+    answer: NotRequired[JsonScalar]
     expected_costs: NotRequired[dict[str, float]]
     calibration: NotRequired[Calibration]
-    refused: NotRequired[str]
+    refused: NotRequired[JsonScalar]
     max_error: NotRequired[str]
     evidence: NotRequired[list[EvidenceSpan]]
     objective: NotRequired[MultiObjective]
@@ -160,7 +163,7 @@ class Answer(TypedDict):
     review: NotRequired[bool]
     coverage: NotRequired[float]
     coverage_note: NotRequired[str]
-    answer_set: NotRequired[list[ConditionValue]]
+    answer_set: NotRequired[list[JsonScalar]]
     abstain: NotRequired[bool]
     decision: NotRequired[Decision]
     # Raw objects retain unknown nested fields; think calibration is a separate identifier.

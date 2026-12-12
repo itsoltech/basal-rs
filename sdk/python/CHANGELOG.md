@@ -10,6 +10,8 @@
   Typed answer fields now include `None` and `QuestionError`. Narrow the result before reading it.
 - Support conformal answer sets and abstention for choice, noul and score, plus experimental
   decision rules for noul and score. Add experimental `rank` questions and answers.
+- Preserve scalar option types in raw `choice`, `multi`, `act` and trace annotations.
+  Add optional `criteria` descriptions for `"true"` and `"false"` to `noul`.
 - Add `capabilities(model=None)` and multipart `files` to the sync and async clients.
   No new dependencies.
 
