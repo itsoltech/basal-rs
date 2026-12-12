@@ -38,6 +38,14 @@ które odczytują archiwizowane wyniki, powinny przyjmować katalog przez
 To konwencja dla takich runnerów, np. `tools/perf/run-w4a16-cloud.py` i
 `tools/perf/run-layer-split-cloud.py`; CLI basal nie ma tej opcji.
 
+## Cortex Max, Edge i dobór progów kaskady
+
+[Raport z pomiarów CUDA i doboru progów](../reports/cortex-routing-2026-12-12/README.md)
+zawiera URI, SHA-256 i polecenia odtworzenia. W publicznym archiwum pod
+`reports/cortex-routing-2026-12-12/` znajduje się 79 plików z eksportami,
+profilami, pomiarami HTTP, odczytami modeli i polską próbą MASSIVE 1.1
+na licencji CC BY 4.0. Potwierdzono sumy obu pobranych kopii.
+
 ## Kaskady modeli i Cortex Edge
 
 [Raport z obu kart Ada](../reports/cascade-edge-2026-12-12/README.md)
