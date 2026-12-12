@@ -1,9 +1,12 @@
 """Export Basal 3.0.5 readouts for basal compare. Set BASAL_UPSTREAM to the
 checkout (and BASAL_UPSTREAM_REVISION for a copy without .git). --out must be new.
 
-Eager Omni and Cortex use upstream forwards. Eager Bielik is a quality reference
-adapted to Hugging Face Llama with an explicit two-way mask. Use --mode fast or
-fast-nocompile on CUDA for the upstream LlamaGraph forward and compact Cortex.
+Eager Omni and Cortex use upstream forwards. --cortex-stream-fp32 keeps the
+original BF16 layers on CPU for eager FP32 on CPU or CUDA. This adaptation is
+required for eager Cortex Edge. It decodes the shipped U1 cache into FP32
+weights and does not simulate FP8 serving. Eager Bielik uses Hugging Face Llama
+with an explicit two-way mask. Use --mode fast or fast-nocompile on CUDA for
+the upstream LlamaGraph forward and compact Cortex.
 The captured logits require host copies, so these runs cannot measure latency.
 """
 import argparse
@@ -26,6 +29,7 @@ from basal import server
 from basal.engine import EagerBackend, two_way_rows
 from basal.prompt import RequestError, lang_of, model_two_way
 from basal.request import text_of
+from basal.varloop import VarLoopForward
 from export_reference import bench_items, sha256, softmax, system_one_cases, versions
 from export_reference_v2 import pack_meta
 
@@ -62,6 +66,143 @@ class BielikBackend(EagerBackend):
                 hidden.append(h[0, -1].clone())
             out.append(self._codes(torch.stack(hidden).float(), codes))
         return out
+
+
+# SHA-256 of the original Remek Cortex 1.0 caches. GraphBackend can repack
+# stale/missing caches from dense weights. A reference must use the shipped bytes.
+EDGE_CACHES = {
+    "basal-cortex-1.0-edge": "ddd125716bec8ea0023eed5daadaf319b2e23b6a5b4d58717d614dde2051ffae",
+    "basal-cortex-1.0-expert-edge": "59ec86e483d2043b58cf7b555fbca0e8147e31e56e723d32168e84e5a90a3775",
+    "basal-cortex-1.0-ultra-edge": "5bf72265820a22844ae418f8dad0e23a2d0264cdd493c4f823817b2d125946f7",
+}
+
+
+def load_edge_cache(model_dir, name, layers):
+    """Replace only the Edge dense projections in the CPU weight dictionaries."""
+    from basal.file_identity import verified_file
+    from safetensors.torch import load_file
+
+    meta = json.loads((model_dir / "u1a16_gauge_meta.json").read_text())
+    indices = meta["u1_layers"]
+    if (meta["name"] != name or meta.get("u1_embed") or meta.get("physical_compact")
+            or not isinstance(indices, list) or not indices
+            or not all(type(i) is int and 0 <= i < len(layers) for i in indices)
+            or indices != sorted(set(indices))):
+        raise ValueError("invalid Cortex Edge U1 metadata")
+    spec = server._vl_norm_u1_layers(",".join(map(str, indices)))
+    if spec != meta["spec"]:
+        raise ValueError("U1 layer list disagrees with cache spec")
+    path = model_dir / f"u1_a16_cache_{spec}_emb0.safetensors"
+    digest = verified_file(path)[1]
+    if digest != EDGE_CACHES[name]:
+        raise ValueError(f"{path.name} is not the released U1 cache for {name}")
+    cache = load_file(str(path), device="cpu")
+    # VarLoopGemma4Graph._merge stacks gate then up. Eager reads them separately.
+    projections = {
+        "q_proj": ("self_attn.q_proj.weight",),
+        "k_proj": ("self_attn.k_proj.weight",),
+        "v_proj": ("self_attn.v_proj.weight",),
+        "o_proj": ("self_attn.o_proj.weight",),
+        "down_proj": ("mlp.down_proj.weight",),
+        "gu": ("mlp.gate_proj.weight", "mlp.up_proj.weight"),
+    }
+    for i in indices:
+        for key, names in projections.items():
+            q = cache.pop(f"L{i}.{key}.q")
+            s = cache.pop(f"L{i}.{key}.s")
+            for dest, codes, scales in zip(names, q.chunk(len(names)), s.chunk(len(names)), strict=True):
+                rows, cols = layers[i][dest].shape
+                if (cols % 32 or codes.dtype != torch.uint8 or codes.shape != (rows, cols // 2)
+                        or scales.dtype != torch.float16 or scales.shape != (rows, cols // 32)):
+                    raise ValueError(f"invalid U1 tensors for layer {i} {dest}")
+                layers[i][dest] = codes, scales
+    if cache:
+        raise ValueError(f"unexpected U1 tensors in {path.name}")
+    return dict(file=path.name, sha256=digest, spec=spec, decoder="basal.u1_a16_triton.dequant_u1_had16_a16_rows")
+
+
+class StreamedVarLoop(VarLoopForward):
+    """The eager forward calls _run_layer directly, bypassing decoder module hooks."""
+
+    def __init__(self, model, model_dir, name):
+        from basal.llama_graph import bidir_layers_of
+
+        super().__init__(model, model_dir, two_way=model_two_way(model_dir), bidir_layers=bidir_layers_of(model_dir))
+        # state_dict retains the BF16 CPU storage. The module keeps only
+        # shapes between calls. This also covers MoE parameters and layer_scalar.
+        self.host = [layer.state_dict() for layer in self.layers]
+        self.lm.layers.to(device="meta", dtype=torch.float32)
+        self.u1 = None
+        if name in EDGE_CACHES:
+            from basal import u1_a16_triton
+
+            self.u1 = load_edge_cache(model_dir, name, self.host)
+            self.rotation = u1_a16_triton.get_had16_3_matrix(self.dev, torch.float32)
+            self.decode = u1_a16_triton.dequant_u1_had16_a16_rows
+
+    def _run_layer(self, phys_idx, *args, **kwargs):
+        layer = self.layers[phys_idx]
+        state = {}
+        for key, weight in self.host[phys_idx].items():
+            if isinstance(weight, tuple):
+                q, s = weight
+                state[key] = self.decode(q.to(self.dev), s.to(self.dev), self.rotation, out_dtype=torch.float32)
+            else:
+                state[key] = weight.to(self.dev, dtype=torch.float32, non_blocking=True)
+        # EagerBackend serializes run_shared and disables autograd. No layer
+        # weights need to survive the call, even when Core runs another pass.
+        try:
+            layer.load_state_dict(state, assign=True)
+            if any(t.dtype != torch.float32 or t.device != self.dev for t in state.values()):
+                raise RuntimeError(f"invalid FP32 placement for Cortex layer {phys_idx}")
+            return super()._run_layer(phys_idx, *args, **kwargs)
+        finally:
+            layer.to("meta")
+
+
+class StreamedCortexBackend(EagerBackend):
+    """Build the upstream Gemma 4 text model without a full FP32 allocation."""
+
+    def __init__(self, model_dir, dtype, device, **kwargs):
+        from accelerate import init_empty_weights
+        from basal.engine import _safetensors_shards
+        from safetensors.torch import load_file
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+        from transformers.initialization import no_init_weights
+
+        self.dev = device
+        self.tok = AutoTokenizer.from_pretrained(model_dir)
+        self.tok.padding_side = "left"
+        self.tok.pad_token = self.tok.pad_token or self.tok.eos_token
+        cfg = AutoConfig.from_pretrained(model_dir)
+        # As in upstream load_u1a16_compact, keep non-persistent buffers real.
+        # Constructing the embedding scale in BF16 would round sqrt(hidden).
+        with init_empty_weights(include_buffers=False), no_init_weights():
+            self.model = AutoModelForCausalLM.from_config(cfg, dtype=torch.float32)
+        state = {}
+        shards, index = _safetensors_shards(model_dir)
+        for path in shards:
+            shard = load_file(str(path), device="cpu")
+            if (index is not None and shard.keys() != index[path]) or state.keys() & shard.keys():
+                raise ValueError(f"inconsistent Cortex checkpoint shard {path.name}")
+            state.update(shard)
+        if (not cfg.tie_word_embeddings or "lm_head.weight" in state
+                or any(t.dtype != torch.bfloat16 for t in state.values())):
+            raise ValueError("expected BF16 Cortex weights with a tied head")
+        # assign=True binds the original CPU tensors without copying them.
+        state["lm_head.weight"] = state["model.embed_tokens.weight"]
+        self.model.load_state_dict(state, assign=True)
+        self.model.eval()
+        lm = self.model.model
+        lm.embed_tokens.to(device, dtype=torch.float32)
+        lm.norm.to(device, dtype=torch.float32)
+        lm.rotary_emb.to(device, dtype=torch.float32)
+        self.head = self.model.get_output_embeddings()
+        self.head.weight = lm.embed_tokens.weight
+        name = json.loads((model_dir / "basal.json").read_text())["name"]
+        self.varloop = StreamedVarLoop(self.model, model_dir, name)
+        if self.varloop.u1:
+            self.resolved_quant = f"u1a16:{self.varloop.u1['spec']}"
 
 
 class Codes(list):
@@ -248,7 +389,8 @@ def build_server(args):
     meta = json.loads((md / "basal.json").read_text())
     if not model_two_way(md) or meta.get("prefix_bidir") or meta.get("dual"):
         raise SystemExit("expected a two-way checkpoint without a prefix reading")
-    llama = json.loads((md / "config.json").read_text())["model_type"] == "llama"
+    model_type = json.loads((md / "config.json").read_text())["model_type"]
+    llama = model_type == "llama"
     argv = ["--model", str(md), "--name", meta["name"], "--mode", args.mode, "--device", args.device,
             "--dtype", args.dtype, "--orders", args.orders, "--stall-s", "off"]
     if args.media:
@@ -257,15 +399,32 @@ def build_server(args):
         if llama:
             argv += ["--llama-graph", "on"]
         return ExportServer(server.parser().parse_args(argv))
-    if not llama:
+    edge = meta["name"] in EDGE_CACHES
+    if (md / "u1a16_gauge_meta.json").exists() and not edge:
+        raise SystemExit("eager does not support this U1 checkpoint; use --mode fast on CUDA for Compact")
+    if edge and not args.cortex_stream_fp32:
+        raise SystemExit("upstream eager ignores the Edge U1 cache; use --cortex-stream-fp32 or a CUDA graph mode")
+    if args.cortex_stream_fp32:
+        if (model_type not in ("gemma4_text", "gemma4_unified_text") or not (md / "varloop.json").is_file()
+                or not meta["name"].startswith("basal-cortex-1.0-") or meta.get("option_isolation")):
+            raise SystemExit("--cortex-stream-fp32 requires a Cortex 1.0 Gemma 4 text checkpoint")
+        # An explicit file makes upstream retain temperatures but reject
+        # thresholds certified only for the FP8 engine.
+        if edge:
+            argv += ["--calibration", str(server.calibration_file(md, "graph", quant="fp8"))]
+        argv += ["--eager-forward", "basal"]
+        backend = StreamedCortexBackend
+    elif not llama:
         return ExportServer(server.parser().parse_args(argv + ["--eager-forward", "basal"]))
-    if args.media or (md / "varloop.json").exists() or meta.get("bidir_layers") is not None:
-        raise SystemExit("the eager Llama adaptation covers only text Bielik with every layer two-way")
-    cal = "CALIBRATION.llamagraph.o2.json" if args.orders == "2" else "CALIBRATION.llamagraph.json"
-    # Preserve the upstream warning and threshold policy for calibration fitted
-    # on LlamaGraph when using it with an adapted eager forward.
-    argv += ["--calibration", str(md / cal)]
-    server.EagerBackend = BielikBackend
+    else:
+        if args.media or (md / "varloop.json").exists() or meta.get("bidir_layers") is not None:
+            raise SystemExit("the eager Llama adaptation covers only text Bielik with every layer two-way")
+        cal = "CALIBRATION.llamagraph.o2.json" if args.orders == "2" else "CALIBRATION.llamagraph.json"
+        # Preserve the upstream warning and threshold policy for calibration fitted
+        # on LlamaGraph when using it with an adapted eager forward.
+        argv += ["--calibration", str(md / cal)]
+        backend = BielikBackend
+    server.EagerBackend = backend
     try:
         return ExportServer(server.parser().parse_args(argv))
     finally:
@@ -279,6 +438,8 @@ def main():
     ap.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     ap.add_argument("--mode", choices=["eager", "fast", "fast-nocompile", "fp8"], default="eager")
     ap.add_argument("--dtype", choices=["float32", "bfloat16"])
+    ap.add_argument("--cortex-stream-fp32", action="store_true",
+                    help="eager Cortex FP32 on CPU or CUDA, one layer at a time; decode the shipped Edge U1 cache")
     ap.add_argument("--orders", choices=["1", "2"], default="1")
     ap.add_argument("--media", action="store_true", help="enable upstream eager Omni media requests")
     ap.add_argument("--questions", type=Path)
@@ -298,6 +459,8 @@ def main():
     if a.n is None and not a.questions:
         a.n = 44
     a.dtype = a.dtype or ("float32" if a.mode == "eager" else "bfloat16")
+    if a.cortex_stream_fp32 and (a.mode != "eager" or a.dtype != "float32" or a.media):
+        ap.error("--cortex-stream-fp32 requires --mode eager --dtype float32 and text inputs")
     if a.mode != "eager" and (a.device != "cuda" or a.dtype != "bfloat16" or a.media):
         ap.error("graph reference requires --device cuda --dtype bfloat16 and text inputs")
     rev, provenance = revision()
@@ -319,6 +482,10 @@ def main():
                      quant=srv.quant, matmul_precision=torch.get_float32_matmul_precision(),
                      cuda_tf32_allowed=torch.backends.cuda.matmul.allow_tf32,
                      cudnn_tf32_allowed=torch.backends.cudnn.allow_tf32)
+    if isinstance(be, StreamedCortexBackend):
+        execution.update(forward="adapted upstream eager VarLoopForward with FP32 layer streaming",
+                         master_weights="CPU BF16 with shipped U1 overrides" if be.varloop.u1 else "CPU BF16",
+                         layer_streaming=True, u1_cache=be.varloop.u1, fp8_experts=False)
     manifest = dict(tool=Path(__file__).name, exporter_sha256=sha256(__file__),
                     upstream_revision=rev, upstream_revision_source=provenance, upstream_version=basal.__version__,
                     model=srv.name, model_revision=srv.revision, model_content=srv.model_content,
