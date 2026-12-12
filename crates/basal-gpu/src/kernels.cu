@@ -2053,3 +2053,40 @@ extern "C" __global__ void qkv_rope_tb_bf16(const __nv_bfloat16 *qkv, const __nv
         }
     }
 }
+
+// Four signed bytes per word, packed from the same Had.16.3 matrix as the host decoder.
+struct U1Signs {
+    int column[4][16];
+};
+
+template <typename T>
+__device__ __forceinline__ void gemma_u1(const unsigned *codes, const __half *scales, T *out,
+                                         unsigned pairs, const U1Signs &signs) {
+    const unsigned pair = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pair >= pairs) return;
+    const unsigned group = pair / 16, col = pair % 16;
+    // Subtracting 8 from each nibble contributes -128 to column zero.
+    // Every other column has eight +1 and eight -1 coefficients.
+    int lo = col == 0 ? -128 : 0, hi = lo;
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned q = codes[4 * group + i];
+        const int sign = signs.column[i][col];
+        lo = __dp4a(int(q & 0x0f0f0f0f), sign, lo);
+        hi = __dp4a(int((q >> 4) & 0x0f0f0f0f), sign, hi);
+    }
+    // As in the host decoder, scale the exact integer sums in FP32 and round once.
+    const float scale = to_f(scales[group]) * 0.25f;
+    out[group * 32 + col]      = from_f<T>(float(lo) * scale);
+    out[group * 32 + col + 16] = from_f<T>(float(hi) * scale);
+}
+
+extern "C" __global__ void gemma_u1_bf16(const unsigned *codes, const __half *scales, __nv_bfloat16 *out,
+                                         unsigned pairs, const __grid_constant__ U1Signs signs) {
+    gemma_u1(codes, scales, out, pairs, signs);
+}
+
+extern "C" __global__ void gemma_u1_f16(const unsigned *codes, const __half *scales, __half *out,
+                                        unsigned pairs, const __grid_constant__ U1Signs signs) {
+    gemma_u1(codes, scales, out, pairs, signs);
+}

@@ -12,6 +12,42 @@ use candle_core::{DType, Device, Tensor};
 use safetensors::{tensor::Metadata, Dtype};
 use serde::Deserialize;
 
+#[cfg(feature = "cuda")]
+mod cuda;
+
+/// A CUDA U1 projection owns just the checkpoint bytes between calls to `materialize`.
+pub(super) enum Matrix {
+    Dense(Tensor),
+    #[cfg(feature = "cuda")]
+    U1 {
+        shape: (usize, usize),
+        weights: Box<cuda::Packed>,
+    },
+}
+
+impl Matrix {
+    pub(super) fn dense(weight: Tensor) -> Self {
+        Self::Dense(weight)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn dims2(&self) -> Result<(usize, usize)> {
+        match self {
+            Self::Dense(weight) => Ok(weight.dims2()?),
+            Self::U1 { shape, .. } => Ok(*shape),
+        }
+    }
+
+    /// Keep the returned tensor only for the duration of one projection.
+    pub(super) fn materialize(&self) -> Result<Tensor> {
+        match self {
+            Self::Dense(weight) => Ok(weight.clone()),
+            #[cfg(feature = "cuda")]
+            Self::U1 { weights, .. } => weights.unpack(self.dims2()?),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Gauge {
     name: String,
@@ -159,6 +195,10 @@ impl PackedWeights {
     }
 
     pub(super) fn load(&self, name: &str, shape: &[usize], dtype: DType, dev: &Device) -> Result<Option<Tensor>> {
+        self.projection(name, shape, dtype, dev)?.map(|matrix| matrix.materialize()).transpose()
+    }
+
+    pub(super) fn projection(&self, name: &str, shape: &[usize], dtype: DType, dev: &Device) -> Result<Option<Matrix>> {
         let Some((q, scales, part)) = self.keys(name) else {
             return Ok(None);
         };
@@ -175,27 +215,62 @@ impl PackedWeights {
         let (q_file, q_start) = self.section(&q, Dtype::U8, [packed_rows, cols / 2])?;
         let (s_file, s_start) = self.section(&scales, Dtype::F16, [packed_rows, cols / 32])?;
 
-        // Even the tied 262144 x 5376 embedding uses <=16 MiB of decoded host scratch.
-        const TILE: usize = 1 << 22;
-        let mut codes = vec![0; len.min(TILE) / 2];
-        let mut scales = vec![0; len.min(TILE) / 16];
-        let mut decoded = vec![0f32; len.min(TILE)];
-        let dst = Tensor::zeros(len, dtype, dev)?;
-        for offset in (0..len).step_by(TILE) {
-            let count = TILE.min(len - offset);
-            let start = first as u64 + offset as u64;
-            let codes = &mut codes[..count / 2];
-            let scales = &mut scales[..count / 16];
-            q_file.read_exact_at(codes, q_start + start / 2).with_context(|| format!("reading {q}"))?;
-            s_file.read_exact_at(scales, s_start + start / 16).with_context(|| format!("reading scales for {name}"))?;
-            let decoded = &mut decoded[..count];
-            decode(codes, scales, decoded).with_context(|| format!("decoding {name}"))?;
-            let tile = Tensor::from_slice(decoded, count, dev)?;
+        let source =
+            Source { q_file, q_start: q_start + first as u64 / 2, s_file, s_start: s_start + first as u64 / 16, len };
+        #[cfg(feature = "cuda")]
+        if let (Device::Cuda(device), DType::BF16 | DType::F16) = (dev, dtype) {
+            let weights = cuda::Packed::upload(&source, dtype, device).with_context(|| format!("loading {name}"))?;
+            return Ok(Some(Matrix::U1 { shape: (rows, cols), weights: Box::new(weights) }));
+        }
+        let weight = source.dense(shape, dtype, dev).with_context(|| format!("loading {name}"))?;
+        Ok(Some(Matrix::dense(weight)))
+    }
+}
+
+// Keep host scratch bounded even for the tied 262144 x 5376 embedding.
+const TILE: usize = 1 << 22;
+
+struct Source<'a> {
+    q_file: &'a File,
+    q_start: u64,
+    s_file: &'a File,
+    s_start: u64,
+    len: usize,
+}
+
+impl Source<'_> {
+    fn dense(&self, shape: &[usize], dtype: DType, dev: &Device) -> Result<Tensor> {
+        let mut decoded = vec![0f32; self.len.min(TILE)];
+        let dst = Tensor::zeros(self.len, dtype, dev)?;
+        self.read_tiles(|offset, codes, scales| {
+            let decoded = &mut decoded[..codes.len() * 2];
+            decode(codes, scales, decoded);
+            let tile = Tensor::from_slice(decoded, decoded.len(), dev)?;
             // Finish the upload before reusing the host buffer.
             dev.synchronize()?;
             dst.slice_set(&tile.to_dtype(dtype)?, 0, offset)?;
+            Ok(())
+        })?;
+        Ok(dst.reshape(shape)?)
+    }
+
+    fn read_tiles(&self, mut write: impl FnMut(usize, &[u8], &[u8]) -> Result<()>) -> Result<()> {
+        let mut codes = vec![0; self.len.min(TILE) / 2];
+        let mut scales = vec![0; self.len.min(TILE) / 16];
+        for offset in (0..self.len).step_by(TILE) {
+            let count = TILE.min(self.len - offset);
+            let codes = &mut codes[..count / 2];
+            let scales = &mut scales[..count / 16];
+            self.q_file.read_exact_at(codes, self.q_start + offset as u64 / 2).context("reading U1 codes")?;
+            self.s_file.read_exact_at(scales, self.s_start + offset as u64 / 16).context("reading U1 scales")?;
+            // Positive finite FP16, including subnormals. Reject bad scales before either decoder uses them.
+            ensure!(
+                scales.chunks_exact(2).all(|s| (1..0x7c00).contains(&u16::from_le_bytes([s[0], s[1]]))),
+                "invalid U1 group scale"
+            );
+            write(offset, codes, scales)?;
         }
-        Ok(Some(dst.reshape(shape)?))
+        Ok(())
     }
 }
 
@@ -220,10 +295,9 @@ const HAD16: [&[u8; 16]; 16] = [
     b"+---++-+-+++--+-",
 ];
 
-fn decode(codes: &[u8], scales: &[u8], dst: &mut [f32]) -> Result<()> {
+fn decode(codes: &[u8], scales: &[u8], dst: &mut [f32]) {
     for ((bytes, scale), group) in codes.chunks_exact(16).zip(scales.chunks_exact(2)).zip(dst.chunks_exact_mut(32)) {
         let scale = half::f16::from_le_bytes([scale[0], scale[1]]).to_f32();
-        ensure!(scale.is_finite() && scale > 0., "invalid U1 group scale");
         // Both 16-element vectors share one FP16 scale. Signed sums fit in [-128,128],
         // so scaling once after the exact integer transform is exact in FP32.
         let mut sums = [0i16; 32];
@@ -240,5 +314,4 @@ fn decode(codes: &[u8], scales: &[u8], dst: &mut [f32]) -> Result<()> {
             *out = f32::from(sum) * (scale * 0.25);
         }
     }
-    Ok(())
 }
