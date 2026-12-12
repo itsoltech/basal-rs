@@ -1,4 +1,9 @@
-import type {ActAnswer, Answer, ChoiceAnswer, DecisionResponse, EvidenceSpan, JsonValue, MultiAnswer, NoulAnswer, Question, ScoreAnswer, ToolAnswer, ToolDefinition, MultiObjective, SelectionResult, DecisionRequest} from './index.js';
+import type {
+  ActAnswer, Answer, AskIf, ChoiceAnswer, ConditionalOptions, DecisionRequest, DecisionResponse,
+  ErrorMode, EvidenceSpan, JsonValue, MultiAnswer, MultiObjective, NoulAnswer, OnlineDecisionRequest, Question, QuestionError,
+  ScoreAnswer, SelectionResult, ToolAnswer, ToolDefinition,
+} from './index.js';
+import { rankFields, validateRank, type RankAnswer, type RankCandidates, type RankOptions } from './rank.js';
 
 /** Required result metadata on the typed path; missing spans become an empty array. */
 export type TypedChoiceAnswer<K extends string = string> = ChoiceAnswer<K> & {evidence: EvidenceSpan[]};
@@ -7,9 +12,12 @@ export type TypedScoreAnswer = ScoreAnswer & {evidence: EvidenceSpan[]};
 export type TypedMultiAnswer<K extends string = string> = Omit<MultiAnswer<K>, 'evidence'>;
 export type TypedActAnswer<K extends string = string, A extends string = string> = ActAnswer<K,A> & {evidence: EvidenceSpan[]};
 
-export interface EvidenceOptions { evidence?: boolean }
-export interface ChoiceOptions extends EvidenceOptions { option_keys?: 'show' | 'hide' }
-export interface MultiOptions<K extends string = string> {
+export interface EvidenceOptions extends ConditionalOptions { evidence?: boolean }
+interface PlainOptions extends EvidenceOptions { coverage?: number; max_error?: number }
+export interface ChoiceOptions extends PlainOptions { option_keys?: 'show' | 'hide' }
+export interface NoulOptions extends PlainOptions { decision_rule?: string; criteria?: Partial<Record<'true' | 'false', string>> }
+export interface ScoreOptions extends PlainOptions { decision_rule?: string }
+export interface MultiOptions<K extends string = string> extends ConditionalOptions {
   threshold?: number; min?: number; max?: number; objective?: MultiObjective;
   exclusive?: readonly K[]; fallback?: K; fallback_threshold?: number;
 }
@@ -24,7 +32,15 @@ export interface ActOptions<K extends string = string, A extends string = string
   defer_action?: A;
   max_error?: number;
 }
-export interface DecisionOptions extends Pick<DecisionRequest,'model'|'facts'|'think'|'think_text'|'early_exit'|'lang'|'media'|'detail'> { signal?: AbortSignal }
+export interface DecisionOptions<E extends ErrorMode = ErrorMode> extends Omit<OnlineDecisionRequest, 'state' | 'questions' | 'errors'> {
+  errors?: E;
+  signal?: AbortSignal;
+}
+
+// Preserve non-null inference for questions without ask_if, including concrete constructors.
+type Gate = AskIf | undefined;
+type Gated<O, G extends Gate> = O & { ask_if?: G };
+type MaybeSkipped<A, G extends Gate> = A | (G extends undefined ? never : null);
 
 function text(value: string, name: string): string {
   if (typeof value !== 'string' || !value.trim()) throw new TypeError(`${name} must be a nonempty string`);
@@ -48,18 +64,89 @@ function evidence(options: EvidenceOptions): Question {
   return options.evidence ? {evidence:true} : {};
 }
 
+function conditions({ask_if, depends_on}: ConditionalOptions): ConditionalOptions {
+  const fields: ConditionalOptions = {};
+  if (depends_on !== undefined) {
+    if (!Array.isArray(depends_on) || depends_on.some(id => typeof id !== 'string')) throw new TypeError('invalid depends_on');
+    fields.depends_on = depends_on;
+  }
+  if (ask_if !== undefined) {
+    if (!ask_if || typeof ask_if !== 'object' || Array.isArray(ask_if)) throw new TypeError('invalid ask_if');
+    for (const values of Object.values(ask_if)) {
+      if (!Array.isArray(values) || !values.length || values.some(v =>
+          v !== null && typeof v !== 'string' && typeof v !== 'boolean' && !Number.isFinite(v))) {
+        throw new TypeError('invalid ask_if answers');
+      }
+    }
+    fields.ask_if = ask_if;
+  }
+  return fields;
+}
+
+function rate(value: number, name: string): number {
+  if (!Number.isFinite(value) || value <= 0 || value >= 1) throw new TypeError(`invalid ${name}`);
+  return value;
+}
+
+function plain(options: PlainOptions, decisionRule?: string): Question {
+  const fields = evidence(options);
+  for (const key of ['coverage', 'max_error'] as const) {
+    const value = options[key];
+    if (value !== undefined) fields[key] = rate(value, key);
+  }
+  if (decisionRule !== undefined) fields.decision_rule = text(decisionRule, 'decision_rule');
+  return fields;
+}
+
+export function isQuestionError(value: unknown): value is QuestionError {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || 'type' in value) return false;
+  return 'error' in value && typeof value.error === 'string' && 'code' in value && typeof value.code === 'string'
+    && (!('decision_rules_code' in value) || typeof value.decision_rules_code === 'string');
+}
+
+function validatePlain(answer: ChoiceAnswer | NoulAnswer | ScoreAnswer, expectedKeys: string[]): void {
+  if (answer.coverage !== undefined) rate(answer.coverage, 'coverage');
+  if (answer.answer_set !== undefined && (!Array.isArray(answer.answer_set) || !answer.answer_set.length ||
+      answer.answer_set.some(key => !expectedKeys.includes(key)))) {
+    throw new TypeError('invalid answer_set');
+  }
+  for (const key of ['max_error', 'coverage_note'] as const) {
+    if (answer[key] !== undefined && typeof answer[key] !== 'string') throw new TypeError(`invalid ${key}`);
+  }
+  if (answer.abstain !== undefined && typeof answer.abstain !== 'boolean') throw new TypeError('invalid abstain');
+  if (answer.type === 'choice' || answer.decision === undefined) return;
+  const d = answer.decision;
+  if (!d || d.experimental !== true || !expectedKeys.includes(d.key)
+      || !Number.isSafeInteger(d.index) || d.index < 0 || d.index >= expectedKeys.length
+      || !['threshold', 'argmax', 'round', 'baseline'].includes(d.method) || typeof d.rule_id !== 'string'
+      || (d.rules_id !== null && typeof d.rules_id !== 'string')
+      || (d.rules_sha256 !== null && typeof d.rules_sha256 !== 'string')
+      || !['map', 'none'].includes(d.certification)) throw new TypeError('invalid decision');
+  number(d.probability, 'decision probability', true);
+}
+
 /** Immutable snapshot of a typed question. Use factories or the concrete constructors. */
-export abstract class QuestionSpec<A extends Answer = Answer> {
+export abstract class QuestionSpec<A extends Answer = Answer, G extends Gate = Gate> {
   private readonly wire: Question;
-  protected constructor(kind: A['type'], instructions: string, fields: Question) {
-    this.wire = structuredClone({...fields,type:kind,...(['classify','verify','compress','extract'].includes(kind) ? (instructions ? {instructions} : {}) : {instructions:text(instructions,'instructions')})});
+  protected constructor(kind: A['type'], instructions: string, fields: Question, options: ConditionalOptions = {}) {
+    this.wire = structuredClone({...fields, ...conditions(options), type:kind, instructions:text(instructions,'instructions')});
   }
   toJSON(): Question { return structuredClone(this.wire); }
-  /** Validate and retrieve an answer with this question's result type. */
-  read(response: DecisionResponse, id: string): A {
+  /** Validate and retrieve an answer, or null if ask_if skipped it. */
+  // NoInfer keeps the surrounding QuestionSet from widening an unconditional answer to include null.
+  read(response: DecisionResponse, id: string): MaybeSkipped<A, NoInfer<G>> {
     const answer = response.answers?.[id];
-    if (!answer || !('probabilities' in answer) || answer.type !== this.wire.type || !answer.probabilities || typeof answer.probabilities !== 'object' || Array.isArray(answer.probabilities)) {
+    if (answer === null && this.wire.ask_if !== undefined) return null as MaybeSkipped<A, G>;
+    if (!answer || answer.type === undefined || answer.type !== this.wire.type) {
       throw new TypeError('Basal returned a missing or mismatched answer');
+    }
+    if (answer.review !== undefined && typeof answer.review !== 'boolean') throw new TypeError('invalid review');
+    if (answer.type === 'rank') {
+      validateRank(answer, this.wire.candidates, this.wire.limit);
+      return {...answer} as A;
+    }
+    if (!answer.probabilities || typeof answer.probabilities !== 'object' || Array.isArray(answer.probabilities)) {
+      throw new TypeError('invalid answer probabilities');
     }
     const fields: Record<string,Record<string,'number'|'string'|'object'|'boolean'>> = {
       choice:{choice:'string',confidence:'number'}, noul:{noul:'number',confidence:'number'},
@@ -88,6 +175,7 @@ export abstract class QuestionSpec<A extends Answer = Answer> {
       }
     }
 
+    if (answer.type === 'choice' || answer.type === 'noul' || answer.type === 'score') validatePlain(answer, expectedKeys);
     if (answer.type === 'choice' && !Object.hasOwn(this.wire.criteria ?? {},answer.choice)) throw new TypeError('unknown choice');
     if (answer.type === 'multi' && (!Array.isArray(answer.selected) || answer.selected.some(k=>typeof k!=='string'||!Object.hasOwn(this.wire.criteria ?? {},k)))) throw new TypeError('invalid selected labels');
     if (answer.type === 'score' && (Array.isArray(answer.legend) || Object.values(answer.legend).some(v=>typeof v!=='string'))) throw new TypeError('invalid legend');
@@ -117,19 +205,29 @@ export abstract class QuestionSpec<A extends Answer = Answer> {
     return {...answer,...(answer.type==='multi'||answer.type==='tool'?{}:{evidence:answer.evidence ?? []})} as A;
   }
 }
-export class ChoiceQuestion<K extends string = string> extends QuestionSpec<TypedChoiceAnswer<K>> {
-  constructor(instructions: string, values: Record<K,string>, options: ChoiceOptions = {}) {
+export class ChoiceQuestion<K extends string = string, G extends Gate = undefined> extends QuestionSpec<TypedChoiceAnswer<K>, G> {
+  constructor(instructions: string, values: Record<K,string>, options: Gated<ChoiceOptions, G> = {}) {
     if (options.option_keys !== undefined && !['show','hide'].includes(options.option_keys)) throw new TypeError('invalid option_keys');
-    super('choice',instructions,{criteria:criteria(values,2,255),...evidence(options),...(options.option_keys==='hide'?{option_keys:'hide'}:{})});
+    super('choice', instructions, {criteria: criteria(values,2,255), ...plain(options),
+      ...(options.option_keys === 'hide' ? {option_keys:'hide'} : {})}, options);
   }
 }
-export class NoulQuestion extends QuestionSpec<TypedNoulAnswer> {
-  constructor(instructions: string, options: EvidenceOptions = {}) { super('noul',instructions,evidence(options)); }
+export class NoulQuestion<G extends Gate = undefined> extends QuestionSpec<TypedNoulAnswer, G> {
+  constructor(instructions: string, options: Gated<NoulOptions, G> = {}) {
+    const fields = plain(options, options.decision_rule);
+    if (options.criteria !== undefined) fields.criteria = criteria(options.criteria, 0, 2);
+    super('noul', instructions, fields, options);
+  }
 }
-export class ScoreQuestion extends QuestionSpec<TypedScoreAnswer> {
-  constructor(instructions: string, levels: readonly string[], options: EvidenceOptions = {}) {
+export class ScoreQuestion<G extends Gate = undefined> extends QuestionSpec<TypedScoreAnswer, G> {
+  constructor(instructions: string, levels: readonly string[], options: Gated<ScoreOptions, G> = {}) {
     if (!Array.isArray(levels) || levels.length<2 || levels.length>255) throw new TypeError('score requires 2–255 ordered levels');
-    super('score',instructions,{criteria:levels.map(v=>text(v,'level')),...evidence(options)});
+    super('score', instructions, {criteria:levels.map(v=>text(v,'level')), ...plain(options, options.decision_rule)}, options);
+  }
+}
+export class RankQuestion extends QuestionSpec<RankAnswer, undefined> {
+  constructor(instructions: string, candidates: RankCandidates, options: RankOptions = {}) {
+    super('rank', instructions, rankFields(instructions, candidates, options));
   }
 }
 function selectionOptions(options: MultiOptions, keys?: readonly string[]): Question {
@@ -153,14 +251,14 @@ function validateSelection(answer: SelectionResult, objective: MultiObjective): 
     if(answer.expected_score!==null&&answer.expected_score!==undefined)number(answer.expected_score,'expected_score',true);
   }
 }
-export class MultiQuestion<K extends string = string> extends QuestionSpec<TypedMultiAnswer<K>> {
-  constructor(instructions: string, values: Record<K,string>, options: MultiOptions<K> = {}) {
+export class MultiQuestion<K extends string = string, G extends Gate = undefined> extends QuestionSpec<TypedMultiAnswer<K>, G> {
+  constructor(instructions: string, values: Record<K,string>, options: Gated<MultiOptions<K>, G> = {}) {
     if ('evidence' in options) throw new TypeError('multi does not support evidence');
-    super('multi',instructions,{criteria:criteria(values,1),...selectionOptions(options,Object.keys(values))});
+    super('multi',instructions,{criteria:criteria(values,1),...selectionOptions(options,Object.keys(values))}, options);
   }
 }
-export class ToolQuestion extends QuestionSpec<ToolAnswer> {
-  constructor(instructions: string, tools: readonly ToolDefinition[], options: ToolOptions = {}) {
+export class ToolQuestion<G extends Gate = undefined> extends QuestionSpec<ToolAnswer, G> {
+  constructor(instructions: string, tools: readonly ToolDefinition[], options: Gated<ToolOptions, G> = {}) {
     if(!Array.isArray(tools)||tools.some(t=>!t||typeof t!=='object'||Array.isArray(t)))throw new TypeError('tools must contain definition objects');
     if(options.extra!==undefined&&(!Array.isArray(options.extra)||options.extra.some(k=>!['answer_directly','ask_user','none'].includes(k))))throw new TypeError('invalid extra tool option');
     if(options.multi!==undefined&&typeof options.multi!=='boolean')throw new TypeError('invalid multi');
@@ -175,11 +273,11 @@ export class ToolQuestion extends QuestionSpec<ToolAnswer> {
     const selection=selectionOptions(options);
     if(!options.multi&&Object.keys(selection).length)throw new TypeError('selection options require multi');
     if(options.multi){fields.multi=true;Object.assign(fields,selection);}
-    super('tool',instructions,fields);
+    super('tool',instructions,fields,options);
   }
 }
-export class ActQuestion<K extends string = 'true'|'false', A extends string = string> extends QuestionSpec<TypedActAnswer<K,A>> {
-  constructor(instructions: string, costs: Record<A,Record<NoInfer<K>,number>>, options: ActOptions<K,NoInfer<A>> = {}) {
+export class ActQuestion<K extends string = 'true'|'false', A extends string = string, G extends Gate = undefined> extends QuestionSpec<TypedActAnswer<K,A>, G> {
+  constructor(instructions: string, costs: Record<A,Record<NoInfer<K>,number>>, options: Gated<ActOptions<K,NoInfer<A>>, G> = {}) {
     const optionsMap=options.criteria===undefined?undefined:criteria(options.criteria,2,255);
     const outcomes=Object.keys(optionsMap ?? {'true':'Yes','false':'No'});
     if (!costs || typeof costs!=='object'||Array.isArray(costs)||!Object.keys(costs).length) throw new TypeError('act requires a cost matrix');
@@ -192,33 +290,61 @@ export class ActQuestion<K extends string = 'true'|'false', A extends string = s
     if(options.defer_action!==undefined&&!Object.hasOwn(matrix,options.defer_action))throw new TypeError('unknown defer_action');
     super('act',instructions,{costs:matrix,...evidence(options),...(optionsMap?{criteria:optionsMap}:{}),
       ...(options.defer_action===undefined?{}:{defer_action:options.defer_action}),
-      ...(options.max_error===undefined?{}:{max_error:number(options.max_error,'max_error',true)})});
+      ...(options.max_error===undefined?{}:{max_error:number(options.max_error,'max_error',true)})}, options);
   }
 }
-export function choice<const K extends string>(instructions: string, values: Record<K,string>, options?: ChoiceOptions): ChoiceQuestion<K> { return new ChoiceQuestion(instructions,values,options); }
-export function noul(instructions: string, options?: EvidenceOptions): NoulQuestion { return new NoulQuestion(instructions,options); }
-export function score(instructions: string, levels: readonly string[], options?: EvidenceOptions): ScoreQuestion { return new ScoreQuestion(instructions,levels,options); }
-export function multi<const K extends string>(instructions: string, values: Record<K,string>, options?: MultiOptions<K>): MultiQuestion<K> { return new MultiQuestion(instructions,values,options); }
-export function act<const K extends string = 'true'|'false',const A extends string = string>(instructions: string, costs: Record<A,Record<NoInfer<K>,number>>, options?: ActOptions<K,NoInfer<A>>): ActQuestion<K,A> { return new ActQuestion<K,A>(instructions,costs,options); }
-export function tool(instructions: string, tools: readonly ToolDefinition[], options?: ToolOptions): ToolQuestion {return new ToolQuestion(instructions,tools,options);}
-export type QuestionSet = Record<string,QuestionSpec>;
-export type TypedDecisionResponse<Q extends QuestionSet> = Omit<DecisionResponse,'answers'> & {
-  answers:{[K in keyof Q]: Q[K] extends QuestionSpec<infer A> ? A : never};
-  answer<K extends keyof Q & (string | number)>(key: K): Q[K] extends QuestionSpec<infer A> ? A : never;
+export function choice<const K extends string, G extends Gate = undefined>(
+  instructions: string, values: Record<K,string>, options?: Gated<ChoiceOptions, G>,
+): ChoiceQuestion<K, G> { return new ChoiceQuestion(instructions, values, options); }
+export function noul<G extends Gate = undefined>(instructions: string, options?: Gated<NoulOptions, G>): NoulQuestion<G> {
+  return new NoulQuestion(instructions, options);
+}
+export function score<G extends Gate = undefined>(
+  instructions: string, levels: readonly string[], options?: Gated<ScoreOptions, G>,
+): ScoreQuestion<G> { return new ScoreQuestion(instructions, levels, options); }
+export function multi<const K extends string, G extends Gate = undefined>(
+  instructions: string, values: Record<K,string>, options?: Gated<MultiOptions<K>, G>,
+): MultiQuestion<K, G> { return new MultiQuestion(instructions, values, options); }
+export function act<const K extends string = 'true'|'false', const A extends string = string, G extends Gate = undefined>(
+  instructions: string, costs: Record<A,Record<NoInfer<K>,number>>, options?: Gated<ActOptions<K,NoInfer<A>>, G>,
+): ActQuestion<K,A,G> { return new ActQuestion<K,A,G>(instructions, costs, options); }
+export function tool<G extends Gate = undefined>(
+  instructions: string, tools: readonly ToolDefinition[], options?: Gated<ToolOptions, G>,
+): ToolQuestion<G> { return new ToolQuestion(instructions, tools, options); }
+export function rank(instructions: string, candidates: RankCandidates, options?: RankOptions): RankQuestion {
+  return new RankQuestion(instructions, candidates, options);
+}
+export type QuestionSet = Record<string, QuestionSpec>;
+type AnswerFor<Q extends QuestionSpec, E extends ErrorMode> = ReturnType<Q['read']> | ('per_question' extends E ? QuestionError : never);
+export type TypedDecisionResponse<Q extends QuestionSet, E extends ErrorMode = 'request'> = Omit<DecisionResponse,'answers'> & {
+  answers: { [K in keyof Q]: AnswerFor<Q[K], E> };
+  answer<K extends keyof Q & (string | number)>(key: K): AnswerFor<Q[K], E>;
   raw: DecisionResponse;
 };
-export function buildRequest(state: JsonValue, questions: QuestionSet, options: DecisionOptions): DecisionRequest {
+export function buildRequest(state: JsonValue, questions: QuestionSet, options: Omit<DecisionOptions, 'files'>): DecisionRequest {
+  if ('files' in options && options.files !== undefined) throw new TypeError('use decide for multipart files');
   if(state===null||state===undefined)throw new TypeError('state must not be null/undefined');
   if(!questions||!Object.keys(questions).length)throw new TypeError('questions must not be empty');
   if(Object.getOwnPropertySymbols(questions).length)throw new TypeError('question keys must be strings or numbers');
   const entries=Object.entries(questions).map(([id,q])=>{text(id,'question ID');if(!(q instanceof QuestionSpec))throw new TypeError('expected typed question');return [id,q.toJSON()] as const;});
   if(options.model!==undefined)text(options.model,'model');
-  if(options.facts!==undefined&&!['off','auto'].includes(options.facts))throw new TypeError('invalid facts');
+  if(options.errors!==undefined&&!['request','per_question'].includes(options.errors))throw new TypeError('invalid errors');
+  if(options.trace!==undefined&&typeof options.trace!=='boolean')throw new TypeError('invalid trace');
   if(options.think!==undefined&&!['off','auto','force'].includes(options.think))throw new TypeError('invalid think');
   if(options.think_text!==undefined&&typeof options.think_text!=='boolean')throw new TypeError('invalid think_text');
   if(options.early_exit!==undefined&&options.early_exit!==null&&typeof options.early_exit!=='string')throw new TypeError('invalid early_exit');
   if(options.lang!==undefined&&!['pl','en'].includes(options.lang))throw new TypeError('invalid lang');
   if(options.detail!==undefined&&!['default','high'].includes(options.detail))throw new TypeError('invalid detail');
   if(options.media!==undefined&&(!Array.isArray(options.media)||options.media.length<1||options.media.length>8||options.media.some(m=>!m||!['image','audio'].includes(m.type)||typeof m.data!=='string'||!m.data.trim())))throw new TypeError('invalid media');
-  return {state,questions:Object.fromEntries(entries),...(options.lang===undefined?{}:{lang:options.lang}),...(options.detail===undefined?{}:{detail:options.detail}),...(options.media===undefined?{}:{media:structuredClone(options.media)}),...(options.model===undefined?{}:{model:options.model}),...(options.facts===undefined?{}:{facts:options.facts}),...(options.think===undefined?{}:{think:options.think}),...(options.think_text===undefined?{}:{think_text:options.think_text}),...(options.early_exit==null?{}:{early_exit:options.early_exit})};
+  const request: DecisionRequest = {state, questions:Object.fromEntries(entries)};
+  if (options.lang !== undefined) request.lang = options.lang;
+  if (options.detail !== undefined) request.detail = options.detail;
+  if (options.media !== undefined) request.media = structuredClone(options.media);
+  if (options.model !== undefined) request.model = options.model;
+  if (options.errors !== undefined) request.errors = options.errors;
+  if (options.trace !== undefined) request.trace = options.trace;
+  if (options.think !== undefined) request.think = options.think;
+  if (options.think_text !== undefined) request.think_text = options.think_text;
+  if (options.early_exit != null) request.early_exit = options.early_exit;
+  return request;
 }

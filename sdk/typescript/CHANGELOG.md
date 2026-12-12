@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### 0.8.0 (local, unpublished)
+
+- **Breaking change**. Remove the experimental `classify`, `verify`, `compress`, `extract` tasks and the
+  `facts` request option. Raw decision results now include skipped questions and question errors.
+- Add experimental `rank`, conditional questions, coverage sets, abstention and decisions for rule selectors.
+- Support per-question errors, `isQuestionError`, traces, review markers and usage metadata.
+- Add `capabilities(model?, signal?)` and online multipart uploads from image and audio Blobs.
+  Keep inline media, thinking, API keys and Batch/Files. No dependency changes.
+
 ### 0.7.0 (local, unpublished)
 
 - Restore optional `apiKey` in `BasalClientOptions`. When set, every inference and Batch/Files

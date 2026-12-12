@@ -6,28 +6,10 @@ Node.js 22+ or modern browsers with `fetch` and `AbortController`. No runtime de
 This package is versioned independently. Release tag: `sdk-typescript-vX.Y.Z`.
 [Changelog](https://github.com/itsoltech/basal-rs/blob/main/sdk/typescript/CHANGELOG.md).
 
-SDK 0.6.0 removed API-key configuration; local 0.7.0 restores the optional `apiKey`
-option for servers with API keys enabled ([API keys](#api-keys)).
-
-Local 0.7.0 adds `think: "off" | "auto" | "force"`, `think_text: boolean` and
-`early_exit: string | null` to `DecisionRequest`, `DecisionOptions` and `buildRequest`.
-Unset options stay absent; ergonomic null early-exit is omitted, while raw requests
-can send explicit null. Wire null for `think`/`think_text` is invalid. Missing/null
-early-exit inherits the server default; explicit `off` also requires heads.
-
-Usage adds optional `lane`, raw `truncated` (state/head/tail/dropped token counts,
-`head_share`) and `think_questions`. `branches` is not multiplied by orders;
-`output_tokens` may include generated notes/stop/EOS even on a skipped second prompt.
-Discovery adds optional `layout`, `calibration_warning`, raw `think` (default,
-available, limits, calibration provenance), open-string `early_exit` and `early_exit_default`.
-No defaults are synthesized. All primitive/task answers expose optional raw `think`
-and `meta`; `response.raw.answers[id]` retains nested unknown keys as received.
-`think` is skipped-context or successful tokens/ms/calibration/no_think/text data;
-its calibration identifier is independent of answer `validated`/`unvalidated`/`text`.
-Required typed answer validation and named inference remain. Existing call forms remain;
-discovery policy annotations now describe string inventories. Build under strict and
-exactOptionalPropertyTypes. This local change does not publish a package or establish
-runtime parity for the new fields.
+Version 0.8.0 follows the Basal 3.0.5 question types. The experimental task helpers
+from 2.1 and the automatic fact pass have been removed. Compose the supported question types
+directly. If you consume raw responses, handle skipped questions and question errors before
+reading the answer fields.
 
 ```sh
 npm i @itsoltech/basal-client
@@ -66,7 +48,9 @@ native `fetch`; no adapter or polyfill dependency is installed by this package. 
 rejects before dispatch; the SDK deadline rejects even if an adapter fails to honor cancellation,
 but such an adapter may continue its own network I/O.
 
-`models()` reads `/v1/models`. Each method optionally takes an `AbortSignal`.
+`models(signal?)` reads `/v1/models`. Use `capabilities(model?, signal?)` to read
+`GET /v1/capabilities` for the default model or an exact model name on a multi-model server.
+Check `question_types`, `options.max`, `request` and `limits` before using a model-specific feature.
 `timeoutMs` includes response-body reading. The optional `apiKey` is described in [API keys](#api-keys).
 Use the server root (possibly with a proxy prefix), without `/v1`. HTTPS is required except for loopback
 HTTP (localhost, 127.0.0.1, ::1), suitable for a local server or SSH tunnel. URL credentials/query/fragment
@@ -80,7 +64,8 @@ in `cause`. `BasalHTTPError.body` remains directly accessible but is non-enumera
 inspection and JSON.stringify do not log it. There are no automatic retries or redirects. Types describe the native contract; successful
 responses are checked to be JSON objects without full schema validation. Unknown JSON fields are preserved.
 
-Supports `choice`, `noul`, `score`, `multi`, `act` and `tool`, with model-dependent `facts` and `evidence` capabilities. Native choice/score accepts 2–255
+Supports `choice`, `noul`, `score`, `multi`, `act`, `tool` and experimental `rank`.
+Evidence requires a model with an evidence head. Native choice/score accepts 2–255
 options for format-2 models (older model limits are checked by the server). Criterion insertion order matters; JavaScript enumerates integer-like object keys numerically,
 so use textual keys (e.g. `low`, `high`) or an ordered score array. Evidence offsets count Unicode code
 points; use the returned text, or `Array.from(state).slice(start, end).join("")` for textual states.
@@ -88,14 +73,88 @@ points; use the returned text, or `Array.from(state).slice(start, end).join("")`
 In browsers, the server/proxy must support your origin through CORS. Basal-rs does not enable CORS by default.
 Keep API keys in server-side code; do not ship them to browsers.
 
-Factories and concrete classes cover `choice`, `noul`, `score`, `multi`, `act`. The two-argument
-`decide(state, questions, {model, facts, signal})` infers exact question IDs, answer types, choice keys
+Factories and concrete classes cover all seven question types.
+`decide(state, questions, {model, signal})` infers exact question IDs, answer types, choice keys
 and selected-label keys. Keep the inferred object type instead of widening it to `QuestionSet`.
 `response.answer("department")` also infers the answer from its request key. The same question
 definition can be reused under different keys; each key retains its own answer. `answer()` takes
 a key, not a question object (changed before the initial release). Required fields are
 validated before the promise resolves. Typed evidence defaults to an empty array; `response.raw`
-retains the native JSON without those defaults. The one-argument raw `decide(request, signal)` remains available.
+retains the native JSON without those defaults. The raw call `decide(request, signal?)` returns the wire response.
+
+## Conditional questions and decisions
+
+```typescript
+import { BasalClient, choice, isQuestionError, score } from "@itsoltech/basal-client";
+
+const client = new BasalClient();
+const result = await client.decide("I received a cracked phone and need a refund today.", {
+  intent: choice("What does the customer want?", { refund: "Money back", repair: "Repair" },
+    { coverage: 0.9, max_error: 0.05 }),
+  urgency: score("How urgent is the refund?", ["low", "medium", "high"], {
+    ask_if: { intent: ["refund"] }, decision_rule: "builtin:argmax-v1",
+  }),
+}, { errors: "per_question", trace: true });
+
+const urgency = result.answer("urgency");
+if (urgency === null) console.log("Skipped", result.trace?.urgency?.reason);
+else if (isQuestionError(urgency)) console.log(urgency.code, urgency.error, urgency.decision_rules_code);
+else console.log(urgency.score, urgency.decision?.key, urgency.trace?.action, urgency.review);
+```
+
+- `ask_if` requires each named answer to match a listed value. Use choice keys, yes/no or
+  true/false for noul, and level keys or unambiguous level text for score. A skipped question
+  returns `null` and appears in `usage.skipped`. `depends_on: ["intent"]` declares a dependency.
+  The server checks names and cycles and keeps each prompt independent of earlier answers.
+- `errors: "request"` is the default. With `"per_question"`, a rejected question can return
+  `{error, code, decision_rules_code?}` alongside valid answers. `usage.errors` lists the affected
+  names. Local argument errors and request-wide failures still reject the call.
+- `trace: true` requests a reason and action for each question in `result.trace`. The typed client
+  also copies each available trace onto non-null results, including errors. A server may mark
+  sampled answers with `review: true`. The raw response keeps the original fields.
+- On `choice`, `noul` and `score`, `coverage` requests a ranked `answer_set`. Without a fitted threshold,
+  the server returns every key and a `coverage_note`. `max_error` requests the `abstain` flag.
+  Check it before acting. A string `max_error` in the response explains missing certification.
+- On `noul` and `score`, `decision_rule` selects an experimental rule by ID. The optional `decision`
+  gives the chosen key, method, probability, certification and rule metadata. The built-in
+  `builtin:argmax-v1` selects the most probable key. Rules require text-only requests.
+
+## Ranking candidates
+
+```typescript
+import { BasalClient, rank } from "@itsoltech/basal-client";
+
+const client = new BasalClient();
+const caps = await client.capabilities();
+if (caps.question_types.includes("rank")) {
+  const result = await client.decide("How long do I have to return an order?", {
+    passages: rank("Does {candidate} answer the question?", [
+      { key: "returns", text: "Returns are accepted for 30 days.", group: "Orders" },
+      { key: "shipping", text: "Standard shipping takes a week.", group: "Orders" },
+    ], { label: "Passage", top: 2, limit: 1 }),
+  });
+  console.log(result.answers.passages.top, result.answers.passages.ranking);
+}
+```
+
+`rank` and `new RankQuestion` accept a key-to-text map, a list of texts or entries with
+`text`, optional `key` and optional `group`. Missing keys use the index as a string.
+Include the literal `{candidate}` in the instructions. The server screens candidates in groups of
+`chunk` and reorders the best `top` with a final choice. Use `top: 0` to skip this step.
+`limit` trims the returned ranking. Each entry has a `key` and a `score`, plus `choice` for
+shortlisted candidates and `yes` for the original probability when using `prior` weights.
+A weighted score can exceed one. The remaining options are `list_title`, `choice_instructions`,
+`choice_context` and `order`. The server sets `limits.rank_max_candidates` for the entire request.
+Rank is experimental and does not accept `ask_if`, `depends_on`, evidence, coverage or an error target. Keep media in a separate request.
+
+## Thinking and model options
+
+`DecisionRequest`, `DecisionOptions` and `buildRequest` support `think: "off" | "auto" | "force"`,
+`think_text: boolean` and `early_exit: string | null`. Unset values stay absent. Typed calls omit
+a null early-exit value and raw calls send it. Model discovery reports available settings.
+Usage may include `lane`, `truncated`, `think_questions`, `reasoning_tokens` and `requests`.
+Answers retain optional raw `think` and `meta` objects. The note's calibration identifier is
+independent of the answer's calibration.
 
 ## API keys
 
@@ -256,7 +315,7 @@ Typed choice/score and act outcomes allow 2–255 options. The server remains
 responsible for limits of older models and for calibration/model capabilities.
 `tool` accepts OpenAI, MCP and Anthropic definition objects, optional non-tool
 choices (`answer_directly`, `ask_user`, `none`), ranking, multi selection and
-certified deferral. The SDK returns the decision; it never executes tools.
+certified deferral. The SDK returns the decision and never executes tools.
 
 Multi selection supports `threshold`, `exact`, `iou` and `f1`, count limits,
 `exclusive`, `fallback` and `fallback_threshold`. `threshold` is optional in
@@ -276,27 +335,40 @@ soft tokens and detail. Discovery exposes `prompt_format`, `orders`, enabled
 media and calibration temperatures. Model names remain strings: use exact names
 from model discovery, not a hardcoded model enumeration. Keep old models and
 raw JSON access available. The server validates each model’s capabilities.
-Basal 2.1 task helpers are described below.
 
 ```typescript
 import { BasalClient, image, tool, multi } from "@itsoltech/basal-client";
-const response = await new BasalClient().decide("Inspect the supplied material.", {
-  route: tool("Choose a tool.", [{name:"inspect", description:"Inspect material", inputSchema:{type:"object"}}], {extra:["none"], rank:2, description_chars:120}),
-  labels: multi("Select visible objects.", {animal:"An animal", vehicle:"A vehicle"}, {objective:"f1"}),
-}, {model:"basal-omni-1.0-mini", lang:"en", media:[image(new Uint8Array(await file.arrayBuffer()))]});
-console.log(response.answers.route, response.answers.labels.expected_score);
+async function inspect(file: File) {
+  const response = await new BasalClient().decide("Inspect the supplied material.", {
+    route: tool("Choose a tool.", [{name:"inspect", description:"Inspect material", inputSchema:{type:"object"}}], {extra:["none"], rank:2, description_chars:120}),
+    labels: multi("Select visible objects.", {animal:"An animal", vehicle:"A vehicle"}, {objective:"f1"}),
+  }, {model:"basal-omni-1.0-mini", lang:"en", media:[image(new Uint8Array(await file.arrayBuffer()))]});
+  console.log(response.answers.route, response.answers.labels.expected_score);
+}
 ```
 
 Tool descriptions are normalized by the server. Omit `description_chars`
-(`DescriptionChars` in .NET) to keep the default cap of 300 Unicode code points;
+to keep the default cap of 300 Unicode code points;
 use `0` to disable truncation. Descriptions longer than a positive cap are
 shortened at a word boundary where possible, with an ellipsis appended. The SDK forwards this option
 without changing the supplied tool definitions.
 
-## Experimental Basal 2.1 tasks
+## Media uploads
 
-Typed classify, verify, compress and extract factories preserve nullable task automation,
-Unicode code point offsets and nested JSON extraction values. Task answers do not share
-the primitive probabilities field. See [task semantics](../../docs/TASKS.md) and
-[SDK examples](../../docs/SDK.md#zadania-basal-21). These source changes require a server
-with the experimental task layer; installing an SDK does not update the inference server.
+Pass ordered `files` to an online call using `Blob` or `File` with an explicit `image/...` or
+`audio/...` MIME type. The SDK sends a JSON `request` part and one `media` part per file.
+Fetch supplies the multipart boundary. Inline `media` items come first and the combined limit
+is eight. Omit `files` or pass an empty list to use JSON. For `buildRequest` and Batch JSONL,
+use inline `media` only.
+
+```typescript
+import { BasalClient, noul } from "@itsoltech/basal-client";
+
+async function inspectReceipt(client: BasalClient, photo: File) {
+  const result = await client.decide("", { receipt: noul("Is this a receipt?") }, { files: [photo] });
+  return result.answers.receipt.noul;
+}
+```
+
+The raw online call accepts the same files on `OnlineDecisionRequest`, for example
+`client.decide({ state: "", questions: { receipt: { type: "noul", instructions: "Is this a receipt?" } }, files: [photo] })`.
