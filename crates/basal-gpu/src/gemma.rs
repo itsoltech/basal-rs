@@ -28,15 +28,15 @@ struct Layer {
     pre_mlp_norm: Tensor,
     post_mlp_norm: Tensor,
     scalar: Tensor,
-    q: Tensor,
+    q: packed::Matrix,
     q_norm: Tensor,
-    k: Option<Tensor>,
+    k: Option<packed::Matrix>,
     k_norm: Option<Tensor>,
-    v: Option<Tensor>,
-    o: Tensor,
-    gate: Tensor,
-    up: Tensor,
-    down: Tensor,
+    v: Option<packed::Matrix>,
+    o: packed::Matrix,
+    gate: packed::Matrix,
+    up: packed::Matrix,
+    down: packed::Matrix,
     ple_gate: Option<Tensor>,
     ple_projection: Option<Tensor>,
     ple_norm: Option<Tensor>,
@@ -305,6 +305,20 @@ impl GemmaBackend {
                     load(&key, shape)
                 }
             };
+            let projection = |name: &str, shape: &[usize]| -> Result<packed::Matrix> {
+                if let Some(packed) = &packed {
+                    let device = if i < host_layers && cfg.moe.is_none() && name.starts_with("mlp.") {
+                        &Device::Cpu
+                    } else {
+                        &dev
+                    };
+                    let key = format!("{prefix}.{name}");
+                    if let Some(matrix) = packed.projection(&key, shape, precision.storage(), device)? {
+                        return Ok(matrix);
+                    }
+                }
+                Ok(packed::Matrix::dense(get(name, shape)?))
+            };
             let qd = c.heads.checked_mul(c.head_dim).context("query dimension overflow")?;
             let kvd = c.kv_heads.checked_mul(c.head_dim).context("KV dimension overflow")?;
             layers.push(Layer {
@@ -314,19 +328,19 @@ impl GemmaBackend {
                 pre_mlp_norm: get("pre_feedforward_layernorm.weight", &[h])?,
                 post_mlp_norm: get("post_feedforward_layernorm.weight", &[h])?,
                 scalar: get("layer_scalar", &[1])?,
-                q: get("self_attn.q_proj.weight", &[qd, h])?,
+                q: projection("self_attn.q_proj.weight", &[qd, h])?,
                 q_norm: get("self_attn.q_norm.weight", &[c.head_dim])?,
-                k: if c.shared_kv { None } else { Some(get("self_attn.k_proj.weight", &[kvd, h])?) },
+                k: if c.shared_kv { None } else { Some(projection("self_attn.k_proj.weight", &[kvd, h])?) },
                 k_norm: if c.shared_kv { None } else { Some(get("self_attn.k_norm.weight", &[c.head_dim])?) },
                 v: if c.shared_kv || c.key_equals_value {
                     None
                 } else {
-                    Some(get("self_attn.v_proj.weight", &[kvd, h])?)
+                    Some(projection("self_attn.v_proj.weight", &[kvd, h])?)
                 },
-                o: get("self_attn.o_proj.weight", &[h, qd])?,
-                gate: get("mlp.gate_proj.weight", &[c.intermediate, h])?,
-                up: get("mlp.up_proj.weight", &[c.intermediate, h])?,
-                down: get("mlp.down_proj.weight", &[h, c.intermediate])?,
+                o: projection("self_attn.o_proj.weight", &[h, qd])?,
+                gate: projection("mlp.gate_proj.weight", &[c.intermediate, h])?,
+                up: projection("mlp.up_proj.weight", &[c.intermediate, h])?,
+                down: projection("mlp.down_proj.weight", &[h, c.intermediate])?,
                 ple_gate: if cfg.per_layer_input == 0 {
                     None
                 } else {
@@ -597,8 +611,15 @@ impl GemmaBackend {
         Ok(x.broadcast_mul(&scale)?)
     }
 
-    fn project(&self, x: &Tensor, w: &Tensor, adapter: Option<&varloop::Lora>) -> Result<Tensor> {
-        let base = if w.device().is_cpu() { self.linear(x, &w.to_device(&self.dev)?)? } else { self.linear(x, w)? };
+    fn project(&self, x: &Tensor, weight: &packed::Matrix, adapter: Option<&varloop::Lora>) -> Result<Tensor> {
+        let base = {
+            let w = weight.materialize()?;
+            if w.device().is_cpu() {
+                self.linear(x, &w.to_device(&self.dev)?)?
+            } else {
+                self.linear(x, &w)?
+            }
+        };
         match adapter {
             Some(lora) => lora.apply(x, base),
             None => Ok(base),
@@ -662,11 +683,15 @@ impl GemmaBackend {
                 // The configuration was validated at load time; enumerate the actual resident projections.
                 let mut shapes = std::collections::BTreeSet::new();
                 for layer in &self.weights.get().layers {
-                    for weight in [&layer.q, &layer.o, &layer.gate, &layer.up, &layer.down].into_iter().chain(
-                        [&layer.k, &layer.v, &layer.ple_gate, &layer.ple_projection]
-                            .into_iter()
-                            .filter_map(Option::as_ref),
-                    ) {
+                    for weight in [&layer.q, &layer.o, &layer.gate, &layer.up, &layer.down]
+                        .into_iter()
+                        .chain([&layer.k, &layer.v].into_iter().filter_map(Option::as_ref))
+                    {
+                        if let Ok(shape) = weight.dims2() {
+                            shapes.insert(shape);
+                        }
+                    }
+                    for weight in [&layer.ple_gate, &layer.ple_projection].into_iter().flatten() {
                         if let Ok((n, k)) = weight.dims2() {
                             shapes.insert((n, k));
                         }
