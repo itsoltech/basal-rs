@@ -13,7 +13,7 @@ odpowiedzi może ujawnić, że ktoś wcześniej podał odgadnięty stan.
 | `--state-cache-bits 16` | Domyślnie zachowuje K/V w postaci obliczonej przez silnik. |
 | `--state-cache-bits 8` | Przechowuje w pamięci GPU skwantowane K/V. Trafienia mogą zmienić wynik. |
 | `--state-cache-dir DIR` | Włącza zapis stanów do prywatnego katalogu i odczyt po restarcie. |
-| `--state-cache-disk-gb` | Łączny limit rozmiaru plików stanów w katalogu, domyślnie 20 GiB. |
+| `--state-cache-disk-gb` | Łączny limit rozmiaru zachowanych plików stanów, domyślnie 20 GiB. Zapis wymaga dodatkowego miejsca na jeden plik. |
 
 Kompresję i zapis na dysku można włączyć niezależnie. Oba wymagają dodatniego
 budżetu pamięci GPU i przyczynowego modelu Llama z kernelami `fused` na jednej
@@ -22,7 +22,9 @@ długich zapytań z drugim silnikiem ani pracy w tle. Budżet dotyczy wpisów
 pozostających między żądaniami. Stałe prefiksy szablonów, K/V aktywnej partii,
 bufory robocze i kopie w RAM wymagają osobnego miejsca.
 
-Przykładowa konfiguracja wykorzystuje prywatny katalog użytkownika serwera.
+Wybierz prywatny katalog poza katalogiem modelu. CLI odrzuca katalog modelu
+i jego podkatalogi, bo zapis stanu zmieniłby skrót zawartości modelu przy
+kolejnym uruchomieniu.
 
 ```sh
 --state-cache-mb 2048 --state-cache-bits 8 \
@@ -39,6 +41,14 @@ identyfikatory tokenów zgadzają się z początkiem bieżącego stanu. Może wi
 wykorzystać zapisany stan po dopisaniu kolejnych tokenów. Nie odzyskuje
 części wpisu urwanej w miejscu edycji. K/V generacji i stanów czytanych
 dwukierunkowo nie uczestniczą w tym mechanizmie.
+
+Przy kompresji lub zapisie na dysk silnik przeszukuje pamięć GPU, stany
+aktywnej partii i indeks dysku. W każdym z tych miejsc zaczyna od najnowszego
+wpisu, przy remisie zachowuje pierwsze dopasowanie i kończy szukanie po
+dopasowaniu całego stanu. Z dysku wczytuje wyłącznie prefiks dłuższy od
+znalezionego w pamięci, który mieści się w budżecie GPU. Wiersze jednej
+partii współdzielą odtworzone K/V tego samego prefiksu, nawet jeśli w trakcie
+partii wypadł on z cache GPU.
 
 Wariant `16` oznacza zachowanie natywnej reprezentacji. W tej implementacji
 K/V mają format FP32. Gdy wymaga tego kernel CUDA, silnik utrzymuje też
@@ -80,16 +90,30 @@ dedykowany katalog.
   modelu oraz SHA-256 zawartości przed załadowaniem K/V na GPU. Suma kontrolna
   wykrywa uszkodzenia. Użytkownik mający dostęp do zapisu może ją wyliczyć
   dla podmienionych danych. Nie udostępniaj katalogu innym użytkownikom.
-- Limit dysku obejmuje pliki stanów z różnych konfiguracji. Najpierw usuwane
-  są pliki innych konfiguracji, następnie najdawniej używane wpisy bieżącej.
-  Odczyt pliku odświeża jego czas modyfikacji.
-- Wątek GPU kopiuje dane do RAM i odczytuje trafienia z dysku. Osobny wątek
-  zapisuje pliki tymczasowe, synchronizuje je i atomowo publikuje pod
-  docelową nazwą. Przy zamknięciu silnika kończy zlecone zapisy. Kolejka z
-  trwającym zapisem mieści do czterech stanów i 256 MiB lub jeden większy stan.
-  Pełna kolejka, przekroczenie limitu plików przez pojedynczy wpis lub mniej
-  niż 1 GiB wolnego miejsca po zapisie powodują pominięcie zapisu. Błąd I/O
-  przy obsłudze żądania pozwala kontynuować obliczenia bez danego pliku.
+
+## Zapis i miejsce na dysku
+
+Wątek GPU kopiuje dane do RAM i odczytuje trafienia z dysku. Osobny wątek
+zapisuje pliki i przy zamknięciu silnika kończy zlecone zapisy.
+Kolejka z trwającym zapisem mieści do czterech stanów i 256 MiB lub jeden
+większy stan. Pełna kolejka lub wpis większy od limitu dysku powodują
+pominięcie zapisu bez usuwania starszych wpisów.
+
+Limit obejmuje zachowane pliki stanów wszystkich konfiguracji. W czasie zapisu
+katalog może przekroczyć limit o rozmiar jednego nowego pliku. Przed zapisem
+silnik wymaga wolnego miejsca na cały ten plik i co najmniej 1 GiB rezerwy.
+Zapisuje plik tymczasowy, synchronizuje go i ponownie sprawdza rezerwę.
+Następnie atomowo nadaje plikowi docelową nazwę. Brak miejsca lub błąd na
+którymkolwiek z tych etapów pozostawia poprzednie wpisy bez zmian.
+
+Dopiero po nadaniu nazwy silnik usuwa tyle starych plików, by nowy zmieścił
+się w limicie, i dodaje go do indeksu. Najpierw usuwa pliki innych konfiguracji,
+następnie najdawniej używane wpisy bieżącej. Odczyt pliku odświeża jego czas
+modyfikacji. Jeśli usuwanie starych plików się nie powiedzie, silnik próbuje
+usunąć nowy plik. Nie odtwarza już usuniętych wpisów. Kolejny zapis rozpocznie
+się dopiero po usunięciu pozostałości nieudanego zapisu. Po restarcie silnik
+usuwa pliki tymczasowe i ponownie stosuje limit. Błąd I/O pozwala kontynuować
+obliczenia bez danego pliku.
 
 ## API biblioteki
 

@@ -19,7 +19,7 @@ use rustix::io::Errno;
 use rustix::process::geteuid;
 use sha2::{Digest, Sha256};
 
-use super::{layers_per_chunk, prefix_bytes, GpuBackend, LayerKv, StateStore};
+use super::{layers_per_chunk, longest_prefix, prefix_bytes, GpuBackend, LayerKv, StateStore};
 use crate::cleanup_note;
 
 const MAGIC: &[u8; 8] = b"BASALKV1";
@@ -174,8 +174,9 @@ impl Disk {
         let worker = std::thread::Builder::new()
             .name("basal-state-writer".into())
             .spawn(move || {
+                let mut leftover = None;
                 for job in receiver {
-                    if let Err(e) = writer.write(&job) {
+                    if let Err(e) = writer.write(&job, &mut leftover) {
                         writer.warn(&e);
                     }
                     writer.complete(&job.record);
@@ -243,17 +244,9 @@ impl Disk {
         let f = &self.files;
         let record = {
             let mut index = f.lock();
-            let Some(i) = index
-                .lru
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| {
-                    r.ids.len() > matched
-                        && ids.starts_with(&r.ids)
-                        && store.bytes(backend, r.ids.len()) <= backend.state_cache_bytes
-                })
-                .max_by_key(|(_, r)| r.ids.len())
-                .map(|(i, _)| i)
+            let candidates = index.lru.iter().map(|r| r.ids.as_slice());
+            let Some(i) =
+                longest_prefix(ids, matched + 1, candidates, |n| store.bytes(backend, n) <= backend.state_cache_bytes)
             else {
                 return Ok(None);
             };
@@ -423,16 +416,20 @@ impl Files {
     /// The writer can evict a file while the GPU lane has it open. Only remove the indexed
     /// generation once. No new file can be queued for this key while it is in the index.
     fn remove(&self, record: &Arc<Record>) -> Result<()> {
-        match private_file(&self.dir, &record.name) {
-            Ok(_) => match fs::unlinkat(&self.dir, record.name.as_str(), AtFlags::empty()) {
-                Ok(()) | Err(Errno::NOENT) => {}
-                Err(e) => return Err(e.into()),
-            },
-            Err(e) if e.downcast_ref::<Errno>() == Some(&Errno::NOENT) => {}
-            Err(e) => return Err(e),
-        }
+        self.unlink(&record.name)?;
         self.forget(record);
         Ok(())
+    }
+
+    fn unlink(&self, name: &str) -> Result<()> {
+        match private_file(&self.dir, name) {
+            Ok(_) => match fs::unlinkat(&self.dir, name, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => Ok(()),
+                Err(e) => Err(e.into()),
+            },
+            Err(e) if e.downcast_ref::<Errno>() == Some(&Errno::NOENT) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn forget(&self, record: &Arc<Record>) {
@@ -443,27 +440,46 @@ impl Files {
         }
     }
 
-    fn write(&self, job: &WriteJob) -> Result<()> {
-        let record = &job.record;
-        self.make_room(record.bytes)?;
+    fn check_space(&self, bytes: u64) -> Result<()> {
         let st = fs::fstatvfs(&self.dir)?;
         ensure!(
-            st.f_bavail.saturating_mul(st.f_frsize) >= record.bytes.saturating_add(RESERVE_BYTES),
+            st.f_bavail.saturating_mul(st.f_frsize).saturating_sub(bytes) >= RESERVE_BYTES,
             "state write would leave under 1 GiB free"
         );
+        Ok(())
+    }
+
+    fn write(&self, job: &WriteJob, leftover: &mut Option<String>) -> Result<()> {
+        // The single writer may stage one extra file outside the retained-data budget.
+        // A failed cleanup must never allow unindexed files to accumulate.
+        if let Some(name) = leftover.as_deref() {
+            self.unlink(name)?;
+            *leftover = None;
+        }
+        let record = &job.record;
+        self.check_space(record.bytes)?;
         let tmp = format!("{}.tmp", record.name);
         let flags = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut file = File::from(fs::openat(&self.dir, tmp.as_str(), flags, Mode::RUSR | Mode::WUSR)?);
-        let mut publish = || -> Result<()> {
+        let mut staged = tmp.as_str();
+        let publish = || -> Result<()> {
             file.write_all(&job.data)?;
             file.write_all(&Sha256::digest(&job.data))?;
             file.sync_all()?;
+            drop(file);
+            // Check actual allocation while a rejected file still has its temporary name.
+            self.check_space(0)?;
             // No overwrite, including for a file refused at startup.
-            fs::renameat_with(&self.dir, tmp.as_str(), &self.dir, record.name.as_str(), fs::RenameFlags::NOREPLACE)?;
-            Ok(())
+            fs::renameat_with(&self.dir, staged, &self.dir, record.name.as_str(), fs::RenameFlags::NOREPLACE)?;
+            staged = record.name.as_str();
+            // Only the writer adds entries. Readers cannot see the new file until it fits.
+            self.make_room(record.bytes)
         };
         if let Err(e) = publish() {
-            let _ = fs::unlinkat(&self.dir, tmp.as_str(), AtFlags::empty());
+            if let Err(cleanup) = self.unlink(staged) {
+                *leftover = Some(staged.to_owned());
+                return Err(e).context(format!("state write cleanup failed ({cleanup:#})"));
+            }
             return Err(e);
         }
         {

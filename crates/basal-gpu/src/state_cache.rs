@@ -34,6 +34,28 @@ enum State {
     Packed { ids: Vec<u32>, chunks: OnStage<Vec<Chunk>> },
 }
 
+/// Candidates are ordered oldest first. Search backwards so a tie always keeps the newest
+/// match. Only a prefix that fits may raise the lower bound or end the search.
+fn longest_prefix<'a>(
+    ids: &[u32],
+    mut min_len: usize,
+    candidates: impl DoubleEndedIterator<Item = &'a [u32]> + ExactSizeIterator,
+    fits: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let mut best = None;
+    for (i, candidate) in candidates.enumerate().rev() {
+        let n = candidate.len();
+        if n >= min_len && ids.starts_with(candidate) && fits(n) {
+            if n == ids.len() {
+                return Some(i);
+            }
+            best = Some(i);
+            min_len = n + 1;
+        }
+    }
+    best
+}
+
 impl State {
     fn ids(&self) -> &[u32] {
         match self {
@@ -176,20 +198,13 @@ impl GpuBackend {
             "state cache requires a shared causal root before all readouts"
         );
         let ids = &row.ids[..root];
-        let best = store
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.state.ids().len() > np && ids.starts_with(e.state.ids()))
-            .max_by_key(|(_, e)| e.state.ids().len());
-        // An earlier row can still own a state since evicted from the LRU by a disk promotion.
-        let reuse = active
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.ids.len() > np && ids.starts_with(&p.ids))
-            .max_by_key(|(_, p)| p.ids.len());
-        let matched = best.map_or(np, |(_, e)| e.state.ids().len());
-        let longest = reuse.map_or(matched, |(_, p)| p.ids.len().max(matched));
+        let min_len = np + 1;
+        let best = longest_prefix(ids, min_len, store.entries.iter().map(|e| e.state.ids()), |_| true);
+        let matched = best.map_or(np, |i| store.entries[i].state.ids().len());
+        // A longer active prefix may have been evicted by a disk promotion. On a tie, reuse
+        // the earlier row's tensors and still refresh the memory LRU.
+        let reuse = longest_prefix(ids, matched.max(min_len), active.iter().map(|p| p.ids.as_slice()), |_| true);
+        let longest = reuse.map_or(matched, |i| active[i].ids.len());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(disk) = &store.disk {
             if longest < root {
@@ -211,13 +226,13 @@ impl GpuBackend {
         }
         if longest > matched {
             self.state_cache_hits += 1;
-            return Ok(reuse.map(|(i, _)| i));
+            return Ok(reuse);
         }
-        if let Some((i, entry)) = best {
-            let index = match reuse.filter(|(_, p)| p.ids.len() == matched) {
-                Some((index, _)) => index,
+        if let Some(i) = best {
+            let index = match reuse {
+                Some(index) => index,
                 None => {
-                    active.push(entry.state.materialize(self)?);
+                    active.push(store.entries[i].state.materialize(self)?);
                     active.len() - 1
                 }
             };
