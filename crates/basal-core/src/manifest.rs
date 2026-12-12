@@ -332,6 +332,16 @@ impl ModelManifest {
             );
         }
         let name = basal.get("name").and_then(Value::as_str).context("basal.json: name")?;
+        if name.starts_with("basal-cortex-") {
+            ensure!(
+                two_way.is_some() && dir.join("varloop.json").is_file(),
+                "Cortex requires two_way and varloop.json"
+            );
+            if name.ends_with("-edge") || name.ends_with("-compact") {
+                let gauge = read_json(&dir.join("u1a16_gauge_meta.json"))?;
+                ensure!(gauge["name"] == name, "U1 metadata does not match the Cortex checkpoint");
+            }
+        }
         let profile = if two_way.is_some() && !matches!(options.calibration, CalibrationSource::Off) {
             Some(crate::calibration::TwoWayProfile::load(dir, name, &cfg)?)
         } else {

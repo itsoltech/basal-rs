@@ -565,9 +565,8 @@ fn scheduler<B: Backend>(
             }
             match planned {
                 Ok(plan) => {
-                    let mut size = TrieSize::default();
-                    size.insert_plan(&plan);
-                    let w = Waiting { job, plan, tokens: size.tokens.max(1) };
+                    let tokens = TrieSize::default().plan_growth(&plan).max(1);
+                    let w = Waiting { job, plan, tokens };
                     match &long {
                         Some((tx, limit)) if w.tokens > *limit => {
                             if let Err(e) = tx.send(w) {

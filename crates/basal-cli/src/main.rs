@@ -1086,7 +1086,10 @@ fn run() -> Result<()> {
         Cmd::Export { m, g, inputs, out, batching, upstream } => {
             let mut engine = gpu_engine(&m, &g)?;
             let load_s = engine.backend.load_s();
-            let mut run = json!({"dtype": g.dtype, "inference_mode": g.inference_mode, "quantization": g.quantization(&m.model)?.as_str(), "readout": g.readout, "kernels": g.kernels, "prefix_cache": !g.no_prefix_cache, "load_s": load_s});
+            let mut run = json!({"dtype": g.dtype, "inference_mode": g.inference_mode, "quantization": g.quantization(&m.model)?.as_str(), "readout": g.readout, "kernels": g.kernels, "prefix_cache": !g.no_prefix_cache && engine.manifest.two_way.is_none() && engine.backend.supports_prefix_cache(), "load_s": load_s});
+            if let Some(n) = g.model_options.gemma_host_layers {
+                run["gemma_host_layers"] = json!(n);
+            }
             // only with a split: its stages as given (one GPU keeps the run object unchanged)
             if let Some(split) = &g.layer_split {
                 run["layer_split"] = serde_json::to_value(split.stages())?;

@@ -124,7 +124,6 @@ fn fitted_orders(data: &Value) -> Result<Option<OptionOrders>> {
 /// Prefer the requested layout, then canonical. Return whether LlamaGraph fell back to another engine.
 fn automatic_file(dir: &Path, layout: PromptLayout, engine: Option<&str>) -> Result<(PathBuf, bool)> {
     let variants: &[&str] = match engine {
-        Some("llamagraph.fp8") => &[".llamagraph.fp8", ".fp8", ""],
         Some("llamagraph") => &[".llamagraph", ""],
         Some("fp8") => &[".fp8", ""],
         _ => &[""],
@@ -134,12 +133,60 @@ fn automatic_file(dir: &Path, layout: PromptLayout, engine: Option<&str>) -> Res
         for (index, variant) in variants.iter().enumerate() {
             let path = dir.join(format!("CALIBRATION{variant}{suffix}.json"));
             if path.try_exists()? {
-                let fallback = index != 0 && engine.is_some_and(|e| e.starts_with("llamagraph"));
+                let fallback = index != 0 && engine == Some("llamagraph");
                 return Ok((path, fallback));
             }
         }
     }
     Ok((dir.join("CALIBRATION.json"), false))
+}
+
+/// Upstream 3.0.5 server.model_content_id for the flat native checkpoints.
+/// Bind thresholds to the actual bytes, including tokenizer, configuration and sidecars.
+/// A nested model layout is outside this contract and cannot validate a certificate.
+fn model_content_id(dir: &Path) -> Result<Option<String>> {
+    use std::io::Read;
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().into_string().map_err(|_| anyhow::anyhow!("non-UTF8 model filename"))?;
+        if name.starts_with('.')
+            || name.starts_with("SHA256SUMS")
+            || name.starts_with("LICENSE")
+            || (name.starts_with("CALIBRATION") && name.ends_with(".json"))
+            || [".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"].iter().any(|ext| name.ends_with(ext))
+            || name == "prepared"
+        {
+            continue;
+        }
+        if !entry.path().is_file() {
+            return Ok(None);
+        }
+        files.push(name);
+    }
+    files.sort_unstable();
+    let mut buffer = vec![0; 4 << 20];
+    let mut digest = Sha256::new();
+    for name in files {
+        let path = dir.join(&name);
+        let mut file = std::fs::File::open(&path).with_context(|| format!("opening model file {name}"))?;
+        let before = file.metadata()?;
+        let mut hash = Sha256::new();
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+        }
+        let after = path.metadata()?;
+        ensure!(
+            before.len() == after.len() && before.modified()? == after.modified()?,
+            "model changed while checking calibration"
+        );
+        digest.update(format!("{name}\t{}\t{:x}\n", before.len(), hash.finalize()));
+    }
+    Ok(Some(format!("{:x}", digest.finalize())[..16].to_owned()))
 }
 
 /// Published calibration defaults for two-way checkpoints. Runtime precision is selected by the backend.
@@ -155,11 +202,7 @@ impl<'a> TwoWayProfile<'a> {
         let path = dir.join("u1a16_gauge_meta.json");
         let gauge = path.try_exists()?.then(|| read_json(&path)).transpose()?;
         let engine = if cfg["model_type"] == "llama" {
-            if cfg["quantization_config"]["quant_algo"] == "FP8" {
-                "llamagraph.fp8"
-            } else {
-                "llamagraph"
-            }
+            "llamagraph"
         } else if gauge.as_ref().is_some_and(|g| g["physical_compact"] != true) {
             "fp8"
         } else {
@@ -212,6 +255,23 @@ impl<'a> TwoWayProfile<'a> {
             if !matches!(family, "" | "unknown") && family != self.engine {
                 return Ok(Some("calibration was fitted on another engine or precision".into()));
             }
+        }
+        // The released Edge temperatures are fitted on FP8 projections. Dense
+        // projections and dequantized U1 weights do not reproduce its thresholds.
+        if self.engine == "fp8" {
+            return Ok(Some("Edge calibration assumes FP8 arithmetic".into()));
+        }
+        let bindings = ["model_content", "model_weights"].map(|k| fitted[k].as_str());
+        if bindings.iter().any(Option::is_some) {
+            let content = model_content_id(dir)?;
+            if bindings.into_iter().flatten().any(|id| Some(id) != content.as_deref()) {
+                return Ok(Some("checkpoint content differs from calibration".into()));
+            }
+        } else if ["thresholds", "task_thresholds", "multi"]
+            .iter()
+            .any(|key| data[*key].as_object().is_some_and(|m| !m.is_empty()))
+        {
+            return Ok(Some("calibration has no verified checkpoint content binding".into()));
         }
         let varloop = dir.join("varloop.json");
         if !varloop.try_exists()? {

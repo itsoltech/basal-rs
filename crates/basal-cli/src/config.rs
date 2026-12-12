@@ -634,6 +634,7 @@ const MODEL_FILES: &[&str] = &[
     "preprocessor_config.json",
     "audio_preprocessor_config.json",
     "u1_a16_cache_*.safetensors",
+    "generation_config.json",
 ];
 
 /// Where the configuration of `basal serve` (and `basal doctor`) comes from.
