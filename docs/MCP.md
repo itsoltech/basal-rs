@@ -3,7 +3,7 @@
 `basal serve --mcp on` udostępnia `/mcp` na tym samym porcie co HTTP.
 Równoważne ustawienie YAML to `mcp: "on"`; domyślne `"off"` nie tworzy
 transportu ani jego zadań. Jawne `--mcp on|off` zastępuje YAML.
-Oficjalny Rust SDK `rmcp 3.8.0` obsługuje streamable HTTP, stateless,
+Oficjalny Rust SDK `rmcp` obsługuje streamable HTTP, stateless,
 odpowiedzi JSON i starszy handshake `initialize`/`notifications/initialized`,
 bez wymagania nowych pól `_meta`.
 

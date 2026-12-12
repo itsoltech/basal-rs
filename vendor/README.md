@@ -67,3 +67,56 @@ Full Docker execution was unavailable in the local environment because access
 to the daemon was denied. CUDA and Metal compile/lint verification belongs to
 CI; no GPU inference was performed for this patch. Existing performance reports
 continue to describe their original measured binaries.
+
+# Apache Arrow Object Store time dependency patch
+
+Basal uses the AWS client from [object_store 0.14.2](https://crates.io/crates/object_store/0.14.2).
+This release requires both chrono and humantime, which have maintenance
+advisories [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
+and [RUSTSEC-2026-0542](https://rustsec.org/advisories/RUSTSEC-2026-0542.html).
+The local patch replaces both with Jiff, also used by Xet and rmcp.
+The existing S3 adapter, credential providers, HTTPS requirements, checksum
+policy, retry limits and multipart logic stay in place.
+
+## Scope and maintenance
+
+The timestamp changes adapt the [community prototype by andreinknv](https://github.com/andreinknv/arrow-rs-object-store/commit/43c51126e2b368c5b26d7a686178a86f8c2ce787)
+linked from [Apache issue 909](https://github.com/apache/arrow-rs-object-store/issues/909).
+Basal maintains this local patch. It has no upstream release status.
+Review Apache releases and advisories for the vendored code when updating
+dependencies. Remove the directory, workspace exclusion and patch entry as
+soon as a compatible release drops both dependencies. Recheck S3 uploads,
+reads, deletion, and dependency policy against that release.
+
+This copy is private to the workspace. Its metadata and conditional date
+fields use `jiff::Timestamp`. It uses Jiff's RFC 2822 parser for HTTP dates,
+UTC for signing and the friendly parser and printer for durations. The latter
+accept a different syntax, e.g. bare `0` and `1d` are unavailable. Basal
+passes typed durations from millisecond settings. No operator setting uses
+this parser. Basal enables only the AWS feature. The other providers share
+timestamp types but are outside the supported build. Out-of-range local
+file dates return a metadata error. Upstream dev dependencies and an
+Azure-only test that mutates process environment are omitted.
+
+## Reproducing the vendored sources
+
+The official [crate archive](https://static.crates.io/crates/object_store/object_store-0.14.2.crate)
+has SHA-256 `f1796bc93603f78c5760a69f2d58badc9618d22adade0a95385bb2adbae4eb94`.
+The original Apache license and notice are included. From the repository
+root, extract the selected files, trim upstream trailing whitespace and
+apply [the patch](object_store/jiff.patch) in a fresh directory.
+
+```bash
+set -eu
+vendor_dir="$PWD/vendor/object_store"
+(cd "$vendor_dir" && sha256sum --check SHA256SUMS)
+work=$(mktemp -d)
+cd "$work"
+curl -fsSLo source.crate https://static.crates.io/crates/object_store/object_store-0.14.2.crate
+echo 'f1796bc93603f78c5760a69f2d58badc9618d22adade0a95385bb2adbae4eb94  source.crate' | sha256sum --check
+tar -xzf source.crate --strip-components=1 object_store-0.14.2/{Cargo.toml,README.md,NOTICE.txt,LICENSE.txt,src}
+sed -i 's/[[:blank:]]*$//' README.md src/attributes.rs
+sed -i '203,$d' LICENSE.txt
+patch -p1 < "$vendor_dir/jiff.patch"
+sha256sum --check "$vendor_dir/SHA256SUMS"
+```

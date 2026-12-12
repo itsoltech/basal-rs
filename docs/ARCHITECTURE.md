@@ -96,7 +96,7 @@ Tłumaczy żądanie na ciało TypeSafe i wysyła je przez ten sam `dispatch` z d
 Potem zamienia odpowiedź na obiekt `Decision`. Log decyzji zapisuje hash przetłumaczonego ciała.
 Kontrakt: [OPENAI_DECISIONS.md](OPENAI_DECISIONS.md).
 
-`basal-cli/src/mcp.rs` dostarcza dwa narzędzia oficjalnego SDK `rmcp 3.8.0`.
+`basal-cli/src/mcp.rs` dostarcza dwa narzędzia oficjalnego SDK `rmcp`.
 Opcjonalny stateless HTTP `/mcp` wywołuje konkretny dispatcher w `serve.rs`,
 wspólny z oboma adapterami HTTP: wybór modelu, admission, kolejki, health,
 metryki modelu i pojedynczy finalny zapis decyzji. TypeSafe zachowuje swój

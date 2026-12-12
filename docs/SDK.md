@@ -60,7 +60,7 @@ po migracji czytaj typowane pola.
 
 Hosty agentów mogą też użyć narzędzi `decide`/`decide_many` przez opcjonalne
 HTTP `/mcp` lub `basal mcp` (most stdio do `/v1/basal`). Transporty i schematy
-MCP dostarcza CLI z oficjalnym `rmcp 3.8.0`; cztery SDK HTTP zachowują własne
+MCP dostarcza CLI z oficjalnym `rmcp`; cztery SDK HTTP zachowują własne
 kontrakty. Ustawienia, przykłady i limity: [MCP.md](MCP.md).
 
 Pierwsze wydanie każdego SDK ma wersję `0.1.0`. Kolejne wersje i wydania

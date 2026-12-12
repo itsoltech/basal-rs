@@ -79,3 +79,10 @@ basal-cortex-1.0 models: released under the Apache License, Version 2.0.
 basal-1.5 models: released under the Apache License, Version 2.0.
 basal-2.0 models: released under the Apache License, Version 2.0.
 basal-omni-1.0 models: released under the Apache License, Version 2.0.
+
+Apache Arrow Object Store
+Copyright 2020-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+Basal uses a modified copy of object_store 0.14.2 with Jiff for time handling.
