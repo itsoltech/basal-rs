@@ -6,6 +6,8 @@
 
 - **Breaking change**. Remove the experimental `classify`, `verify`, `compress`, `extract` tasks and the
   `facts` request option. Raw decision results now include skipped questions and question errors.
+- Preserve scalar keys in raw choice, multi and act results and traces. Typed helpers
+  keep their inferred string keys. The supported act bases are `choice` and `noul`.
 - Add experimental `rank`, conditional questions, coverage sets, abstention and decisions for rule selectors.
 - Support per-question errors, `isQuestionError`, traces, review markers and usage metadata.
 - Add `capabilities(model?, signal?)` and online multipart uploads from image and audio Blobs.

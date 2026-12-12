@@ -21,7 +21,9 @@ import { BasalClient, choice, noul } from "@itsoltech/basal-client";
 const client = new BasalClient({ baseUrl: "http://127.0.0.1:8000" });
 const response = await client.decide("Klient prosi o zwrot pieniędzy za uszkodzony telefon.", {
   department: choice("Do którego działu skierować zgłoszenie?", { returns: "Zwroty", support: "Wsparcie techniczne" }),
-  urgent: noul("Czy sprawa jest pilna?"),
+  urgent: noul("Czy sprawa jest pilna?", {
+    criteria: { true: "Wymaga reakcji dzisiaj", false: "Może poczekać" },
+  }),
 });
 console.log(response.answers.department.choice); // "returns" | "support"
 console.log(response.answers.urgent.noul);        // number
@@ -64,6 +66,11 @@ in `cause`. `BasalHTTPError.body` remains directly accessible but is non-enumera
 inspection and JSON.stringify do not log it. There are no automatic retries or redirects. Types describe the native contract; successful
 responses are checked to be JSON objects without full schema validation. Unknown JSON fields are preserved.
 
+Native decision errors include a message in `error` and a machine-readable `code`.
+HTTP 422 (`INVALID_REQUEST`) includes a `detail` array. HTTP 503 can indicate
+`OVERLOADED` (check `retryAfter` before retrying) or `OUT_OF_MEMORY`.
+Other engine failures return HTTP 500 (`INTERNAL_ERROR`).
+
 Supports `choice`, `noul`, `score`, `multi`, `act`, `tool` and experimental `rank`.
 Evidence requires a model with an evidence head. Native choice/score accepts 2–255
 options for format-2 models (older model limits are checked by the server). Criterion insertion order matters; JavaScript enumerates integer-like object keys numerically,
@@ -81,6 +88,40 @@ definition can be reused under different keys; each key retains its own answer. 
 a key, not a question object (changed before the initial release). Required fields are
 validated before the promise resolves. Typed evidence defaults to an empty array; `response.raw`
 retains the native JSON without those defaults. The raw call `decide(request, signal?)` returns the wire response.
+
+The typed helpers use string keys. For `noul`, either description can be omitted.
+The server uses the language default for each missing side and keeps the probability
+keys `"true"` and `"false"`.
+
+## Scalar keys in raw requests
+
+In list criteria for `choice`, `multi` and choice-based `act`, a `JsonScalar` key can be
+a string, finite number, boolean or null. Use distinct keys. Both `[1, "1"]` and
+`[1, true]` collide. Use strings for integer identifiers beyond JavaScript’s safe range.
+
+```typescript
+import { BasalClient } from "@itsoltech/basal-client";
+
+const client = new BasalClient();
+const response = await client.decide({
+  state: "Two tickets, please.",
+  lang: "en",
+  questions: {
+    count: { type: "choice", instructions: "How many tickets?", criteria: [1, 2, null], coverage: 0.9 },
+  },
+});
+const count = response.answers.count;
+if (count?.type === "choice") {
+  console.log(count.choice, count.answer_set); // Keys keep their original JSON types.
+  console.log(count.probabilities["2"]);       // Object keys are strings.
+}
+```
+
+A skipped question is `null`. A selected null key is an answer object with `choice: null`.
+`multi.selected` and `act.answer` also preserve key types. Short-form costs can produce
+scalar `action` and `refused` values. Full cost matrices use string action names.
+The `expected_costs` map always has string keys. Score lists contain descriptions with
+string indices, so `score` and `noul` answer sets always contain strings.
 
 ## Conditional questions and decisions
 

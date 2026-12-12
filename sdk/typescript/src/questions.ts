@@ -107,7 +107,7 @@ export function isQuestionError(value: unknown): value is QuestionError {
 function validatePlain(answer: ChoiceAnswer | NoulAnswer | ScoreAnswer, expectedKeys: string[]): void {
   if (answer.coverage !== undefined) rate(answer.coverage, 'coverage');
   if (answer.answer_set !== undefined && (!Array.isArray(answer.answer_set) || !answer.answer_set.length ||
-      answer.answer_set.some(key => !expectedKeys.includes(key)))) {
+      answer.answer_set.some(key => typeof key !== 'string' || !expectedKeys.includes(key)))) {
     throw new TypeError('invalid answer_set');
   }
   for (const key of ['max_error', 'coverage_note'] as const) {
@@ -149,11 +149,11 @@ export abstract class QuestionSpec<A extends Answer = Answer, G extends Gate = G
       throw new TypeError('invalid answer probabilities');
     }
     const fields: Record<string,Record<string,'number'|'string'|'object'|'boolean'>> = {
-      choice:{choice:'string',confidence:'number'}, noul:{noul:'number',confidence:'number'},
+      choice:{confidence:'number'}, noul:{noul:'number',confidence:'number'},
       score:{score:'number',legend:'object',confidence:'number'},
       multi:{selected:'object',set_confidence:'number'},
       tool:answer.type==='tool'&&answer.multi ? {tools:'object',call:'boolean',set_confidence:'number'} : {call:'boolean',confidence:'number'},
-      act:{action:'string',answer:'string',expected_costs:'object',confidence:'number',calibration:'string'},
+      act:{expected_costs:'object',confidence:'number',calibration:'string'},
     };
     const data = answer as unknown as Record<string,unknown>;
     for (const [field,kind] of Object.entries(fields[answer.type]!)) {
@@ -175,13 +175,19 @@ export abstract class QuestionSpec<A extends Answer = Answer, G extends Gate = G
       }
     }
 
+    if (answer.type === 'choice' && (typeof answer.choice !== 'string' || !Object.hasOwn(this.wire.criteria ?? {}, answer.choice))) {
+      throw new TypeError('unknown choice');
+    }
     if (answer.type === 'choice' || answer.type === 'noul' || answer.type === 'score') validatePlain(answer, expectedKeys);
-    if (answer.type === 'choice' && !Object.hasOwn(this.wire.criteria ?? {},answer.choice)) throw new TypeError('unknown choice');
     if (answer.type === 'multi' && (!Array.isArray(answer.selected) || answer.selected.some(k=>typeof k!=='string'||!Object.hasOwn(this.wire.criteria ?? {},k)))) throw new TypeError('invalid selected labels');
     if (answer.type === 'score' && (Array.isArray(answer.legend) || Object.values(answer.legend).some(v=>typeof v!=='string'))) throw new TypeError('invalid legend');
     if (answer.type === 'act') {
-      if (!['validated','unvalidated','text'].includes(answer.calibration) || !Object.hasOwn(this.wire.costs ?? {},answer.action) || !expectedKeys.includes(answer.answer)) throw new TypeError('invalid action');
-      if (Array.isArray(answer.expected_costs) || Object.keys(this.wire.costs ?? {}).some(key=>!Object.hasOwn(answer.expected_costs,key))) throw new TypeError('invalid expected costs');
+      const costs = this.wire.costs ?? {};
+      const knownAction = (key: unknown) => typeof key === 'string' && Object.hasOwn(costs, key);
+      if (!knownAction(answer.action) || (answer.refused !== undefined && !knownAction(answer.refused)) ||
+          typeof answer.answer !== 'string' || !expectedKeys.includes(answer.answer) ||
+          !['validated','unvalidated','text'].includes(answer.calibration)) throw new TypeError('invalid action');
+      if (Array.isArray(answer.expected_costs) || Object.keys(costs).some(key=>!Object.hasOwn(answer.expected_costs,key))) throw new TypeError('invalid expected costs');
       for (const value of Object.values(answer.expected_costs)) number(value,'expected cost');
     }
     if (answer.type === 'multi' || (answer.type === 'tool' && answer.multi)) {

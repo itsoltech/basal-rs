@@ -81,26 +81,27 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "$ref": "#/components/schemas/Error",
+                  "properties": {"code": {"const": "INVALID_REQUEST"}},
+                  "required": ["detail"]
                 }
               }
             }
           },
-          "529": {
-            "description": "Server overloaded.",
+          "503": {
+            "description": "OVERLOADED when the in-flight request limit is reached, OUT_OF_MEMORY on a recognized memory failure.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "$ref": "#/components/schemas/Error",
+                  "properties": {"code": {"enum": ["OVERLOADED", "OUT_OF_MEMORY"]}}
                 }
               }
             },
             "headers": {
               "Retry-After": {
-                "description": "Seconds or HTTP date. SDKs expose the raw value and do not automatically retry.",
-                "schema": {
-                  "type": "string"
-                }
+                "description": "Present on overload. SDKs expose the raw value and do not automatically retry.",
+                "schema": {"type": "string", "example": "1"}
               }
             }
           },
@@ -109,16 +110,9 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "$ref": "#/components/schemas/Error",
+                  "properties": {"code": {"const": "INTERNAL_ERROR"}}
                 }
-              }
-            }
-          },
-          "503": {
-            "description": "Recognized out-of-memory error, detected from the full cause text. Other Internal errors use 500.",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Error" }
               }
             }
           },
@@ -155,7 +149,6 @@
         "responses": {
           "200": {"$ref": "#/paths/~1v1~1basal/post/responses/200"},
           "422": {"$ref": "#/paths/~1v1~1basal/post/responses/422"},
-          "529": {"$ref": "#/paths/~1v1~1basal/post/responses/529"},
           "500": {"$ref": "#/paths/~1v1~1basal/post/responses/500"},
           "503": {"$ref": "#/paths/~1v1~1basal/post/responses/503"},
           "413": {"$ref": "#/paths/~1v1~1basal/post/responses/413"}
@@ -184,20 +177,17 @@
               }
             }
           },
-          "422": {
-            "description": "Unknown model.",
-            "content": {
-              "application/json": {
-                "schema": {"$ref": "#/components/schemas/Error"}
-              }
-            }
-          }
+          "422": {"$ref": "#/paths/~1v1~1basal/post/responses/422"}
         }
       }
     }
   },
   "components": {
     "schemas": {
+      "JsonScalar": {
+        "type": ["string", "number", "boolean", "null"],
+        "description": "List keys retain their JSON type in answers. Object keys in probabilities and expected_costs are always strings."
+      },
       "Question": {
         "oneOf": [
           {"$ref": "#/components/schemas/PrimitiveQuestion"},
@@ -215,7 +205,9 @@
           },
           "instructions": {},
           "criteria": {
+            "description": "A map of keys to descriptions or an ordered list. Choice, multi and choice-based act take distinct scalar list keys, including after conversion to object keys and Python equality. Score lists contain level descriptions and use string indices. Noul accepts optional true and false descriptions, defaulting independently to Tak/Nie or Yes/No by language.",
             "oneOf": [
+              {"type": "null"},
               {
                 "type": "object",
                 "additionalProperties": {}
@@ -261,13 +253,12 @@
             "type": "string",
             "enum": [
               "noul",
-              "choice",
-              "score"
+              "choice"
             ]
           },
           "costs": {
             "type": "object",
-            "description": "Full action/outcome cost matrix or short wrong/defer form."
+            "description": "Full action/outcome matrix with string action names, or short form with wrong and optional defer. Short-form actions preserve the outcome key type except for the literal defer action."
           },
           "defer_action": {
             "type": "string"
@@ -289,13 +280,9 @@
           },
           "exclusive": {
             "type": "array",
-            "items": {
-              "type": "string"
-            }
+            "items": {"$ref": "#/components/schemas/JsonScalar"}
           },
-          "fallback": {
-            "type": "string"
-          },
+          "fallback": {"$ref": "#/components/schemas/JsonScalar"},
           "fallback_threshold": {
             "type": "number",
             "minimum": 0,
@@ -348,7 +335,7 @@
             "type": "object",
             "additionalProperties": {
               "type": "array",
-              "items": {"type": ["string", "boolean", "number", "null"]},
+              "items": {"$ref": "#/components/schemas/JsonScalar"},
               "minItems": 1
             },
             "description": "All referenced answers must match one of the listed values. Keys for choice, yes/no or true/false for noul, level keys or unambiguous level texts for score. An unmet condition produces a null answer."
@@ -360,6 +347,26 @@
           }
         },
         "additionalProperties": true,
+        "allOf": [
+          {
+            "if": {"properties": {"type": {"enum": ["choice", "multi", "act"]}}},
+            "then": {"properties": {"criteria": {"items": {"$ref": "#/components/schemas/JsonScalar"}}}}
+          },
+          {
+            "if": {"required": ["type"], "properties": {"type": {"const": "noul"}}},
+            "then": {
+              "properties": {
+                "criteria": {
+                  "type": ["object", "null"],
+                  "properties": {
+                    "true": {"description": "Wording for the positive answer."},
+                    "false": {"description": "Wording for the negative answer."}
+                  }
+                }
+              }
+            }
+          }
+        ],
         "dependentSchemas": {
           "decision_rule": {
             "required": ["type"],
@@ -731,12 +738,22 @@
           "error": {
             "type": "string"
           },
-          "detail": {},
+          "code": {"type": "string"},
+          "detail": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "loc": {"type": "array", "items": {"type": ["string", "integer"]}},
+                "msg": {"type": "string"},
+                "type": {"type": "string"}
+              },
+              "required": ["loc", "msg", "type"]
+            }
+          },
           "decision_rules_code": {"type": "string"}
         },
-        "required": [
-          "error"
-        ],
+        "required": ["error", "code"],
         "additionalProperties": true
       },
       "ChoiceAnswer": {
@@ -757,9 +774,7 @@
               "$ref": "#/components/schemas/EvidenceSpan"
             }
           },
-          "choice": {
-            "type": "string"
-          },
+          "choice": {"$ref": "#/components/schemas/JsonScalar"},
           "confidence": {
             "type": "number"
           },
@@ -774,7 +789,7 @@
           "coverage": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
           "answer_set": {
             "type": "array",
-            "items": {"type": "string"},
+            "items": {"$ref": "#/components/schemas/JsonScalar"},
             "minItems": 1,
             "description": "Keys in descending probability order. Always includes the most probable key."
           },
@@ -919,6 +934,17 @@
         ],
         "additionalProperties": true
       },
+      "SelectionConstraints": {
+        "type": "object",
+        "properties": {
+          "exclusive": {"type": "array", "items": {"$ref": "#/components/schemas/JsonScalar"}},
+          "fallback": {"$ref": "#/components/schemas/JsonScalar"},
+          "chosen": {"enum": ["labels", "exclusive", "fallback", "empty"]},
+          "fallback_threshold": {"type": ["number", "null"]},
+          "fallback_threshold_source": {"type": "string"}
+        },
+        "required": ["exclusive", "fallback", "chosen"]
+      },
       "MultiAnswer": {
         "type": "object",
         "properties": {
@@ -939,9 +965,7 @@
           },
           "selected": {
             "type": "array",
-            "items": {
-              "type": "string"
-            }
+            "items": {"$ref": "#/components/schemas/JsonScalar"}
           },
           "threshold": {
             "type": "number"
@@ -974,7 +998,7 @@
             "minimum": 0,
             "maximum": 1
           },
-          "constraints_applied": {}
+          "constraints_applied": {"$ref": "#/components/schemas/SelectionConstraints"}
         },
         "required": [
           "type",
@@ -1031,12 +1055,8 @@
               "$ref": "#/components/schemas/EvidenceSpan"
             }
           },
-          "action": {
-            "type": "string"
-          },
-          "answer": {
-            "type": "string"
-          },
+          "action": {"$ref": "#/components/schemas/JsonScalar"},
+          "answer": {"$ref": "#/components/schemas/JsonScalar"},
           "confidence": {
             "type": "number"
           },
@@ -1054,9 +1074,7 @@
               "text"
             ]
           },
-          "refused": {
-            "type": "string"
-          },
+          "refused": {"$ref": "#/components/schemas/JsonScalar"},
           "max_error": {
             "type": "string"
           },
@@ -1381,7 +1399,7 @@
             "minimum": 0,
             "maximum": 1
           },
-          "constraints_applied": {}
+          "constraints_applied": {"$ref": "#/components/schemas/SelectionConstraints"}
         },
         "required": [
           "type",
@@ -1534,7 +1552,7 @@
           "reason": {"type": "string"},
           "candidates": {
             "type": ["array", "null"],
-            "items": {"type": "string"}
+            "items": {"$ref": "#/components/schemas/JsonScalar"}
           },
           "probabilities": {
             "type": ["object", "null"],
@@ -1542,7 +1560,7 @@
           },
           "chosen": {
             "type": ["string", "array", "number", "boolean", "null"],
-            "items": {"type": "string"}
+            "items": {"$ref": "#/components/schemas/JsonScalar"}
           },
           "threshold": {"type": ["number", "null"]}
         },

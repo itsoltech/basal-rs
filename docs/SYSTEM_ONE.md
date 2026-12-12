@@ -167,7 +167,7 @@ brzegowych, [raport](../reports/typesafe-api-edge-cases/README.md)):
   ten runtime nie obsługuje (np. `evidence` w modelu bez głowicy dowodów), w
   tym prompt dłuższy niż limit pozycji modelu (`context_length_exceeded`,
   komunikat zawiera „maximum context length”; sprawdzane przed forwardem).
-  `/v1/basal` zwraca wtedy 422 `{"error": ...}` z tym samym komunikatem.
+  `/v1/basal` zwraca wtedy 422 z kodem `INVALID_REQUEST` i tym samym komunikatem w `error`.
 
 ### Długi kontekst
 
@@ -311,7 +311,11 @@ zależy też od typu pytania.
 ### Pytania i decyzje
 
 Brak `type` oznacza `choice`. Nieznany typ jest błędem. `instructions: null`
-trafia do promptu jako tekst `"null"`. Puste opisy `noul` zastępuje Tak/Nie.
+trafia do promptu jako tekst `"null"`. W pytaniu `noul` można opisać obie
+odpowiedzi lub tylko jedną, np. `"criteria":{"true":"Dokument jest fakturą"}`.
+Dla każdego brakującego lub pustego opisu w `criteria.true` i `criteria.false`
+serwer stosuje odpowiednio „Tak” i „Nie” albo „Yes” i „No” według `lang`.
+Opisy zmieniają tekst w prompcie. Klucze rozkładu pozostają takie same.
 Dla `choice` i `score` format promptu 1 przyjmuje 2–10 opcji, format 2
 przyjmuje 2–255. Zachowaj kolejność kryteriów.
 
@@ -324,6 +328,20 @@ przyjmuje 2–255. Zachowaj kolejność kryteriów.
 | `act` | `action` minimalizuje oczekiwany koszt. Przy `max_error` może zostać zastąpiona akcją odroczenia. |
 | `tool` | `tool` lub `tools` oraz `call` opisują wybór. Serwer nie wykonuje narzędzi. Pole `rank` w tym pytaniu ogranicza ranking narzędzi. |
 | `rank` | `ranking` porządkuje kandydatów, `top` podaje klucz zwycięzcy. |
+
+W `choice`, `multi` i `act` opartym na `choice` można podać mapę opisów albo
+listę kluczy, np. `"criteria":[2,false,null,"inne"]`. Lista zachowuje typ
+każdego klucza w `choice`, jego `answer_set`, `multi.selected` i `act.answer`.
+W skróconym zapisie kosztów (`"costs":{"wrong":1,"defer":0.2}`) dotyczy to
+także `action` i `refused`, z wyjątkiem akcji `"defer"`. W pełnej macierzy
+nazwy akcji są tekstem. Klucze map `probabilities` i `expected_costs` zawsze
+są tekstem. Serwer odrzuca kolizje kluczy, np. `[1,"1"]` i `[1,true]`.
+
+W `multi` podaj w `exclusive` i `fallback` klucze etykiet z zachowaniem typu.
+`fallback: null` wyłącza etykietę zastępczą. W `score` lista zawiera opisy
+poziomów, a kluczami są tekstowe indeksy od `"0"`. W `noul` i `score` elementy
+`answer_set` są zawsze tekstowe. Pominięte pytanie ma wynik `null`, podczas
+gdy wybrany klucz `null` znajduje się wewnątrz obiektu odpowiedzi.
 
 Dla `choice`, `noul` i `score` pole `confidence` wynosi `max(probabilities)`.
 W tych pytaniach można podać dwa niezależne parametry liczbowe z przedziału
@@ -439,9 +457,21 @@ curl -fsS http://127.0.0.1:8000/v1/basal   -F 'request={"state":"","questions":{
 ```
 
 Batch przyjmuje rekordy JSONL. Nie obsługuje `rank`, złożonych reguł ani
-multipart w treści decyzji. Błędy walidacji natywnej, w tym niepoprawny JSON
-i nieznany model, zwracają 422 z `{"error":"…"}`. Rozpoznany brak pamięci
-daje 503, inne błędy silnika 500, a przeciążenie 529 z `Retry-After`.
+multipart w treści decyzji.
+
+### Błędy natywnego HTTP
+
+Przy błędzie decyzji serwer zwraca komunikat `error` i kod `code`.
+Dotyczy to `/v1/basal` oraz `/v1/systemone` w dialekcie upstream.
+
+| HTTP | `code` | Znaczenie |
+|---|---|---|
+| 422 | `INVALID_REQUEST` | Błąd walidacji, np. niepoprawny JSON lub nieznany model. Lista `detail` zawiera wpisy z `loc`, `msg` i `type`. |
+| 503 | `OVERLOADED` | Osiągnięto limit równoczesnych żądań. Przed ponowieniem odczekaj czas z nagłówka `Retry-After`. |
+| 503 | `OUT_OF_MEMORY` | Silnikowi zabrakło pamięci. |
+| 500 | `INTERNAL_ERROR` | Inny błąd wewnętrzny silnika. |
+
+W dialekcie TypeSafe przeciążenie nadal zwraca 529 z `Retry-After`.
 
 [OpenAPI 0.5.0](../contracts/basal/openapi.json) · [Migracja starszych integracji](TASKS.md)
 

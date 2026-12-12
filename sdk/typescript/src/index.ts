@@ -26,14 +26,15 @@ export type {
   UploadFileRequest,
 } from "./batches.js";
 /** Native Basal wire types. Criterion order is significant; do not sort keys. */
-export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+export type JsonScalar = string | number | boolean | null;
+export type JsonValue = JsonScalar | JsonValue[] | { [key: string]: JsonValue };
 export type Calibration = "validated" | "unvalidated" | "text";
 export type MultiObjective = "threshold" | "exact" | "iou" | "f1";
 export interface MediaInput { type: "image" | "audio"; data: string }
 export interface MediaUsage { images: number; audio: number; media_tokens: number; detail: "default" | "high" }
 export interface ToolRanking { tool: string; probability: number }
 export type ToolDefinition = Record<string, JsonValue>;
-export type AskIf = Record<string, readonly (string | boolean | number | null)[]>;
+export type AskIf = Record<string, readonly JsonScalar[]>;
 export interface ConditionalOptions {
   ask_if?: AskIf;
   depends_on?: readonly string[];
@@ -42,22 +43,23 @@ export interface Question extends ConditionalOptions, RankOptions {
   type?: "choice" | "noul" | "score" | "multi" | "act" | "tool" | "rank";
   candidates?: RankCandidates;
   instructions?: JsonValue;
-  criteria?: Record<string, JsonValue> | JsonValue[];
+  /** Lists of keys for choice, multi and choice-based act. Noul accepts optional true/false descriptions. */
+  criteria?: Record<string, JsonValue> | JsonValue[] | null;
   levels?: Record<string, JsonValue> | JsonValue[];
   option_keys?: "show" | "hide";
   evidence?: boolean;
   threshold?: number;
   min?: number;
   max?: number;
-  base?: "noul" | "choice" | "score";
+  base?: "noul" | "choice";
   costs?: Record<string, number> | Record<string, Record<string, number>>;
   defer_action?: string;
   max_error?: number;
   coverage?: number;
   decision_rule?: string;
   objective?: MultiObjective;
-  exclusive?: readonly string[];
-  fallback?: string;
+  exclusive?: readonly JsonScalar[];
+  fallback?: JsonScalar;
   fallback_threshold?: number;
   tools?: readonly ToolDefinition[];
   extra?: readonly ("answer_directly" | "ask_user" | "none")[];
@@ -87,9 +89,9 @@ export interface EvidenceSpan { text: string; start: number; end: number; probab
 export interface QuestionTrace {
   action: "answer" | "abstain" | "defer" | "act" | "select" | "skip" | "error";
   reason: string;
-  candidates?: string[] | null;
+  candidates?: JsonScalar[] | null;
   probabilities?: Record<string, number> | null;
-  chosen?: string | string[] | null;
+  chosen?: JsonScalar | JsonScalar[];
   threshold?: number | null;
 }
 export interface QuestionError {
@@ -117,8 +119,10 @@ export interface AnswerAdditions {
   review?: boolean;
   trace?: QuestionTrace;
 }
-interface BaseAnswer<K extends string = string> extends AnswerAdditions { probabilities: Record<K, number>; evidence?: EvidenceSpan[]; calibration?: Calibration }
-interface PlainAnswer<K extends string = string> extends BaseAnswer<K> {
+// JSON object keys are strings even when list criteria contain numbers, booleans or null.
+type NumberMap<K extends JsonScalar> = Record<K extends string ? K : string, number>;
+interface BaseAnswer<K extends JsonScalar = string> extends AnswerAdditions { probabilities: NumberMap<K>; evidence?: EvidenceSpan[]; calibration?: Calibration }
+interface PlainAnswer<K extends JsonScalar = string> extends BaseAnswer<K> {
   confidence: number;
   coverage?: number;
   answer_set?: K[];
@@ -127,30 +131,37 @@ interface PlainAnswer<K extends string = string> extends BaseAnswer<K> {
   /** Explanation when no certificate applies. */
   max_error?: string;
 }
-export interface ChoiceAnswer<K extends string = string> extends PlainAnswer<K> { type: "choice"; choice: K }
+export interface ChoiceAnswer<K extends JsonScalar = JsonScalar> extends PlainAnswer<K> { type: "choice"; choice: K }
 export interface NoulAnswer extends PlainAnswer<"true" | "false"> { type: "noul"; noul: number; decision?: DecisionInfo<"true" | "false"> }
 export interface ScoreAnswer extends PlainAnswer { type: "score"; score: number; legend: Record<string, string>; decision?: DecisionInfo }
-export interface SelectionResult<K extends string = string> {
-  threshold?: number; objective?: MultiObjective; expected_score?: number | null; constraints_applied?: JsonValue;
+export interface SelectionResult<K extends JsonScalar = JsonScalar> {
+  threshold?: number; objective?: MultiObjective; expected_score?: number | null;
+  constraints_applied?: {
+    exclusive: K[];
+    fallback: K | null;
+    chosen: "labels" | "exclusive" | "fallback" | "empty";
+    fallback_threshold?: number | null;
+    fallback_threshold_source?: string;
+  };
   set_confidence: number;
 }
-export interface MultiAnswer<K extends string = string> extends BaseAnswer<K>, SelectionResult<K> { type: "multi"; selected: K[] }
+export interface MultiAnswer<K extends JsonScalar = JsonScalar> extends BaseAnswer<K>, SelectionResult<K> { type: "multi"; selected: K[] }
 export interface SingleToolAnswer extends BaseAnswer {
   type: "tool"; multi?: false; tool: string | null; call: boolean; confidence: number;
   ranking?: ToolRanking[]; deferred?: boolean; refused?: string; max_error?: string;
 }
-export interface MultiToolAnswer extends BaseAnswer, SelectionResult {
+export interface MultiToolAnswer extends BaseAnswer, SelectionResult<string> {
   type: "tool"; multi: true; tools: string[]; call: boolean; ranking?: ToolRanking[];
 }
 export type ToolAnswer = SingleToolAnswer | MultiToolAnswer;
-export interface ActAnswer<K extends string = string, A extends string = string> extends BaseAnswer<K> {
+export interface ActAnswer<K extends JsonScalar = JsonScalar, A extends JsonScalar = JsonScalar> extends BaseAnswer<K> {
   type: "act";
   action: A;
   answer: K;
-  expected_costs: Record<A, number>;
+  expected_costs: NumberMap<A>;
   confidence: number;
   calibration: Calibration;
-  refused?: string;
+  refused?: A;
   max_error?: string;
   deferred?: boolean;
 }
@@ -323,13 +334,17 @@ function strings(value: unknown): boolean {
   return Array.isArray(value) && value.every(key => typeof key === "string");
 }
 
+function scalar(value: unknown): boolean {
+  return value === null || typeof value === "string" || typeof value === "boolean" || Number.isFinite(value);
+}
+
 function validateTrace(trace: Record<string, QuestionTrace>): void {
   if (!trace || typeof trace !== "object" || Array.isArray(trace)) throw new TypeError("invalid trace");
   const probability = (v: number) => Number.isFinite(v) && v >= 0 && v <= 1;
   for (const {action, reason, candidates, chosen, threshold, probabilities} of Object.values(trace)) {
     if (!["answer", "abstain", "defer", "act", "select", "skip", "error"].includes(action)
-        || typeof reason !== "string" || (candidates != null && !strings(candidates))
-        || (chosen != null && typeof chosen !== "string" && !strings(chosen))
+        || typeof reason !== "string" || (candidates != null && !(Array.isArray(candidates) && candidates.every(scalar)))
+        || (chosen !== undefined && !(Array.isArray(chosen) ? chosen.every(scalar) : scalar(chosen)))
         || (threshold != null && !probability(threshold))) throw new TypeError("invalid trace entry");
     if (probabilities != null && (typeof probabilities !== "object" || Array.isArray(probabilities)
         || !Object.values(probabilities).every(probability))) throw new TypeError("invalid trace probabilities");
