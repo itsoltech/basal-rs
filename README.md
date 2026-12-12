@@ -741,7 +741,7 @@ Jeden model bez pliku konfiguracji:
 | Endpoint | Opis |
 |---|---|
 | `POST /v1/systemone` | TypeSafe System One: ścisła walidacja, odpowiedzi i confidence TypeSafe, rozszerzenia basal-1.5 |
-| `POST /v1/basal` | [Natywne decyzje Basala 3.0.5](docs/SYSTEM_ONE.md#v1basal) w JSON lub multipart. Błędy żądania zwracają 422, błędy silnika 500, rozpoznany brak pamięci 503, przeciążenie 529 z `Retry-After`. |
+| `POST /v1/basal` | [Natywne decyzje Basala 3.0.5](docs/SYSTEM_ONE.md#v1basal) w JSON lub multipart. Błędy żądania zwracają 422, błędy silnika 500, rozpoznany brak pamięci 503, przeciążenie 503 `OVERLOADED` z `Retry-After`. |
 | `POST /v1/decisions` | [OpenAI Decisions API](docs/OPENAI_DECISIONS.md) dla oficjalnych SDK OpenAI (`client.decisions.create`): `predicate`/`choice`/`score` tłumaczone na ścieżkę TypeSafe, błędy w kopercie OpenAI |
 | `POST /v1/chat/completions` | [Opcjonalny czat](docs/CHAT.md). `--chat-classify on` zwraca numer kategorii wybranej przez Basal. `--chat sidecar` przekazuje rozmowę do osobnego serwera. |
 | `GET /v1/models` | lista modeli TypeSafe z polami upstream `mode` i `early_exit` |
@@ -893,7 +893,7 @@ encoderów i tabel GEMM są w [OMNI.md](docs/OMNI.md).
 
 Opcje procesu: `addr` (nadpisywany przez zmienną `BASAL_ADDR`; w obrazie
 `0.0.0.0:8000`), `default_model`, `max_inflight` (1024, limit żądań w
-kolejce i w trakcie wszystkich modeli; nadmiar dostaje 529 z `Retry-After`),
+kolejce i w trakcie wszystkich modeli; nadmiar dostaje 503 lub w TypeSafe 529 z `Retry-After`),
 `max_large_inflight` (4, wspólna pula dużych body i rozwiniętych promptów;
 CLI: `--max-large-inflight`), `long_slice_ms`
 (100, minimalny czas pracy toru długich żądań między oddaniami GPU),

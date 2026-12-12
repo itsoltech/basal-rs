@@ -131,7 +131,7 @@ Narzędzia deklarują `readOnlyHint=true`, `destructiveHint=false`,
 `idempotentHint=true` i `openWorldHint=false`. SDK zwraca obiekt
 `structuredContent` oraz tekstowy JSON dla starszych klientów. Błędy
 argumentów, walidacji, inferencji i przeciążenia dają `isError=true`
-i przyczynę API, w tym 529/`Retry-After`. Błędy protokołu pozostają
+i przyczynę API, w tym 503/`Retry-After`. Błędy protokołu pozostają
 błędami MCP/JSON-RPC.
 
 ## Most stdio
@@ -167,7 +167,7 @@ fallback odczytu terminala ma ograniczony czas zamykania runtime.
 HTTP `/mcp` ma limit body 2 MiB egzekwowany przez SDK przed parsowaniem JSON.
 Współdzieli z TypeSafe permit dekodowania (`max_inflight`) i z online
 permit dużego body (`max_large_inflight`): dla MCP już ponad 128 KiB albo
-przy braku Content-Length. Odmowa admission to HTTP 529 z `Retry-After: 1`.
+przy braku Content-Length. Odmowa admission to HTTP 503 z `Retry-After: 1`.
 Permity żyją również w kontekście zadania SDK, a duże dane przekazane do
 silnika zachowują permit do końca pracy. Odłączenie klienta anuluje odbiornik
 wyniku; rozpoczęty forward kończy się według istniejącego lifecycle silnika.

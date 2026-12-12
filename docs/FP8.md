@@ -14,7 +14,7 @@ W opisie backendu pole `gemma_fp8` ma wartość `row` tylko przy aktywnej ście�
 ## Zakres
 
 - Wymagane są CUDA na karcie o compute capability co najmniej 8.9 (Ada),
-  precyzja BF16 i dwukierunkowa tekstowa Gemma 4 z VarLoop bez MoE.
+  precyzja BF16 i dwukierunkowa tekstowa Gemma 4 z VarLoop bez MoE i bez `physical_compact`.
   Użyj jednego urządzenia, bez replik, podziału warstw i `--gemma-host-layers`.
 - W warstwach o indeksach od 2 do `liczba_warstw - 3` włącznie przejściu
   na FP8 podlegają gęste projekcje Q, K, V, O oraz gate, up i down.

@@ -44,10 +44,10 @@ API oraz obu torów kolejek. Jedno żądanie jest liczone raz, niezależnie od
 liczby pytań, promptów i gałęzi. Nie obejmują files/batches ani wykonywania
 trwałych batches w tle. Liczenie zaczyna się po dekodowaniu body, przy
 wejściu do obsługi decyzji, i kończy, gdy handler otrzyma wynik silnika lub
-informację o jego zatrzymaniu, odpowie wcześniej (529, nieznany model, błąd
+informację o jego zatrzymaniu, odpowie wcześniej (503 lub w TypeSafe 529, nieznany model, błąd
 wejścia) albo zostanie porzucony. Odczyt body, dekodowanie i budowa
 odpowiedzi HTTP po wyniku silnika nie należą do tych liczników. Żądanie
-odrzucone z 529 przez chwilę wlicza się do `running`, zanim handler odpowie.
+odrzucone z 503 lub w TypeSafe 529 przez chwilę wlicza się do `running`, zanim handler odpowie.
 
 `queued` oznacza oczekiwanie na przyjęcie do partii silnika: kanał wejściowy,
 planowanie, kolejkę schedulera i przekazanie do toru długiego. `running`
@@ -61,14 +61,12 @@ Drugi przebieg `orders=auto` pozostaje `running`: nasz silnik wykonuje go
 wewnątrz tego samego wywołania, bez ponownego kolejkowania stosowanego przez
 upstream. Wstrzymanie długiego forwardu na gate także pozostaje `running`.
 
-`POST /v1/basal` zwraca błędy w postaci `{"error": "komunikat"}`:
-422 dla walidacji, błędnego użycia API i nieobsługiwanych żądań; 503 dla
-`Internal`, gdy dowolny komunikat w łańcuchu przyczyn zawiera `out of memory`
-bez względu na wielkość liter albo dokładny fragment `OutOfMemory`; 500 dla
-pozostałych błędów silnika, także `{"error": "engine stopped"}` przy zakończeniu
-workera. To tekstowa reguła upstream: błąd backendu bez pasującego komunikatu
-otrzyma 500, nawet jeśli jego przyczyną jest brak pamięci. Przeciążenie nadal
-daje 529 z `Retry-After: 1`. `/v1/decisions` ma kopertę błędów OpenAI i 503
+`POST /v1/basal` zwraca komunikat w `error` i kod w `code`. Błędne żądanie
+dostaje 422 `INVALID_REQUEST` z polem `detail`. Brak pamięci GPU daje 503
+`OUT_OF_MEMORY`, a pozostałe błędy silnika 500 `INTERNAL_ERROR`.
+Szczegóły błędu silnika można odszukać w logu po identyfikatorze z odpowiedzi.
+Przeciążenie daje 503 `OVERLOADED` z `Retry-After: 1`.
+`/v1/decisions` ma kopertę błędów OpenAI i 503
 przy przeciążeniu ([OPENAI_DECISIONS.md](OPENAI_DECISIONS.md#błędy)). Kontrakt błędów TypeSafe `/v1/systemone` i trwałych
 rekordów batches pozostaje bez zmian. Opis określa reguły implementacji;
 nie stanowi pomiaru ani weryfikacji runtime.
@@ -107,7 +105,7 @@ dostęp do `/metrics` na reverse proxy do sieci monitoringu.
 
 `endpoint` to `/v1/systemone`, `/v1/basal` lub `/v1/decisions`. Metryki obejmują również błędne
 metody na tych trasach (405), niepoprawny JSON, przekroczenie limitu body (413),
-błędy walidacji, awarie oraz przeciążenie (529). `/metrics`, `/health`,
+błędy walidacji, awarie oraz przeciążenie (503 lub w TypeSafe 529). `/metrics`, `/health`,
 `/v1/models` i nieznane ścieżki nie są liczone.
 
 `model` jest nazwą obsługiwanego modelu. Gdy żądanie trafia do modelu domyślnego,
@@ -116,7 +114,7 @@ body mają `model=""`. Dowolne nazwy podane przez klientów, treść żądań i 
 stringi nie stają się etykietami. Błędy pola `model`, dla których dotychczasowa
 ścieżka routingu wybiera model domyślny przed walidacją, mają jego etykietę.
 
-`status` jest kodem HTTP, np. `200`, `422`, `529`. Wartość `cancelled` oznacza
+`status` jest kodem HTTP, np. `200`, `422`, `503`, `529`. Wartość `cancelled` oznacza
 porzucenie future obsługującego żądanie przed zbudowaniem odpowiedzi; nie jest
 kodem HTTP. Nie każde zerwanie połączenia musi powodować takie porzucenie.
 Anulowane żądania nie trafiają do histogramu opóźnienia. Pomiar HTTP obejmuje

@@ -79,7 +79,7 @@ Nowe odpowiedzi rozliczają również najdłuższy wykonany prompt. Przed powiel
 stanu runtime sprawdza budżet 4096 gałęzi i 32 MiB materiału promptów dla dwóch
 potencjalnych kolejności. Żądania rozszerzające ponad 128 KiB współdzielą limit
 `max_large_inflight` dużych body (domyślnie 4); przekroczenie budżetu daje 422,
-przeciążenie 529. `serve --max-large-inflight N` lub pole YAML pozwala dopasować
+przeciążenie 503 lub w TypeSafe 529. `serve --max-large-inflight N` lub pole YAML pozwala dopasować
 ten limit do pamięci hosta i liczby jednocześnie przygotowywanych/kolejkowanych
 promptów. Osobny limit czterech żądań z mediami pozostaje bez zmian. Szczegóły mediów:
 [OMNI.md](OMNI.md); różnice istniejącego API: [SYSTEM_ONE.md](SYSTEM_ONE.md).

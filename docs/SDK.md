@@ -643,8 +643,9 @@ klienta nie gwarantuje przerwania inferencji na serwerze.
 
 Błędy zachowują status HTTP, body oraz surowe `Retry-After`; dla body bez JSON
 zachowują tekst. Natywna walidacja/usage/unsupported daje 422, Internal 500,
-rozpoznany OOM po pełnym tekście przyczyn 503, a admission 529 z `Retry-After: 1`.
-Te odpowiedzi mają body `{error:string}`. Durable Internal pozostaje retry z końcowym
+brak pamięci GPU 503 `OUT_OF_MEMORY`, a przeciążenie 503 `OVERLOADED`
+z `Retry-After: 1`. Natywne odpowiedzi zawierają `error` i `code`. Przy 422
+pole `detail` opisuje błąd. TypeSafe zachowuje 529 przy przeciążeniu. Durable Internal pozostaje retry z końcowym
 `execution_failed`, a nie online 503. Limit body HTTP nadal daje 413.
 Brak połączenia, timeout i niepoprawna odpowiedź JSON są oddzielone od błędów
 HTTP. Nie ma automatycznych retry: ponowienie może uruchomić kolejną inferencję.

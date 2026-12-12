@@ -634,13 +634,13 @@ układa kolejkę:
 Partia to pierwsze żądanie z kolejki i każde następne, które mieści się w
 `--max-batch-tokens`; pytania wszystkich żądań partii dzielą forwardy.
 Żądania porzucone przez klienta są pomijane, a ponad `--max-inflight` żądań
-w toku dostaje 529 z `Retry-After: 1` (status TypeSafe dla przeciążenia).
+w toku dostaje 503 lub 529 w TypeSafe z `Retry-After: 1`.
 `--max-large-inflight` / `max_large_inflight` ogranicza pulę rozwiniętych
 promptów powyżej 128 KiB. W serwerze obsługującym media ta sama pula obejmuje
 także body powyżej 2 MiB lub bez Content-Length.
 Domyślnie są to 4 żądania; zwiększenie wymaga pamięci na równoczesne przygotowanie
 i kolejkę. Budżety pojedynczego żądania nadal obowiązują. W pomiarze przepustowości
-limit przyjęcia powinien mieć zapas ponad liczbę klientów; odrzuceń 529 nie wolno
+limit przyjęcia powinien mieć zapas ponad liczbę klientów; odrzuceń 503 i 529 nie wolno
 zaliczać do poprawnych odpowiedzi/s. Osobno porównujemy przepustowość oraz
 czas request→response wraz z oczekiwaniem w kolejce.
 
