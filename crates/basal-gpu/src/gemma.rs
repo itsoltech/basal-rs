@@ -630,8 +630,14 @@ impl GemmaBackend {
         Ok(x.broadcast_mul(&scale)?)
     }
 
-    fn project(&self, x: &Tensor, weight: &packed::Matrix, adapter: Option<&varloop::Lora>) -> Result<Tensor> {
-        let base = if let Some(output) = weight.quantized_gemm(x)? {
+    fn project(
+        &self,
+        x: &Tensor,
+        weight: &packed::Matrix,
+        adapter: Option<&varloop::Lora>,
+        shared: Option<&mut packed::SharedInput>,
+    ) -> Result<Tensor> {
+        let base = if let Some(output) = weight.quantized_gemm(x, shared)? {
             output
         } else {
             let w = weight.materialize()?;
@@ -656,10 +662,14 @@ impl GemmaBackend {
     }
 
     fn mlp(&self, input: &Tensor, layer: &Layer, adapters: Option<&varloop::Adapters>) -> Result<Tensor> {
-        let gate = self.project(input, &layer.gate, adapters.map(|a| &a.gate))?;
-        let up = self.project(input, &layer.up, adapters.map(|a| &a.up))?;
+        let (gate, up) = {
+            let mut shared = packed::SharedInput::default();
+            let gate = self.project(input, &layer.gate, adapters.map(|a| &a.gate), Some(&mut shared))?;
+            let up = self.project(input, &layer.up, adapters.map(|a| &a.up), Some(&mut shared))?;
+            (gate, up)
+        };
         let down = adapters.map(|a| &a.down);
-        self.project(&self.gelu_mul(&gate, &up)?, &layer.down, down)
+        self.project(&self.gelu_mul(&gate, &up)?, &layer.down, down, None)
     }
 
     fn gelu_mul(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
@@ -1223,7 +1233,11 @@ impl GemmaBackend {
                     [input.clone(), input.clone(), input]
                 }
             };
-            let query = self.project(&q, &l.q, adapters.map(|a| &a.q))?.reshape((batch, n, c.heads, c.head_dim))?;
+            // VarLoop feedback mixes Q, K and V independently. Only the plain pass has a common input.
+            let mut shared = (feedback.is_none() && !c.shared_kv).then(packed::SharedInput::default);
+            let query = self
+                .project(&q, &l.q, adapters.map(|a| &a.q), shared.as_mut())?
+                .reshape((batch, n, c.heads, c.head_dim))?;
             let query = self.rotate(
                 &self.decoder_norm(&query, Some(&l.q_norm), self.cfg.rms_eps)?,
                 c,
@@ -1235,12 +1249,16 @@ impl GemmaBackend {
                 active[c.kv_source].as_ref().context("Gemma KV producer not run")?.clone()
             } else {
                 let key = self
-                    .project(&k, l.k.as_ref().context("Gemma key weight")?, adapters.map(|a| &a.k))?
+                    .project(&k, l.k.as_ref().context("Gemma key weight")?, adapters.map(|a| &a.k), shared.as_mut())?
                     .reshape((batch, n, c.kv_heads, c.head_dim))?;
                 let value = match &l.v {
-                    Some(w) => self.project(&v, w, adapters.and_then(|a| a.v.as_ref()))?.reshape(key.shape())?,
+                    Some(w) => self
+                        .project(&v, w, adapters.and_then(|a| a.v.as_ref()), shared.as_mut())?
+                        .reshape(key.shape())?,
                     None => key.clone(),
                 };
+                #[cfg(feature = "cuda")]
+                drop(shared);
                 let key = self.rotate(
                     &self.decoder_norm(&key, l.k_norm.as_ref(), self.cfg.rms_eps)?,
                     c,
@@ -1267,7 +1285,7 @@ impl GemmaBackend {
             };
             let mask = AttentionMask { positions, ..mask };
             let attended = self.attention(&query, &kv, c, offset, &mask, &l.head_map)?;
-            let attn = self.project(&attended, &l.o, adapters.map(|a| &a.o))?;
+            let attn = self.project(&attended, &l.o, adapters.map(|a| &a.o), None)?;
             x = (x + self.decoder_norm(&attn, Some(&l.post_attn_norm), self.cfg.rms_eps)?)?;
             let ff = match feedback {
                 Some(f) => f.feedforward(&x)?,

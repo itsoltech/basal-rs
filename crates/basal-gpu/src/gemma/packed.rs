@@ -15,6 +15,15 @@ use serde::Deserialize;
 #[cfg(feature = "cuda")]
 mod cuda;
 
+/// Scratch for one immutable input on the current lane. Only the active format allocates a buffer.
+#[derive(Default)]
+pub(super) struct SharedInput {
+    #[cfg(feature = "cuda")]
+    fp8: super::fp8::Activation,
+    #[cfg(feature = "cuda")]
+    u1: cuda::Activation,
+}
+
 /// A CUDA U1 projection keeps only the packed checkpoint data between calls.
 pub(super) enum Matrix {
     Dense(Tensor),
@@ -42,17 +51,17 @@ impl Matrix {
         }
     }
 
-    pub(super) fn quantized_gemm(&self, x: &Tensor) -> Result<Option<Tensor>> {
+    pub(super) fn quantized_gemm(&self, x: &Tensor, shared: Option<&mut SharedInput>) -> Result<Option<Tensor>> {
         #[cfg(feature = "cuda")]
         if let Self::U1 { shape, weights, fused: Some(mode) } = self {
-            return weights.gemm(*shape, x, *mode).map(Some);
+            return weights.gemm(*shape, x, *mode, shared.map(|s| &mut s.u1)).map(Some);
         }
         #[cfg(feature = "cuda")]
         if let Self::Fp8(weight) = self {
-            return weight.project(x).map(Some);
+            return weight.project(x, shared.map(|s| &mut s.fp8)).map(Some);
         }
         #[cfg(not(feature = "cuda"))]
-        let _ = x;
+        let _ = (x, shared);
         Ok(None)
     }
 
@@ -146,6 +155,11 @@ enum Part {
 }
 
 impl PackedWeights {
+    #[cfg(feature = "cuda")]
+    pub(super) fn physical_compact(&self) -> bool {
+        self.gauge.physical_compact
+    }
+
     /// U1 reserves every decoder projection in the layer before dense FP8 selection.
     #[cfg(feature = "cuda")]
     pub(super) fn is_u1_layer(&self, layer: usize) -> bool {

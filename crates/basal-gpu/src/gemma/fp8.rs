@@ -1,5 +1,5 @@
 //! Cortex row-scaled E4M3 projections. Quantize one BF16 weight at load time and one
-//! BF16 activation per call. The native MMA kernel applies both FP32 scales before its BF16 store.
+//! BF16 activation per projection group. The native MMA kernel applies both FP32 scales before its BF16 store.
 
 use std::ops::Range;
 
@@ -9,7 +9,7 @@ use candle_core::cuda_backend::{
     cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg},
     CudaDevice, DeviceId, WrapErr,
 };
-use candle_core::{op::BackpropOp, CudaStorage, DType, Device, Storage, Tensor};
+use candle_core::{op::BackpropOp, CudaStorage, DType, Device, Storage, Tensor, TensorId};
 use half::bf16;
 
 use crate::{fused::cu, Precision};
@@ -33,6 +33,10 @@ pub(super) fn layers(
         return Ok(0..0);
     };
     ensure!(value == "row", "BASAL_GEMMA_FP8 must be row or unset");
+    ensure!(
+        packed.is_none_or(|p| !p.physical_compact()),
+        "BASAL_GEMMA_FP8=row is incompatible with a physical_compact U1 checkpoint"
+    );
     ensure!(cfg.text_only && two_way, "row FP8 requires a two-way Cortex VarLoop checkpoint");
     ensure!(cfg.moe.is_none(), "row FP8 does not support Cortex MoE experts");
     ensure!(precision == Precision::Bf16, "row FP8 requires BF16 precision");
@@ -56,6 +60,9 @@ struct Rows {
     codes: CudaSlice<u16>,
     scales: CudaSlice<f32>,
 }
+
+#[derive(Default)]
+pub(super) struct Activation(Option<(TensorId, Rows)>);
 
 fn quantize(input: &Tensor, rows: usize, k: usize) -> Result<Rows> {
     let count = rows.checked_mul(k).context("row FP8 input size overflow")?;
@@ -109,7 +116,7 @@ impl Weight {
         (self.data.scales.len(), self.width)
     }
 
-    pub(super) fn project(&self, x: &Tensor) -> Result<Tensor> {
+    pub(super) fn project(&self, x: &Tensor, shared: Option<&mut Activation>) -> Result<Tensor> {
         let (batch, tokens, k) = x.dims3()?;
         let (n, width) = self.dims2();
         let dev = x.device().as_cuda_device()?;
@@ -122,7 +129,12 @@ impl Weight {
         ensure!(count.checked_mul(2).is_some(), "row FP8 output byte count overflow");
         let grid = (u32::try_from(n)?.div_ceil(TILE), u32::try_from(m)?.div_ceil(TILE), 1);
         ensure!(grid.1 <= 65_535, "row FP8 input exceeds CUDA grid height");
-        let input = quantize(x, m, k)?;
+        let mut local = Activation::default();
+        let (source, input) = match &mut shared.unwrap_or(&mut local).0 {
+            Some(cached) => cached,
+            empty @ None => empty.insert((x.id(), quantize(x, m, k)?)),
+        };
+        ensure!(*source == x.id(), "row FP8 projections require the same shared input");
         let kernel = kernel(dev, "gemma_fp8_mm")?;
         // SAFETY: this fresh output holds the entire BF16 result and is exposed only
         // after successful enqueue of the kernel writing it on the owning stream.
@@ -132,7 +144,8 @@ impl Weight {
         args.arg(&input.codes).arg(&input.scales).arg(&self.data.codes).arg(&self.data.scales);
         args.arg(&mut output).arg(&dims.0).arg(&dims.1).arg(&dims.2);
         let config = LaunchConfig { grid_dim: grid, block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-        // SAFETY: both operands come from quantize on this Candle device. Row strides are multiples
+        // SAFETY: the tensor ID binds cached rows to this immutable input, and both operands
+        // come from quantize on this Candle device. Row strides are multiples
         // of 16 bytes, and N is even for paired BF16 stores. Each four-warp tile writes one disjoint
         // portion of [M,N], with bounds checks on all tails. The stage publishes immutable weights
         // after synchronization. Temporaries live through enqueue and are freed in stream order.

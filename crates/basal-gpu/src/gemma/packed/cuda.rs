@@ -6,7 +6,7 @@ use candle_core::cuda_backend::{
     cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg},
     CudaDevice, CudaStorageSlice, WrapErr,
 };
-use candle_core::{op::BackpropOp, CudaStorage, DType, Shape, Storage, Tensor};
+use candle_core::{op::BackpropOp, CudaStorage, DType, Shape, Storage, Tensor, TensorId};
 
 use super::{Source, HAD16};
 use crate::fused::cu;
@@ -77,6 +77,9 @@ pub struct Packed {
     dtype: DType,
     device: CudaDevice,
 }
+
+#[derive(Default)]
+pub(super) struct Activation(Option<(TensorId, CudaSlice<u32>)>);
 
 impl Packed {
     pub(super) fn upload(source: &Source<'_>, dtype: DType, device: &CudaDevice) -> Result<Self> {
@@ -152,7 +155,6 @@ impl Packed {
         let x = if x.layout().start_offset().is_multiple_of(2) { x.contiguous()? } else { x.force_contiguous()? };
         let (storage, layout) = x.storage_and_layout();
         let Storage::Cuda(input) = &*storage else { bail!("fused U1 GEMM requires CUDA activations") };
-        ensure!(self.device.same_device(&input.device), "U1 weights and activations must share a CUDA device");
         let (start, end) = layout.contiguous_offsets().context("non-contiguous U1 input")?;
         let input = input.as_cuda_slice::<half::bf16>()?.try_slice(start..end).context("invalid U1 input range")?;
         ensure!(start.is_multiple_of(2) && input.len() == (m * k) as usize, "invalid U1 activation layout");
@@ -175,7 +177,13 @@ impl Packed {
         Ok(rotated)
     }
 
-    pub(super) fn gemm(&self, shape: (usize, usize), x: &Tensor, mode: Fused) -> Result<Tensor> {
+    pub(super) fn gemm(
+        &self,
+        shape: (usize, usize),
+        x: &Tensor,
+        mode: Fused,
+        shared: Option<&mut Activation>,
+    ) -> Result<Tensor> {
         self.checked_count(shape)?;
         let (n, k) = shape;
         let (batch, tokens, width) = x.dims3()?;
@@ -183,6 +191,10 @@ impl Packed {
         ensure!(
             width == k && m > 0 && self.dtype == DType::BF16 && x.dtype() == DType::BF16,
             "fused U1 GEMM requires nonempty BF16 input of width {k}"
+        );
+        ensure!(
+            self.device.same_device(x.device().as_cuda_device()?),
+            "U1 weights and activations must share a CUDA device"
         );
         let count = m.checked_mul(n).context("U1 output overflow")?;
         ensure!(count.checked_mul(2).is_some(), "U1 output byte count overflow");
@@ -194,14 +206,20 @@ impl Packed {
         };
         let shape = Shape::from((batch, tokens, n));
         let (m, n, k) = (m as u32, n as u32, k as u32);
-        let rotated = self.rotate(x, m, k)?;
+        let mut local = Activation::default();
+        let (source, rotated) = match &mut shared.unwrap_or(&mut local).0 {
+            Some(cached) => cached,
+            empty @ None => empty.insert((x.id(), self.rotate(x, m, k)?)),
+        };
+        ensure!(*source == x.id(), "fused U1 projections require the same shared input");
         let kernel = cu::func(&self.device, name, "basal_fused", cu::ptx)?;
         // SAFETY: the kernel initializes every element of this owned BF16 allocation
         // on the owning stream before the resulting tensor becomes visible to Candle.
         let mut output = unsafe { self.device.alloc::<half::bf16>(count)? };
         let mut args = kernel.builder();
-        args.arg(&rotated).arg(&self.codes).arg(&self.scales).arg(&mut output).arg(&m).arg(&n).arg(&k);
-        // SAFETY: checked_count validates both packed allocations against [N,K].
+        args.arg(&*rotated).arg(&self.codes).arg(&self.scales).arg(&mut output).arg(&m).arg(&n).arg(&k);
+        // SAFETY: checked_count validates both packed allocations against [N,K]. The
+        // rotation depends only on the same immutable input, checked by tensor ID.
         // All buffers are aligned CUDA allocations on this device. Each block writes
         // its own rows x 64 tile, masking M/N/K tails. Weights are immutable after
         // upload and sync. Per-call buffers live through enqueue and their use and
