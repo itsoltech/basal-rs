@@ -47,10 +47,14 @@ pub struct CalibrationIdentityError(pub String);
 impl CalibrationProvenance {
     /// The immutable checkpoint behind this manifest is shared by calibration and decision rules.
     pub(crate) fn model_content_id(&self, dir: &Path) -> Result<Option<String>> {
+        Ok(self.model_content_sha256(dir)?.map(|s| s[..16].to_owned()))
+    }
+
+    pub(crate) fn model_content_sha256(&self, dir: &Path) -> Result<Option<String>> {
         if let Some(content) = self.model_content.get() {
             return Ok(content.clone());
         }
-        let content = model_content_id(dir)?;
+        let content = model_content_sha256(dir)?;
         Ok(self.model_content.get_or_init(|| content).clone())
     }
 
@@ -329,6 +333,10 @@ fn unbound_weights(dir: &Path) -> Result<bool> {
 /// Upstream 3.0.5 server.model_content_id and model_weights_id for native checkpoints. Read whole files,
 /// including tokenizer, configuration and sidecars. Metadata alone does not identify a model.
 pub fn model_content_id(dir: &Path) -> Result<Option<String>> {
+    Ok(model_content_sha256(dir)?.map(|s| s[..16].to_owned()))
+}
+
+fn model_content_sha256(dir: &Path) -> Result<Option<String>> {
     use std::io::Read;
     let Some(files) = model_files(dir)? else { return Ok(None) };
     if !files.iter().any(|name| !name.contains('/') && name.ends_with(".safetensors"))
@@ -357,7 +365,7 @@ pub fn model_content_id(dir: &Path) -> Result<Option<String>> {
         );
         digest.update(format!("{name}\t{}\t{:x}\n", before.len(), hash.finalize()));
     }
-    Ok(Some(format!("{:x}", digest.finalize())[..16].to_owned()))
+    Ok(Some(format!("{:x}", digest.finalize())))
 }
 
 /// Published calibration defaults for native checkpoints. Runtime precision is selected by the backend.

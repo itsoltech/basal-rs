@@ -81,6 +81,19 @@ pub fn export<B: Backend>(
     let mut f = std::fs::File::create(out.join("systemone.jsonl"))?;
     for case in read_jsonl(&inputs.join("systemone.jsonl"))? {
         let mut line = json!({"id": case["id"], "source": case["source"], "request": case["request"]});
+        if dialect == basal_core::request::Dialect::Upstream && basal_core::ranking::contains_rank(&case["request"]) {
+            // Ranking is an adaptive sequence of subrequests. It has no single set of raw items.
+            let answer = match engine.decide_as(&case["request"], dialect) {
+                Ok(a) => a,
+                Err(DecideError::Internal(e)) => return Err(e),
+                Err(e) => e.to_upstream_json(),
+            };
+            line["items"] = json!([]);
+            line["answer"] = answer.clone();
+            line["answer_upstream"] = answer;
+            writeln!(f, "{line}")?;
+            continue;
+        }
         let prepared = if dialect == basal_core::request::Dialect::TypeSafe
             && engine.manifest.prompt_format == basal_core::prompt::PromptFormat::One
         {

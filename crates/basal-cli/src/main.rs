@@ -1002,7 +1002,7 @@ fn planned_engine_from_manifest(
     if g.state_store.enabled() {
         let store = &g.state_store;
         let identity = if store.state_cache_dir.is_some() {
-            json!({"engine":env!("CARGO_PKG_VERSION"),"model":manifest.model_content_id()?.context("persistent state requires a model content identity")?,
+            json!({"engine":env!("CARGO_PKG_VERSION"),"model":manifest.model_content_sha256()?.context("persistent state requires a model content identity")?,
                 "plan":plan.identity(),"format":manifest.prompt_format,"layout":manifest.layout,
                 "prefix":!g.no_prefix_cache,"bos":manifest.bos_token}).to_string()
         } else {

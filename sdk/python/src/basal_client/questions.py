@@ -376,10 +376,10 @@ def _selection_options(keys: set[str] | None, *, objective: MultiObjective = "th
         fields["threshold"] = _number(threshold, "threshold", True)
     for name, value in (("min", min), ("max", max)):
         if value is not None:
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0 or (keys is not None and value > len(keys)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"invalid {name}")
             fields[name] = value
-    if min is not None and max is not None and min > max:
+    if objective != "threshold" and min is not None and max is not None and min > max:
         raise ValueError("min exceeds max")
     if exclusive is not None:
         if isinstance(exclusive, str):
@@ -391,6 +391,12 @@ def _selection_options(keys: set[str] | None, *, objective: MultiObjective = "th
         fields["fallback"] = _text(fallback, "fallback")
         if keys is not None and fallback not in keys:
             raise ValueError("unknown fallback")
+    if keys is not None and min is not None:
+        together = keys.difference(exclusive or ())
+        if fallback is not None:
+            together.discard(fallback)
+        if min > len(together):
+            raise ValueError("min exceeds labels selectable together")
     if fallback_threshold is not None:
         if fallback is None:
             raise ValueError("fallback_threshold requires fallback")

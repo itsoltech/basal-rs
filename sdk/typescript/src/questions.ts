@@ -236,10 +236,15 @@ function selectionOptions(options: MultiOptions, keys?: readonly string[]): Ques
   if(!['threshold','exact','iou','f1'].includes(objective))throw new TypeError('invalid objective');
   if(objective!=='threshold')fields.objective=objective;
   if(options.threshold!==undefined){if(objective!=='threshold')throw new TypeError('threshold applies only to objective threshold');fields.threshold=number(options.threshold,'threshold',true);}
-  for(const key of ['min','max'] as const){const v=options[key];if(v!==undefined){if(!Number.isSafeInteger(v)||v<0||(keys&&v>keys.length))throw new TypeError(`invalid ${key}`);fields[key]=v;}}
-  if(options.min!==undefined&&options.max!==undefined&&options.min>options.max)throw new TypeError('min exceeds max');
+  for(const key of ['min','max'] as const){const v=options[key];if(v!==undefined){if(!Number.isSafeInteger(v)||v<0)throw new TypeError(`invalid ${key}`);fields[key]=v;}}
+  if(objective!=='threshold'&&options.min!==undefined&&options.max!==undefined&&options.min>options.max)throw new TypeError('min exceeds max');
   if(options.exclusive!==undefined){if(!Array.isArray(options.exclusive))throw new TypeError('exclusive must be an array');fields.exclusive=options.exclusive.map(k=>{text(k,'exclusive key');if(keys&&!keys.includes(k))throw new TypeError('unknown exclusive key');return k;});}
   if(options.fallback!==undefined){fields.fallback=text(options.fallback,'fallback');if(keys&&!keys.includes(options.fallback))throw new TypeError('unknown fallback');}
+  if(keys && options.min!==undefined){
+    const alone=new Set(options.exclusive);
+    if(options.fallback!==undefined)alone.add(options.fallback);
+    if(options.min>keys.length-alone.size)throw new TypeError('min exceeds labels selectable together');
+  }
   if(options.fallback_threshold!==undefined){if(options.fallback===undefined)throw new TypeError('fallback_threshold requires fallback');fields.fallback_threshold=number(options.fallback_threshold,'fallback_threshold',true);}
   return fields;
 }

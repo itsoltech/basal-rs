@@ -509,6 +509,11 @@ impl ModelManifest {
         self.calibration_provenance.model_content_id(&self.dir)
     }
 
+    /// Full checkpoint identity for on-disk caches. Calibration uses the upstream 16-digit prefix.
+    pub fn model_content_sha256(&self) -> Result<Option<String>> {
+        self.calibration_provenance.model_content_sha256(&self.dir)
+    }
+
     pub fn temperature(&self, t: QType) -> f64 {
         self.temperatures.get(&t).copied().unwrap_or(1.0)
     }
