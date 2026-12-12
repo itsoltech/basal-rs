@@ -112,9 +112,59 @@ pub(crate) fn verify_response(expected: Option<Expected<'_>>, response: &Value) 
     if let Some(expected) = expected {
         return expected.verify(response);
     }
-    // A restart may turn a previously physical name into an alias. Never strip its review metadata.
-    ensure!(response["cascade"]["policy"] != "review", "unexpected review cascade response for a physical model");
+    // A restart may turn a physical name into an alias. Check for partial review metadata
+    // before --value or MCP can drop it, even if a field is null or the summary is missing.
+    let cascade = response.get("cascade");
+    ensure!(
+        cascade.is_none_or(is_upstream_cascade)
+            && response["usage"].get("cascade_calls").is_none()
+            && response["trace"]
+                .as_object()
+                .is_none_or(|traces| traces.values().all(|t| t.get("routing_threshold").is_none())),
+        "unexpected cascade response for a physical model"
+    );
+    if let Some(answers) = response["answers"].as_object() {
+        // Python reports level and model only with multiple thresholds. Its standalone
+        // LLM fallback also names the model. A physical max_error may set abstain.
+        let named_levels = response["cascade"]["below"].is_array();
+        for answer in answers.values() {
+            let has_level = answer.get("level").is_some();
+            let has_model = answer.get("model").is_some();
+            let valid_origin = match answer.get("answered_by") {
+                None => !has_level && !has_model,
+                Some(by) if by == "fallback" => !has_level && response["fallback"].is_object(),
+                Some(by) => {
+                    cascade.is_some()
+                        && (by == "first" || by == "escalated")
+                        && has_level == named_levels
+                        && has_model == named_levels
+                }
+            };
+            ensure!(
+                valid_origin
+                    && answer.get("automated").is_none()
+                    && answer.get("routing_reason").is_none()
+                    && (answer.get("deferred").is_none() || matches!(answer["type"].as_str(), Some("act" | "tool"))),
+                "unexpected cascade answer for a physical model"
+            );
+        }
+    }
     Ok(())
+}
+
+fn valid_threshold(value: &Value) -> bool {
+    value.as_f64().is_some_and(|p| p > 0.0 && p <= 1.0)
+}
+
+// Python 3.0.5 emits exactly these two fields. A single threshold is always a scalar.
+fn is_upstream_cascade(value: &Value) -> bool {
+    let Some(fields) = value.as_object() else { return false };
+    fields.len() == 2
+        && value["escalated"].as_array().is_some_and(|ids| ids.iter().all(Value::is_string))
+        && match &value["below"] {
+            Value::Array(levels) => levels.len() >= 2 && levels.iter().all(valid_threshold),
+            single => valid_threshold(single),
+        }
 }
 
 impl Expected<'_> {
@@ -128,7 +178,6 @@ impl Expected<'_> {
             "response does not match the requested review cascade v1 and signature"
         );
         let below = cascade["below"].as_array().context("missing cascade thresholds")?;
-        let valid_threshold = |v: &Value| v.as_f64().is_some_and(|p| p > 0.0 && p <= 1.0);
         ensure!(
             below.len() as u64 + 1 == self.policy.levels
                 && below.iter().all(valid_threshold)
@@ -143,6 +192,7 @@ impl Expected<'_> {
             (1..=self.policy.levels).contains(&calls)
                 && usage["input_tokens"].is_u64()
                 && usage["output_tokens"].is_u64()
+                && usage.get("truncated").is_none()
                 && usage.get("skipped").is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
             "invalid cascade usage"
         );
@@ -168,17 +218,18 @@ impl Expected<'_> {
                 ensure!(
                     self.per_question
                         && trace.is_none_or(|t| t["action"] == "error")
-                        && answer["error"].is_string()
-                        && answer["code"].is_string()
+                        && answer["error"].as_str().is_some_and(|s| !s.is_empty())
+                        && answer["code"] == "INVALID_REQUEST"
+                        && answer.get("decision_rules_code").is_none_or(Value::is_string)
                         && errors.next().and_then(Value::as_str) == Some(id.as_str())
-                        && ["automated", "abstain", "level", "model", "answered_by", "type"]
-                            .iter()
-                            .all(|k| answer.get(*k).is_none()),
+                        && answer.as_object().is_some_and(|fields| fields
+                            .keys()
+                            .all(|k| matches!(k.as_str(), "error" | "code" | "decision_rules_code" | "detail"))),
                     "invalid cascade question error"
                 );
                 continue;
             }
-            let (confidence, _) = check_answer(question, answer, trace)?;
+            let (confidence, refused) = check_answer(question, answer, trace)?;
             let level = answer["level"].as_u64().context("missing cascade answer level")?;
             let source = if level == 1 { "first" } else { "escalated" };
             ensure!(
@@ -188,8 +239,12 @@ impl Expected<'_> {
                     && (level == 1 || escalated.next().and_then(Value::as_str) == Some(id.as_str())),
                 "inconsistent cascade answer provenance"
             );
-            let abstain = answer["abstain"].as_bool().context("missing cascade abstain flag")?;
-            ensure!(answer["automated"].as_bool() == Some(!abstain), "inconsistent cascade automation flags");
+            ensure!(
+                answer["abstain"] == refused
+                    && answer["automated"] == !refused
+                    && answer.get("review").is_none_or(|v| !refused && v == true),
+                "inconsistent cascade automation flags"
+            );
             // Only the last configured level uses the review threshold, even if the cascade stopped early.
             let threshold = below
                 .get((level - 1) as usize)
@@ -197,14 +252,14 @@ impl Expected<'_> {
                 .as_f64()
                 .context("invalid cascade threshold")?;
             if let Some(trace) = trace {
-                let action = if abstain { "abstain" } else { "answer" };
+                let action = if refused { "abstain" } else { "answer" };
                 ensure!(
                     trace["action"] == action
                         && trace.get("routing_threshold").is_none_or(|v| v.as_f64() == Some(threshold)),
                     "inconsistent cascade trace"
                 );
             }
-            if abstain {
+            if refused {
                 ensure!(
                     level == self.policy.levels
                         && human.next().and_then(Value::as_str) == Some(id.as_str())
