@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::decision::{calibrate32, softmax32};
 use crate::execution::StopToken;
 use crate::manifest::ModelManifest;
-use crate::pack::pack;
+use crate::pack::pack_slices;
 use crate::prompt::{python_trim, render_model_with_layout, ChatStyle, OptionOrders, PromptLayout, PREFILL};
 use crate::request::{DecideError, Ext, FieldError, Item, QType};
 use crate::{tokenize::BasalTokenizer, Backend};
@@ -230,7 +230,7 @@ impl<B: Backend> Thinking<B> {
 
     pub(crate) fn readout(&mut self, ids: &[u32], codes: Vec<u32>) -> Result<Vec<f32>> {
         ensure!(!ids.is_empty() && ids.len() <= self.caps.settings.max_len, "thinking context exceeded");
-        let packed = pack(&[ids.to_vec()]);
+        let packed = pack_slices(&[ids]);
         let codes = [codes];
         let mut result = self.backend.letter_logits(&[&packed], &[&codes])?;
         ensure!(

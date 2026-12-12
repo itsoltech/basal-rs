@@ -21,7 +21,7 @@ use serde_json::Value;
 use crate::engine::{prepare_protocol, Prepared, QuestionPlan, RequestPlan};
 use crate::execution::{Interrupted, StopToken};
 use crate::manifest::ModelManifest;
-use crate::pack::{pack, TrieSize};
+use crate::pack::{pack_slices, TrieSize};
 use crate::prompt::{render_model_with_layout, ChatStyle, OptionOrders, PromptFormat, PromptLayout};
 use crate::request::{check_capability_with_limit, DecideError, Item};
 use crate::tokenize::BasalTokenizer;
@@ -521,7 +521,7 @@ impl<'a> PlanContext<'a> {
                 Some(b) => Some(b.reserve(PlanStage::Packed, packed_bound(&p.orders))?),
                 None => None,
             };
-            p.packed = pack(&p.orders.iter().map(|o| o.input_ids.clone()).collect::<Vec<_>>());
+            p.packed = pack_slices(&p.prompts());
             if let Some(r) = packed_reservation {
                 r.retain();
             }
@@ -1848,14 +1848,15 @@ impl TrieSize {
 
 pub fn plan_cost(plan: &RequestPlan) -> PlanCost {
     let orders = plan.prepared.iter().flat_map(|p| &p.orders);
+    let prompt_tokens = orders.clone().map(|o| o.input_ids.len()).sum();
     PlanCost {
         thinking_tokens: crate::thinking::active_caps(plan).map_or(0, |c| {
             (crate::thinking::eligible_direct(plan).count() as u64)
                 .saturating_mul(c.settings.tokens as u64 + 1)
                 .saturating_mul(c.settings.max_len as u64)
         }),
-        packed_tokens: TrieSize::default().plan_growth(plan),
-        prompt_tokens: orders.clone().map(|o| o.input_ids.len()).sum(),
+        packed_tokens: if plan.isolated_prompts { prompt_tokens } else { TrieSize::default().plan_growth(plan) },
+        prompt_tokens,
         longest_prompt: orders.clone().map(|o| o.input_ids.len()).max().unwrap_or(0),
         readouts: orders.clone().count(),
         letters: orders.map(|o| o.letter_ids.len()).sum(),
@@ -1877,7 +1878,7 @@ pub fn plan_cost(plan: &RequestPlan) -> PlanCost {
 
 /// Host bytes the execution of `plan` may add on top of [`retained_bound`], or `None` when the backend reports no
 /// host staging bound (background then stays disabled for it). Covers the clones `Engine::run_decision_plans` and
-/// `Engine::run` make of prepared questions and packed rows (tree rows clone them again), letter id lists, logits
+/// `Engine::run` make of prepared questions and packed rows, letter id lists, logits
 /// and item results, the adaptive reversed order, later grouped rounds, `plan_response`, the continuation body and
 /// plan of native tasks (from `input_bytes` and `result_bound`) and the backend's host staging.
 pub fn exec_bound(
@@ -1896,8 +1897,8 @@ pub fn exec_bound(
     };
     let cost = plan_cost(plan);
     let prepared: u64 = plan.prepared.iter().map(prepared_bytes).sum();
-    // run_decision_plans clones every prepared question; Tree batching clones them again for tree rows and packs
-    // rows of at most all tokens; adaptive orders re-prepare at most every question once more.
+    // Keep the conservative allowance for preparation, tree packing and adaptive re-preparation,
+    // even though tree packing now borrows the input ids.
     let clones = prepared.saturating_mul(3);
     let rows = (cost.prompt_tokens as u64).saturating_mul(16).saturating_mul(2);
     let letters = (cost.letters as u64).saturating_mul(4 + 4 + 8 * 3);

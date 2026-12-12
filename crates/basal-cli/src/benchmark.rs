@@ -617,7 +617,7 @@ fn execute(
         Some(name) => name.to_string_lossy().into_owned(),
         None => format!("sha256:{}", t.digest()),
     });
-    report["settings"] = json!({"dtype": g.dtype, "inference_mode": g.inference_mode, "quantization": quantization.as_str(), "kernels": g.kernels, "readout": g.readout, "prefix_cache": !g.no_prefix_cache && engine.manifest.two_way.is_none(),
+    report["settings"] = json!({"dtype": g.dtype, "inference_mode": g.inference_mode, "quantization": quantization.as_str(), "kernels": g.kernels, "readout": g.readout, "prefix_cache": g.prefix_cache_enabled(&engine),
         "state_cache_mb": g.state_cache_mb, "gemm_table": gemm_table, "tree_max_tokens": g.tree_max_tokens,
         "max_batch_tokens": options.max_batch_tokens, "max_inflight": options.max_inflight,
         "max_large_inflight": options.max_large_inflight, "schedule": format!("{:?}", options.schedule),

@@ -81,7 +81,11 @@ pub const MAX_TREE_DEPTH: usize = 8;
 /// state for all questions about it, also across requests in one row; a question's text for its option orders);
 /// identical prompts end in the same block and share one readout. Positions are each token's index in its own prompt.
 pub fn pack_tree(questions: &[Vec<Vec<u32>>]) -> Packed {
-    let all: Vec<&[u32]> = questions.iter().flatten().map(Vec::as_slice).collect();
+    pack_slices(&questions.iter().flatten().map(Vec::as_slice).collect::<Vec<_>>())
+}
+
+/// The order of the flattened prompts determines the order of the readout columns.
+pub(crate) fn pack_slices(all: &[&[u32]]) -> Packed {
     let mut out = Packed {
         ids: Vec::new(),
         pos: Vec::new(),
@@ -102,7 +106,7 @@ pub fn pack_tree(questions: &[Vec<Vec<u32>>]) -> Packed {
         return out;
     }
     let members: Vec<usize> = (0..all.len()).collect();
-    trie(&all, &members, 0, -1, 0, &mut out);
+    trie(all, &members, 0, -1, 0, &mut out);
     out.prefix_len = out.node.iter().take_while(|&&b| b == 0).count();
     out
 }
@@ -193,7 +197,7 @@ impl TrieSize {
 
 /// One question (upstream `_pack`).
 pub fn pack(toks: &[Vec<u32>]) -> Packed {
-    pack_tree(&[toks.to_vec()])
+    pack_slices(&toks.iter().map(Vec::as_slice).collect::<Vec<_>>())
 }
 
 /// Exact upstream `_pack` for trained exits: separate roots by first token, no fused-attention depth cap.

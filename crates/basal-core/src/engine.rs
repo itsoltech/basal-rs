@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use crate::decision::{self, answer, calibrate, canonical_average, softmax};
 use crate::execution::{BackgroundSupport, ExecutionError, StopToken, WorkClass};
 use crate::manifest::{ModelManifest, TwoWay};
-use crate::pack::{chunks, chunks_with_budget, pack, pack_tree, two_way_rows, Packed, TrieSize};
+use crate::pack::{chunks, chunks_with_budget, pack_slices, two_way_rows, Packed, TrieSize};
 use crate::planner::{
     BackendCaps, HostStaging, PlanBudget, PlanCaps, PlanContext, PlanError, PlanOptions, PlanStage, PlannerLoadError,
     RequestPlanner, TOKENIZER_BYTES_PER_BYTE,
@@ -34,7 +34,7 @@ pub trait Backend {
     /// [`Backend::end_generation`]. Forks must start without a session. Default: recompute the full prefix.
     fn generation_logits(&mut self, prefix: &[u32], codes: &[u32]) -> Result<Vec<f32>> {
         ensure!(!prefix.is_empty() && !codes.is_empty(), "empty generation prefix/readout");
-        let row = crate::pack::pack(&[prefix.to_vec()]);
+        let row = pack_slices(&[prefix]);
         let codes = [codes.to_vec()];
         let mut out = self.letter_logits(&[&row], &[&codes])?;
         ensure!(out.len() == 1 && out[0].len() == 1, "generation readout shape mismatch");
@@ -1122,7 +1122,7 @@ impl<B: Backend> Engine<B> {
                             context_errors[pi].push(error);
                             break;
                         }
-                        redo.packed = pack(&redo.orders.iter().map(|o| o.input_ids.clone()).collect::<Vec<_>>());
+                        redo.packed = pack_slices(&redo.prompts());
                         if self.mark_state && self.manifest.two_way.is_none() {
                             redo.state_len = self.state_len(&redo)?;
                             redo.packed.state_len = redo.state_len.min(redo.packed.prefix_len);
@@ -1519,9 +1519,8 @@ impl<B: Backend> Engine<B> {
 /// its own row; [`TrieSize`] ignores the trie depth limit).
 fn tree_rows(prepared: &[Prepared], max_tokens: usize) -> Vec<(Vec<usize>, Packed)> {
     let row = |idx: &[usize]| -> Packed {
-        let toks: Vec<Vec<Vec<u32>>> =
-            idx.iter().map(|&i| prepared[i].orders.iter().map(|o| o.input_ids.clone()).collect()).collect();
-        let mut p = pack_tree(&toks);
+        let prompts: Vec<_> = idx.iter().flat_map(|&i| &prepared[i].orders).map(|o| o.input_ids.as_slice()).collect();
+        let mut p = pack_slices(&prompts);
         p.state_len = idx.iter().map(|&i| prepared[i].state_len).min().unwrap_or(0).min(p.prefix_len);
         p
     };
@@ -1688,7 +1687,7 @@ pub(crate) fn prepare_protocol(
         }
         None => None,
     };
-    let packed = pack(&orders.iter().map(|o| o.input_ids.clone()).collect::<Vec<_>>());
+    let packed = pack_slices(&orders.iter().map(|o| o.input_ids.as_slice()).collect::<Vec<_>>());
     if let Some(r) = packed_reservation {
         r.retain();
     }

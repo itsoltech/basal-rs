@@ -204,6 +204,10 @@ struct GpuArgs {
 }
 
 impl GpuArgs {
+    fn prefix_cache_enabled(&self, engine: &Engine<GpuBackend>) -> bool {
+        !self.no_prefix_cache && engine.manifest.two_way.is_none() && engine.backend.supports_prefix_cache()
+    }
+
     /// The GPU ordinal (`--device`, default 0).
     fn device(&self) -> usize {
         self.device.unwrap_or(0)
@@ -956,7 +960,7 @@ fn planned_engine_from_manifest(
     engine.set_context_overflow(g.model_options.overflow()?);
     engine.mark_state = g.state_cache_mb > 0;
     engine.tree_max_tokens = g.tree_max_tokens;
-    if engine.manifest.two_way.is_none() && !g.no_prefix_cache && engine.backend.supports_prefix_cache() {
+    if g.prefix_cache_enabled(&engine) {
         let lens = engine.warm_static_prefixes()?;
         crate::note!("template prefixes precomputed ({lens:?} tokens)");
     }
@@ -1086,7 +1090,7 @@ fn run() -> Result<()> {
         Cmd::Export { m, g, inputs, out, batching, upstream } => {
             let mut engine = gpu_engine(&m, &g)?;
             let load_s = engine.backend.load_s();
-            let mut run = json!({"dtype": g.dtype, "inference_mode": g.inference_mode, "quantization": g.quantization(&m.model)?.as_str(), "readout": g.readout, "kernels": g.kernels, "prefix_cache": !g.no_prefix_cache && engine.manifest.two_way.is_none() && engine.backend.supports_prefix_cache(), "load_s": load_s});
+            let mut run = json!({"dtype": g.dtype, "inference_mode": g.inference_mode, "quantization": g.quantization(&m.model)?.as_str(), "readout": g.readout, "kernels": g.kernels, "prefix_cache": g.prefix_cache_enabled(&engine), "load_s": load_s});
             if let Some(n) = g.model_options.gemma_host_layers {
                 run["gemma_host_layers"] = json!(n);
             }

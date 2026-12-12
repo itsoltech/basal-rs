@@ -1,6 +1,7 @@
 //! Gemma 4 / Gemma 4 Unified typed readout, ported from Transformers 5.17.0 (Apache-2.0).
 //! Separate prompts and bounded query tiles avoid relying on Llama trie kernels or a batch-dependent mask.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -867,7 +868,7 @@ impl GemmaBackend {
                     query_start: offset + start,
                     key_start: kv.start,
                     window: if c.sliding { self.cfg.sliding_window } else { 0 },
-                    use_groups: c.sliding && mask.has_image_groups && !mask.groups.is_empty(),
+                    use_groups: c.sliding && mask.has_image_groups,
                 },
             )?);
         }
@@ -1041,7 +1042,7 @@ impl GemmaBackend {
                 .to_dtype(dt)?
                 .reshape((batch, n, self.cfg.hidden))?;
             x = (x * rounded((self.cfg.hidden as f64).sqrt(), dt))?;
-            let mut ple_ids = std::borrow::Cow::Borrowed(ids);
+            let mut ple_ids = Cow::Borrowed(ids);
             if let Some(media) = media {
                 let mut parts = Vec::new();
                 let mut cursor = 0;
@@ -1077,12 +1078,11 @@ impl GemmaBackend {
             let ple = if let (Some(embed), Some(proj), Some(w)) =
                 (&self.weights.get().ple_embed, &self.weights.get().ple_projection, &self.weights.get().ple_norm)
             {
-                let ple_indices =
-                    if matches!(ple_ids, std::borrow::Cow::Borrowed(_)) && embed.device().same_device(&self.dev) {
-                        indices
-                    } else {
-                        Tensor::from_slice(ple_ids.as_ref(), ids.len(), embed.device())?
-                    };
+                let ple_indices = if matches!(ple_ids, Cow::Borrowed(_)) && embed.device().same_device(&self.dev) {
+                    indices
+                } else {
+                    Tensor::from_slice(ple_ids.as_ref(), ids.len(), embed.device())?
+                };
                 let identity = (embed.index_select(&ple_indices, 0)?.to_device(&self.dev)?.to_dtype(dt)?
                     * rounded((self.cfg.per_layer_input as f64).sqrt(), dt))?
                 .reshape((batch, n, self.cfg.layers.len(), self.cfg.per_layer_input))?;
@@ -1155,7 +1155,9 @@ impl GemmaBackend {
     ) -> Result<Tensor> {
         let media = prompt.media;
         #[cfg(feature = "cuda")]
-        let device_groups = if let Some(m) = media.filter(|m| m.groups.iter().any(Option::is_some)) {
+        let image_groups = media.filter(|m| m.groups.iter().any(Option::is_some));
+        #[cfg(feature = "cuda")]
+        let device_groups = if let Some(m) = image_groups {
             let groups = m
                 .groups
                 .iter()
@@ -1176,7 +1178,7 @@ impl GemmaBackend {
             #[cfg(feature = "cuda")]
             device_groups: &device_groups,
             #[cfg(feature = "cuda")]
-            has_image_groups: media.is_some_and(|m| m.groups.iter().any(Option::is_some)),
+            has_image_groups: image_groups.is_some(),
         };
         let mut rotations = Vec::new();
         // A model without cross-layer KV sharing needs no completed layer's KV in this
@@ -1367,8 +1369,11 @@ impl GemmaBackend {
             || ((self.optimized || self.two_way.is_some()) && self.cfg.layers.iter().all(|c| !c.shared_kv))
     }
 
-    /// Reconstruct one prompt from a row whose dimensions, nodes and parents were validated by `letter_logits`.
-    fn prompt_ids(row: &Packed, last: usize) -> Result<Vec<u32>> {
+    /// Two-way rows have already been validated as complete prompts. Only causal rows need reconstruction.
+    fn prompt_ids(row: &Packed, last: usize) -> Result<Cow<'_, [u32]>> {
+        if row.two_way {
+            return Ok(Cow::Borrowed(&row.ids));
+        }
         ensure!(last < row.ids.len(), "invalid Gemma readout position");
         let node = row.node[last];
         let mut ids = Vec::new();
@@ -1378,7 +1383,7 @@ impl GemmaBackend {
                 ids.push(row.ids[i]);
             }
         }
-        Ok(ids)
+        Ok(Cow::Owned(ids))
     }
 
     fn read_batch(
@@ -1447,6 +1452,8 @@ impl GemmaBackend {
         let mut out: Vec<Vec<Vec<f32>>> = letters.iter().map(|row| vec![Vec::new(); row.len()]).collect();
         let mut jobs = Vec::new();
         let mut singles = std::collections::BTreeMap::<usize, Vec<(usize, usize)>>::new();
+        // The two-way padding mask belongs to the first device and cannot follow a layer split.
+        let batch_two_way = self.optimized && self.following.is_empty();
         for (row_index, (row, codes)) in rows.iter().zip(letters).enumerate() {
             ensure!(
                 row.ids.len() == row.node.len() && row.ids.len() == row.pos.len() && row.last.len() == codes.len(),
@@ -1471,26 +1478,13 @@ impl GemmaBackend {
                 );
             }
             for (code_index, (&last, codes)) in row.last.iter().zip(*codes).enumerate() {
-                if row.two_way && !self.cfg.text_only && row.ids.len() <= 512 && self.optimized {
-                    jobs.push((
-                        row_index,
-                        code_index,
-                        std::borrow::Cow::Borrowed(row.ids.as_slice()),
-                        codes.as_slice(),
-                    ));
-                    continue;
-                }
-                if row.two_way {
-                    singles.entry(row.ids.len()).or_default().push((row_index, code_index));
-                    continue;
-                }
                 let ids = Self::prompt_ids(row, last)?;
-                if self.cfg.text_only || ids.len() > 512 {
+                if self.cfg.text_only || ids.len() > 512 || (row.two_way && !batch_two_way) {
                     // Keep coordinates into the borrowed packed rows, rather than retaining
                     // one full copy of a potentially large state for every question.
                     singles.entry(ids.len()).or_default().push((row_index, code_index));
                 } else {
-                    jobs.push((row_index, code_index, std::borrow::Cow::Owned(ids), codes.as_slice()));
+                    jobs.push((row_index, code_index, ids, codes.as_slice()));
                 }
             }
         }
@@ -1520,14 +1514,8 @@ impl GemmaBackend {
         for indexes in singles.values() {
             for &(row, code) in indexes {
                 let prompt = rows[row];
-                let owned;
-                let ids = if prompt.two_way {
-                    &prompt.ids
-                } else {
-                    owned = Self::prompt_ids(prompt, prompt.last[code])?;
-                    &owned
-                };
-                out[row][code] = self.read_prompt(ids, &letters[row][code], None, prompt.two_way, gates)?;
+                let ids = Self::prompt_ids(prompt, prompt.last[code])?;
+                out[row][code] = self.read_prompt(&ids, &letters[row][code], None, prompt.two_way, gates)?;
             }
         }
         Ok(out)

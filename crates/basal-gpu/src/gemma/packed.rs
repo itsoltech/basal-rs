@@ -43,7 +43,7 @@ impl Matrix {
         match self {
             Self::Dense(weight) => Ok(weight.clone()),
             #[cfg(feature = "cuda")]
-            Self::U1 { weights, .. } => weights.unpack(self.dims2()?),
+            Self::U1 { shape, weights } => weights.unpack(*shape),
         }
     }
 }

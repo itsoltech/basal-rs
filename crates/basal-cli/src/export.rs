@@ -104,7 +104,7 @@ pub fn export<B: Backend>(
                                "p_avg": r.p_avg, "temperature": r.temperature, "p_cal": r.p_cal})
                     })
                     .collect();
-                line["items"] = json!(items);
+                line["items"] = Value::Array(items);
                 // The served answer: questions of the request in one shared-prefix row (Engine::request_batching).
                 // Its distributions are compared with the per-question forwards above.
                 let answer = match engine.decide_as(&case["request"], dialect) {

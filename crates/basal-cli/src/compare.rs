@@ -33,6 +33,10 @@ pub fn known_deviation(case: &str, item: &str) -> Option<&'static str> {
     }
 }
 
+fn orders(item: &Value) -> &[Value] {
+    item["orders"].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
 #[derive(Default)]
 struct TokenCheck {
     orders: usize,
@@ -48,12 +52,11 @@ impl TokenCheck {
     /// Compare order inputs, optional two-way masks and packing metadata.
     fn compare(&mut self, tag: &str, a: &Value, b: &Value, deviation: Option<&str>) -> bool {
         let mut diffs = Vec::new();
-        let (ao, bo) =
-            (a["orders"].as_array().cloned().unwrap_or_default(), b["orders"].as_array().cloned().unwrap_or_default());
+        let (ao, bo) = (orders(a), orders(b));
         if ao.len() != bo.len() {
             diffs.push(format!("orders {} vs {}", ao.len(), bo.len()));
         }
-        for (k, (x, y)) in ao.iter().zip(&bo).enumerate() {
+        for (k, (x, y)) in ao.iter().zip(bo).enumerate() {
             self.orders += 1;
             // Older reference exports have no mask metadata.
             if x.get("two_way").is_some() && (!x["two_way"].is_boolean() || x["two_way"] != y["two_way"]) {
@@ -162,7 +165,7 @@ struct Numeric {
 impl Numeric {
     fn add(&mut self, tag: &str, a: &Value, b: &Value) {
         self.items += 1;
-        for (x, y) in a["orders"].as_array().into_iter().flatten().zip(b["orders"].as_array().into_iter().flatten()) {
+        for (x, y) in orders(a).iter().zip(orders(b)) {
             self.logit.extend(f64s(&x["letter_logits"]).iter().zip(f64s(&y["letter_logits"])).map(|(p, q)| q - p));
             self.order_prob.extend(f64s(&x["probs"]).iter().zip(f64s(&y["probs"])).map(|(p, q)| q - p));
         }
