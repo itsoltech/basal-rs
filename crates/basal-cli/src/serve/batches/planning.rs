@@ -316,7 +316,7 @@ fn plan_line(job: &PlanJob, limits: &PlanLimits) -> Result<PlannedRecord, PlanFa
     let body_bound = planner::result_bound(&profile.name, &plan);
     let result_bound = result_line_bound(&record.custom_id, body_bound);
     let line_len = job.line.len() as u64;
-    let exec = planner::exec_bound(&plan, line_len, result_bound, Some(staging));
+    let exec = planner::exec_bound(&plan, result_bound, Some(staging));
     let host_bound = planner::host_bound(planner::retained_bound(&plan), exec)
         .ok_or_else(|| PlanFailure::Unavailable(format!("{}: no host staging bound", profile.name)))?
         .saturating_add(line_len);

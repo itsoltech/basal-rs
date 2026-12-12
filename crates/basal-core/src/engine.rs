@@ -785,14 +785,6 @@ impl<B: Backend> Engine<B> {
         self.with_planner(|p| p.plan_request_as(body, dialect)).map_err(PlanError::into_decide)
     }
 
-    fn plan_decision_request_as(
-        &self,
-        body: &Value,
-        dialect: crate::request::Dialect,
-    ) -> Result<RequestPlan, DecideError> {
-        self.with_planner(|p| p.plan_decision_request_as(body, dialect)).map_err(PlanError::into_decide)
-    }
-
     /// Plan validated items (see [`Engine::plan_request`]).
     pub fn plan_items(&self, items: Vec<Item>) -> Result<RequestPlan> {
         self.with_planner(|p| p.plan_items(items)).map_err(|e| match e.into_decide() {
@@ -923,7 +915,7 @@ impl<B: Backend> Engine<B> {
     /// candidates. Returns the final (calibrated) distribution of every planned question.
     /// Evidence spans of one question (upstream `Evidence.spans`): a separate canonical prompt forward in the
     /// original option order, including when decisions use another layout; empty when no token lies in the state.
-    fn evidence_for(&mut self, item: &Item, limit: Option<usize>) -> Result<Value> {
+    fn evidence_for(&mut self, item: &Item) -> Result<Value> {
         ensure!(self.manifest.two_way.is_none(), "evidence requires a causal decision prompt");
         let Some(inp) =
             crate::evidence::input_format(&self.tok, &self.manifest.bos_token, item, self.manifest.prompt_format)?
@@ -931,7 +923,7 @@ impl<B: Backend> Engine<B> {
             return Ok(Value::Array(vec![]));
         };
         let (ls, le) = self.backend.evidence_scores(&inp.ids, inp.t0, inp.t1)?;
-        Ok(crate::evidence::spans(&ls, &le, &inp, &item.state, limit))
+        Ok(crate::evidence::spans(&ls, &le, &inp, &item.state))
     }
 
     pub fn run_plan(&mut self, plan: &RequestPlan) -> Result<PlanOutput> {
@@ -977,75 +969,6 @@ impl<B: Backend> Engine<B> {
         );
         let mut outputs = self.run_decision_plans(plans)?;
         self.apply_thinking(plans, &mut outputs)?;
-        if !plans.iter().any(|p| p.tasks.is_some()) {
-            return Ok(outputs);
-        }
-        let mut continuations = Vec::new();
-        let mut owners = Vec::new();
-        for (i, plan) in plans.iter().enumerate() {
-            if !outputs[i].context_errors.is_empty() || outputs[i].thinking_error.is_some() {
-                continue;
-            }
-            let Some(mut task) = plan.tasks.clone() else { continue };
-            let raw = plan_response(&self.manifest.name, plan, &outputs[i])?;
-            if let Some(mut body) = task.second_round(&raw, self.manifest.prompt_format.max_options())? {
-                body["model"] = self.manifest.name.clone().into();
-                if let Some(policy) = &plan.early_exit {
-                    body["early_exit"] = policy.clone().into();
-                }
-                if self.thinking.is_some() {
-                    body["think"] = "off".into();
-                }
-                match self.plan_decision_request_as(&body, plan.dialect) {
-                    Ok(next) => {
-                        continuations.push(next);
-                        owners.push((i, task, raw));
-                    }
-                    Err(DecideError::Unsupported(errors))
-                        if errors.iter().any(|e| e.kind == "context_length_exceeded") =>
-                    {
-                        outputs[i].context_errors = errors;
-                    }
-                    Err(error) => outputs[i].task_error = Some(error.to_string()),
-                }
-            } else {
-                let empty = serde_json::Map::new();
-                let thresholds = if plan.media.is_some() { &empty } else { &self.manifest.task_thresholds };
-                outputs[i].task_response = Some(task.finish(raw, None, thresholds)?);
-            }
-        }
-        if !continuations.is_empty() {
-            self.check_stop()?;
-            // These are primitive plans only: extraction has exactly one dependent continuation, on this engine.
-            let refs: Vec<_> = continuations.iter().collect();
-            let second = self.run_decision_plans(&refs)?;
-            for ((next, output), (i, task, mut raw)) in continuations.iter().zip(second).zip(owners) {
-                if !output.context_errors.is_empty() {
-                    outputs[i].context_errors = output.context_errors;
-                    continue;
-                }
-                let next = plan_response(&self.manifest.name, next, &output)?;
-                for key in ["input_tokens", "branches", "second_order_branches"] {
-                    if let Some(n) = next["usage"][key].as_u64() {
-                        let old = raw["usage"][key].as_u64().unwrap_or(0);
-                        raw["usage"][key] = old.saturating_add(n).into();
-                    }
-                }
-                if let Some(n) = next["usage"]["longest_prompt_tokens"].as_u64() {
-                    raw["usage"]["longest_prompt_tokens"] =
-                        n.max(raw["usage"]["longest_prompt_tokens"].as_u64().unwrap_or(0)).into();
-                }
-                // Continuations use the original state too. Report the most extensive actual cut of either round.
-                if next["usage"]["truncated"]["dropped_tokens"].as_u64().unwrap_or(0)
-                    > raw["usage"]["truncated"]["dropped_tokens"].as_u64().unwrap_or(0)
-                {
-                    raw["usage"]["truncated"] = next["usage"]["truncated"].clone();
-                }
-                let empty = serde_json::Map::new();
-                let thresholds = if plans[i].media.is_some() { &empty } else { &self.manifest.task_thresholds };
-                outputs[i].task_response = Some(task.finish(raw, Some(&next), thresholds)?);
-            }
-        }
         Ok(outputs)
     }
 
@@ -1089,7 +1012,7 @@ impl<B: Backend> Engine<B> {
         let request_of = |i| offs.partition_point(|&off| off <= i);
         let mut results = self.run_with_policy(&all, self.request_batching, policy, request_of)?;
         // A dependent prompt may overflow even after the planner's heuristic probe. Refuse its whole plan,
-        // including sibling grouped questions and task continuations, while keeping other requests in the batch.
+        // including sibling grouped questions, while keeping other requests in the batch.
         let mut context_errors = vec![Vec::new(); plans.len()];
         let mut second_tokens = vec![0usize; all.len()];
         if self.manifest.orders == OptionOrders::Auto {
@@ -1300,12 +1223,10 @@ impl<B: Backend> Engine<B> {
                 self.check_stop()?;
             }
             for (item, _) in &finals {
-                evidence.push(if item.evidence { Some(self.evidence_for(item, plan.evidence_limit)?) } else { None });
+                evidence.push(if item.evidence { Some(self.evidence_for(item)?) } else { None });
             }
             outs.push(PlanOutput {
                 context_errors: Vec::new(),
-                task_response: None,
-                task_error: None,
                 asset_media_tokens: None,
                 longest_prompt_tokens,
                 finals,
@@ -1411,8 +1332,6 @@ impl<B: Backend> Engine<B> {
             let n = finals.len();
             Ok(PlanOutput {
                 context_errors: Vec::new(),
-                task_response: None,
-                task_error: None,
                 asset_media_tokens,
                 longest_prompt_tokens,
                 finals,
@@ -1722,10 +1641,8 @@ pub struct PlanOutput {
     think_questions: usize,
     /// Full cause-chain text of a request-local thinking failure, preserved for repeated response building.
     thinking_error: Option<String>,
-    /// Context refusal of this plan only; no partial answers or further task rounds are served.
+    /// Context refusal of this plan only; no partial answers are served.
     context_errors: Vec<crate::request::FieldError>,
-    task_response: Option<Value>,
-    task_error: Option<String>,
     asset_media_tokens: Option<usize>,
     pub finals: Vec<(Item, Vec<f64>)>,
     pub second_order_branches: Option<usize>,
@@ -1763,18 +1680,13 @@ pub struct RequestPlan {
     pub early_exit: Option<String>,
     pub thinking: crate::thinking::ThinkRequest,
     pub(crate) thinking_caps: Option<crate::thinking::ThinkCaps>,
-    pub(crate) tasks: Option<crate::tasks::TaskPlan>,
     pub prepared: Vec<Prepared>,
     pub questions: Vec<QuestionPlan>,
-    /// Characters of the request's own state when facts were appended (evidence spans stay inside it).
-    pub evidence_limit: Option<usize>,
     /// Answer conventions of the endpoint.
     pub dialect: crate::request::Dialect,
     pub calibration_unvalidated: bool,
     pub media: Option<Arc<crate::media::ProcessedMedia>>,
     pub truncated: Option<crate::overflow::Truncation>,
-    /// Conservative retained task-expansion bytes captured before expansion under a bounded budget.
-    pub(crate) task_bytes: u64,
     /// With adaptive option orders: token lengths of the reversed-order prompts an uncertain first-round answer may
     /// run (computed by the context check, which tokenizes both orders anyway); bounds the device shape of that
     /// round ([`crate::planner::DeviceWorkShape`]).
@@ -1782,7 +1694,7 @@ pub struct RequestPlan {
 }
 
 /// `meta.think` of an enabled server's answer: `tokens` of a successful thought, otherwise unused (off, ineligible,
-/// skipped or a task answer).
+/// skipped).
 fn set_think_meta(answer: &mut Value, tokens: Option<u64>) {
     if !answer["meta"].is_object() {
         answer["meta"] = json!({});
@@ -1795,21 +1707,7 @@ pub fn plan_response(model: &str, plan: &RequestPlan, out: &PlanOutput) -> Resul
         return Err(DecideError::Unsupported(out.context_errors.clone()));
     }
     if let Some(error) = &out.thinking_error {
-        // Keep Internal (including native OOM mapping), rather than the task validation-error path.
         return Err(DecideError::Internal(anyhow::anyhow!(error.clone())));
-    }
-    if let Some(error) = &out.task_error {
-        return Err(crate::tasks::invalid(error));
-    }
-    if let Some(response) = &out.task_response {
-        let mut response = response.clone();
-        if plan.thinking.enabled {
-            response["usage"]["think_questions"] = 0.into();
-            for answer in response["answers"].as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
-                set_think_meta(answer, None);
-            }
-        }
-        return Ok(response);
     }
     let mut answers = serde_json::Map::new();
     for (i, ((it, p), ev)) in out.finals.iter().zip(&out.evidence).enumerate() {

@@ -629,15 +629,6 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// upstream `facts.inject` over a JSONL corpus: {"id", "state"} -> {"id", "out"} or {"id", "error"} (diagnostic,
-    /// for tools/reference/facts_parity.py)
-    #[command(hide = true)]
-    Facts {
-        #[arg(long)]
-        input: PathBuf,
-        #[arg(long)]
-        out: PathBuf,
-    },
     /// Single-decision latency and throughput with the basal-bench methodology
     Bench {
         #[command(flatten)]
@@ -1596,27 +1587,6 @@ fn run() -> Result<()> {
                 n["letter_logit_diff"]["max"],
                 n["tv_avg"]["max"]
             );
-        }
-        Cmd::Facts { input, out } => {
-            if out.exists() {
-                bail!("{} exists; choose a new output path", crate::term::P(&out));
-            }
-            let src = std::fs::read_to_string(&input).with_context(|| format!("reading {}", crate::term::P(&input)))?;
-            let (mut lines, mut n) = (String::new(), 0usize);
-            for (i, line) in src.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-                let rec: Value =
-                    serde_json::from_str(line).with_context(|| format!("{}:{}", crate::term::P(&input), i + 1))?;
-                let state = basal_core::pyjson::text(&rec["state"]);
-                let r = match basal_core::facts::try_inject(&state) {
-                    Ok(s) => json!({"id": rec["id"], "out": s}),
-                    Err(e) => json!({"id": rec["id"], "error": e.0}),
-                };
-                lines.push_str(&serde_json::to_string(&r)?);
-                lines.push('\n');
-                n += 1;
-            }
-            std::fs::write(&out, lines)?;
-            eprintln!("facts: {n} states -> {}", out.display());
         }
         Cmd::Bench { m, g, reference, out, lat_n, batching } => {
             let mut engine = gpu_engine(&m, &g)?;

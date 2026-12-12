@@ -66,14 +66,11 @@ impl Assets {
                 "this runtime supports at most 8 distinct images",
             ));
         }
-        if body.get("facts").is_some_and(|v| v != "off" && !v.is_null()) {
-            return Err(unsupported(vec!["body".into(), "facts".into()], "facts are not supported with image assets"));
-        }
         if let Some(questions) = body.get("questions").and_then(Value::as_object) {
             for (name, q) in questions {
                 let kind = q.get("type").and_then(Value::as_str);
                 if !matches!(kind, Some("noul" | "choice" | "score"))
-                    && (kind.and_then(crate::request::QType::parse).is_some() || crate::tasks::is_task(q))
+                    && kind.and_then(crate::request::QType::parse).is_some()
                 {
                     return Err(unsupported(
                         vec!["body".into(), "questions".into(), name.clone().into()],

@@ -259,8 +259,6 @@ impl Serialize for Lang {
 pub struct ParsedRequest {
     pub model: String,
     pub items: Vec<Item>,
-    /// `facts: "auto"`: characters of the request's own state (evidence spans are kept inside it).
-    pub facts_limit: Option<usize>,
 }
 
 fn loc(path: &[&str]) -> Vec<Value> {
@@ -433,23 +431,8 @@ pub fn parse_request_for_format(
             None
         }
     };
-    // basal-1.5 `facts: "auto"`: computed calendar and amount facts appended to the state (upstream facts.inject,
-    // before the language of the questions is detected)
-    let mut state = state;
-    let mut facts_limit = None;
-    match obj.get("facts") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(f)) if f == "off" => {}
-        Some(Value::String(f)) if f == "auto" => {
-            if let Some(s) = &state {
-                facts_limit = Some(s.chars().count());
-                match crate::facts::try_inject(s) {
-                    Ok(x) => state = Some(x),
-                    Err(e) => errs.push(err(&["state"], e.0, "value_error")),
-                }
-            }
-        }
-        Some(_) => errs.push(err(&["facts"], "facts must be \"off\" or \"auto\"", "literal_error")),
+    if obj.contains_key("facts") {
+        errs.push(err(&["facts"], r#"the "facts" option was removed in basal 3.0.5; compute derived values in your application and include them in state"#, "value_error"));
     }
     if let Some(questions) = questions {
         for (name, q) in questions {
@@ -463,9 +446,12 @@ pub fn parse_request_for_format(
     let state = if dialect == Dialect::TypeSafe { Some(state.unwrap_or_default()) } else { state };
     if let (Some(state), Some(questions)) = (state, questions) {
         for (name, q) in questions {
-            let built = match dialect {
-                Dialect::TypeSafe => question(name, q, &state, fmt.max_options(), force_lang),
-                Dialect::Upstream => question_upstream(name, q, &state, fmt.max_options(), force_lang),
+            let built = match q.get("type").and_then(Value::as_str) {
+              Some(t @ ("classify"|"verify"|"compress"|"extract")) => Err(vec![qerr(name,&["type"],format!("question '{name}': experimental task type '{t}' was removed in basal 3.0.5; use choice, noul, score, act, multi, tool, or rank directly"),"value_error")]),
+              _ => match dialect {
+                Dialect::TypeSafe => question(name,q,&state,fmt.max_options(),force_lang),
+                Dialect::Upstream => question_upstream(name,q,&state,fmt.max_options(),force_lang),
+              },
             };
             match built {
                 Ok(mut it) => {
@@ -488,7 +474,7 @@ pub fn parse_request_for_format(
     } else if let Some(u) = usage.into_iter().next() {
         Err(DecideError::Usage(u.input.unwrap_or_default()))
     } else {
-        Ok(ParsedRequest { model, items, facts_limit })
+        Ok(ParsedRequest { model, items })
     }
 }
 
@@ -622,8 +608,7 @@ fn question(
 type Parts = (Vec<String>, Vec<String>, Vec<Value>);
 type Built = Result<Parts, Vec<FieldError>>;
 
-/// Upstream `to_items` for one question: type defaults to choice (an unknown type is read as choice without
-/// calibration), `instructions` is any JSON (null renders as "null"), falsy noul descriptions fall back to Tak/Nie,
+/// Upstream `to_items` for one question: type defaults to choice, `instructions` is any JSON (null renders as "null"), falsy noul descriptions fall back to Tak/Nie,
 /// criteria values may be any JSON, a score legend holds the shown option texts, and every type but multi needs
 /// 2..10 options.
 fn question_upstream(
@@ -636,11 +621,15 @@ fn question_upstream(
     let Some(q) = q.as_object() else {
         return Err(vec![qerr(name, &[], "question must be an object", "model_type")]);
     };
-    let t = q.get("type").and_then(Value::as_str).unwrap_or("choice");
-    let (kind, uncalibrated) = match QType::parse(t) {
-        Some(k) => (k, false),
-        None => (QType::Choice, true),
+    let t = match q.get("type") {
+        None => "choice",
+        Some(Value::String(s)) => s,
+        Some(_) => {
+            return Err(vec![qerr(name, &["type"], format!("question '{name}': type must be a string"), "value_error")])
+        }
     };
+    let kind = QType::parse(t)
+        .ok_or_else(|| vec![qerr(name, &["type"], format!("question '{name}': unknown type '{t}'"), "value_error")])?;
     let instructions = q.get("instructions").map(text).unwrap_or_default();
     let lang = force_lang.unwrap_or_else(|| lang_of(&format!("{state}{instructions}")));
     let hide = match q.get("option_keys") {
@@ -739,7 +728,7 @@ fn question_upstream(
         lang,
         ext,
         evidence: truthy(q.get("evidence")),
-        uncalibrated,
+        uncalibrated: false,
         prompt_format: PromptFormat::One,
     })
 }

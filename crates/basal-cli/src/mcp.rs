@@ -167,20 +167,14 @@ fn tool(many: bool) -> Tool {
             "type": "object", "additionalProperties": {"type":"object"},
             "description": "name -> native HTTP question: type choice|noul|score|multi|act|tool, instructions, criteria, \
              plus type fields (multi: threshold, min, max, objective; act: costs, max_error; tool: tools, extra, rank, \
-             max_error; any: option_keys, evidence). Native tasks classify, verify, compress and extract are also \
-             accepted with their native HTTP fields."
+             max_error; any: option_keys, evidence). Rank accepts candidates and optional screening settings."
         }));
-        properties.insert(
-            "facts".into(),
-            json!({
-                "enum": ["off", "auto", null], "default": null,
-                "description": "auto: append computed calendar and money facts to a Polish state."
-            }),
-        );
+        properties.insert("trace".into(), json!({"type":"boolean"}));
+        properties.insert("errors".into(), json!({"enum":["request","per_question"]}));
         (
             "decide_many",
-            "Answer several typed questions about one state, including all native HTTP question types \
-         and tasks, cost-aware actions with deferral, and next-tool selection. Returns the full native response: \
+            "Answer several typed questions about one state, all native HTTP question types, \
+         including cost-aware actions with deferral, and next-tool selection. Returns the full native response: \
          answers, model and usage.",
             vec!["state", "questions"],
         )
@@ -260,9 +254,10 @@ fn native_body(name: &str, mut args: Map<String, Value>) -> Result<Value> {
             "questions must map names to native question objects"
         );
         body.insert("questions".into(), questions);
-        if let Some(facts) = args.remove("facts").filter(|v| !v.is_null()) {
-            anyhow::ensure!(matches!(facts.as_str(), Some("off" | "auto")), "facts must be off, auto or null");
-            body.insert("facts".into(), facts);
+        for field in ["trace", "errors"] {
+            if let Some(value) = args.remove(field) {
+                body.insert(field.into(), value);
+            }
         }
     } else {
         let question = args.remove("question").context("question is required")?;

@@ -615,11 +615,7 @@ impl<'a> PlanContext<'a> {
     /// [`PlanContext::plan_request`] for an endpoint dialect (upstream: no model check, 2..10 options only).
     pub fn plan_request_as(&self, body: &Value, dialect: crate::request::Dialect) -> Result<RequestPlan, PlanError> {
         self.check_stop()?;
-        // Before task expansion: enabled defaults and explicit active modes refuse tasks without a forward.
-        crate::thinking::ThinkRequest::parse(body, self.caps.thinking())?;
-        crate::early_exit::request_policy(body, self.caps.early_exit(), dialect)?;
-        // Parsing and task expansion clone state, options and JSON before token preparation. Include the retained
-        // task text/character indexes and transient expansion copies, not only the final rendered prompts.
+        // Account for copies of state and options made before rendering.
         let items_bound = if self.budget.is_bounded() && self.truncates() {
             (crate::request::prepared_input_bytes(body)? as u64).saturating_mul(16).saturating_add(65536)
         } else {
@@ -628,21 +624,8 @@ impl<'a> PlanContext<'a> {
         let items = self.budget.reserve(PlanStage::Items, items_bound)?;
         if dialect == crate::request::Dialect::TypeSafe {
             crate::systemone::check_features(body)?;
-            // Asset questions are restricted to the TypeSafe primitives before native task expansion.
-            if body.get("assets").is_some() {
-                let plan = self.plan_decision_request_as(body, dialect)?;
-                items.retain();
-                return Ok(plan);
-            }
         }
-        let plan = if let Some(expansion) = crate::tasks::expand(body, self.manifest.prompt_format.max_options())? {
-            let mut plan = self.plan_decision_request_as(&expansion.request, dialect)?;
-            plan.tasks = Some(expansion.plan);
-            plan.task_bytes = items_bound;
-            plan
-        } else {
-            self.plan_decision_request_as(body, dialect)?
-        };
+        let plan = self.plan_decision_request_as(body, dialect)?;
         items.retain();
         Ok(plan)
     }
@@ -851,7 +834,6 @@ impl<'a> PlanContext<'a> {
             }
             plan.auto_reverse = lengths.reverse;
         }
-        plan.evidence_limit = req.facts_limit;
         plan.dialect = dialect;
         plan.thinking = thinking;
         plan.early_exit = early_exit;
@@ -965,8 +947,7 @@ impl<'a> PlanContext<'a> {
         Ok(ContextLengths { reverse, longest: request_longest, errors: errs })
     }
 
-    /// Only state text is replaced. Parsed items keep their original language, question/options, facts metadata
-    /// and task-generated candidate labels. Retokenization has at most two CPU attempts, without GPU calls.
+    /// Replacing the state preserves the original language, questions and options.
     fn plan_with_overflow(
         &self,
         items: Vec<Item>,
@@ -1105,16 +1086,13 @@ impl<'a> PlanContext<'a> {
             early_exit: self.caps.early_exit().map(|c| c.default_policy().to_owned()),
             thinking: crate::thinking::ThinkRequest::default(),
             thinking_caps: None,
-            tasks: None,
             prepared: Vec::new(),
             questions: Vec::new(),
-            evidence_limit: None,
             dialect: Default::default(),
             calibration_unvalidated: self.manifest.calibration_unvalidated.is_some(),
             media,
             auto_reverse: None,
             truncated: None,
-            task_bytes: 0,
         };
         let budget = self.bounded();
         for mut it in items {
@@ -1321,13 +1299,10 @@ fn json_bound(v: &Value) -> u64 {
 const NUMBER: u64 = 32;
 
 /// Upper bound of the native (`plan_response`) JSON of `plan` for `model`, at most [`MAX_RESULT_BYTES`]. Plain
-/// choice, noul and score answers (also grouped large choices) are bounded from the plan shape; tasks, `multi`,
+/// choice, noul and score answers (also grouped large choices) are bounded from the plan shape; `multi`,
 /// `act`, `tool` and evidence answers have no verified estimate and get [`MAX_RESULT_BYTES`]. The record envelope of
 /// a batch line (custom_id, ids, status) is added by the caller.
 pub fn result_bound(model: &str, plan: &RequestPlan) -> u64 {
-    if plan.tasks.is_some() {
-        return MAX_RESULT_BYTES;
-    }
     let mut bytes = 512u64.saturating_add(escaped(model));
     if let Some(caps) = crate::thinking::active_caps(plan) {
         // p1 distribution/confidence, metadata and optional JSON-escaped decoded notes, retained beside p2.
@@ -1429,8 +1404,7 @@ fn media_bytes(m: &crate::media::ProcessedMedia) -> u64 {
 }
 
 /// Host bytes a built plan holds until it is answered: its prepared questions, question plans and media features
-/// (counted once: the plan holds them in an `Arc`), measured from buffer capacities, plus a fixed allowance for the
-/// task plan of native tasks.
+/// (held once through an Arc), measured from buffer capacities.
 pub fn retained_bound(plan: &RequestPlan) -> u64 {
     let prepared: u64 = plan.prepared.iter().map(prepared_bytes).sum();
     let questions: u64 = plan
@@ -1447,11 +1421,9 @@ pub fn retained_bound(plan: &RequestPlan) -> u64 {
             }
         })
         .sum();
-    let tasks = if plan.tasks.is_some() { plan.task_bytes.max(1 << 20) } else { 0 };
     prepared
         .saturating_add(questions)
         .saturating_add(plan.media.as_deref().map_or(0, media_bytes))
-        .saturating_add(tasks)
         .saturating_add(std::mem::size_of::<RequestPlan>() as u64)
 }
 
@@ -1565,7 +1537,7 @@ pub struct EvidenceShape {
 /// - Single prompts (Gemma runs every option-order prompt by itself or in buckets of short prompts):
 ///   `longest_prompt` bounds any executed prompt.
 /// - Adaptive option orders: the reversed prompts measured by the context check.
-/// - Rounds planned at run time (grouped large choices after the first round, native task continuations) are not
+/// - Rounds planned at run time (grouped large choices after the first round) are not
 ///   known in advance: their bound is `worst_case_rounds`, derived from the engine limits and `max_positions`
 ///   (a question has at most two option orders of at most `max_positions` tokens).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1604,8 +1576,7 @@ impl DeviceWorkShape {
         let mut media = Vec::new();
         let mut later_rounds = false;
         for plan in plans {
-            later_rounds |=
-                plan.tasks.is_some() || plan.questions.iter().any(|q| matches!(q, QuestionPlan::Groups { .. }));
+            later_rounds |= plan.questions.iter().any(|q| matches!(q, QuestionPlan::Groups { .. }));
             let mut plan_longest = 0u64;
             for p in &plan.prepared {
                 let question: u64 = p.orders.iter().map(|o| as_u64(o.input_ids.len())).sum();
@@ -1696,10 +1667,6 @@ impl DeviceWorkShape {
             short_prompts = true;
             for m in &mut media {
                 m.longest_prompt = m.longest_prompt.max(positions);
-            }
-            if !isolated && plans.iter().any(|p| p.tasks.is_some()) {
-                // a continuation may ask for evidence of a prompt up to the position limit
-                evidence = Some(EvidenceShape { tokens: positions, readouts: positions });
             }
         }
         if isolated {
@@ -1816,7 +1783,7 @@ pub struct PlanCost {
     pub questions: usize,
     pub media: bool,
     pub media_values: usize,
-    /// The plan has a dependent continuation round (native tasks) or later grouped rounds.
+    /// The plan has later grouped rounds.
     pub multi_round: bool,
 }
 
@@ -1872,21 +1839,15 @@ pub fn plan_cost(plan: &RequestPlan) -> PlanCost {
                 })
                 .sum()
         }),
-        multi_round: plan.tasks.is_some() || plan.questions.iter().any(|q| matches!(q, QuestionPlan::Groups { .. })),
+        multi_round: plan.questions.iter().any(|q| matches!(q, QuestionPlan::Groups { .. })),
     }
 }
 
 /// Host bytes the execution of `plan` may add on top of [`retained_bound`], or `None` when the backend reports no
 /// host staging bound (background then stays disabled for it). Covers the clones `Engine::run_decision_plans` and
 /// `Engine::run` make of prepared questions and packed rows, letter id lists, logits
-/// and item results, the adaptive reversed order, later grouped rounds, `plan_response`, the continuation body and
-/// plan of native tasks (from `input_bytes` and `result_bound`) and the backend's host staging.
-pub fn exec_bound(
-    plan: &RequestPlan,
-    input_bytes: u64,
-    result_bound: u64,
-    staging: Option<&HostStaging>,
-) -> Option<u64> {
+/// and item results, adaptive and grouped rounds, response assembly and the backend's host staging.
+pub fn exec_bound(plan: &RequestPlan, result_bound: u64, staging: Option<&HostStaging>) -> Option<u64> {
     if plan.early_exit.as_deref().is_some_and(|s| s != "off") {
         return None;
     }
@@ -1913,18 +1874,6 @@ pub fn exec_bound(
         })
         .sum();
     let response = json_value_bound(1 + cost.questions as u64 * 64, result_bound);
-    let continuation = if plan.tasks.is_some() {
-        let body =
-            json_value_bound(input_bytes.saturating_add(result_bound) / 2, input_bytes.saturating_add(result_bound));
-        // A truncated first round can be much smaller than the continuation's ORIGINAL state. `task_bytes`
-        // reserves 16 × the original expansion; another factor of 32 covers tokenizer/decoder scratch, the
-        // two state copies of state_twice, auto probes and live retry buffers of continuation planning.
-        body.saturating_add(retained_bound(plan))
-            .saturating_add(response)
-            .saturating_add(plan.task_bytes.saturating_mul(32))
-    } else {
-        0
-    };
     let shape = StagingShape {
         tokens: cost.prompt_tokens as u64,
         rows: cost.readouts as u64,
@@ -1946,7 +1895,6 @@ pub fn exec_bound(
             .saturating_add(results)
             .saturating_add(groups)
             .saturating_add(response)
-            .saturating_add(continuation)
             .saturating_add(staging.bound(shape)),
     )
 }

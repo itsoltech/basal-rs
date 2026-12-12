@@ -51,7 +51,7 @@ impl OverflowSettings {
     }
 }
 
-/// Tokens selected from the original (facts-augmented, if requested) state. The marker is not counted as state.
+/// Tokens selected from the original state. The marker is not counted as state.
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct Truncation {
     pub state_tokens: usize,
