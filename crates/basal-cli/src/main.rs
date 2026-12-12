@@ -33,6 +33,7 @@ mod large_eval;
 mod mcp;
 mod model_options;
 mod models;
+mod native_input;
 mod paths;
 mod reference;
 mod serve;
@@ -166,6 +167,30 @@ impl Default for StateStore {
 impl StateStore {
     fn enabled(&self) -> bool {
         self.state_cache_bits != 16 || self.state_cache_dir.is_some()
+    }
+
+    // The content digest covers the entire checkpoint. KV writes must never change it.
+    fn check_location(&self, model: &Path) -> Result<()> {
+        let Some(dir) = &self.state_cache_dir else { return Ok(()) };
+        let model = model.canonicalize().context("resolving model directory")?;
+        let mut path = std::path::absolute(dir)?;
+        // The disk backend creates missing directories. Resolve the closest existing ancestor
+        // without creating anything or bypassing the backend's no-symlink checks.
+        loop {
+            match path.canonicalize() {
+                Ok(parent) => {
+                    anyhow::ensure!(
+                        !parent.starts_with(&model),
+                        "--state-cache-dir must be outside the model directory"
+                    );
+                    return Ok(());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.file_name().is_some() => {
+                    path.pop();
+                }
+                Err(e) => return Err(e).context("resolving --state-cache-dir"),
+            }
+        }
     }
 
     fn disk_bytes(&self) -> Result<u64> {
@@ -708,14 +733,19 @@ impl Backend for NoBackend {
     }
 }
 
-fn read_request(src: &str) -> Result<Value> {
+fn read_request(src: &str, upstream: bool) -> Result<Value> {
     let mut s = String::new();
     if src == "-" {
         std::io::stdin().read_to_string(&mut s)?;
     } else {
         s = std::fs::read_to_string(src).with_context(|| format!("reading {src}"))?;
     }
-    Ok(serde_json::from_str(&s)?)
+    let body = serde_json::from_str(&s)?;
+    if upstream {
+        native_input::normalize_images(body).map_err(anyhow::Error::msg)
+    } else {
+        Ok(body)
+    }
 }
 
 fn gpu_engine(m: &ModelArgs, g: &GpuArgs) -> Result<Engine<GpuBackend>> {
@@ -810,6 +840,7 @@ fn check_thinking_gpu_options(g: &GpuArgs) -> Result<()> {
 /// then precompute the template prefixes.
 fn planned_engine_at(dir: &Path, g: &GpuArgs, source: &str) -> Result<PlannedEngine> {
     check_thinking_gpu_options(g)?;
+    g.state_store.check_location(dir)?;
     let manifest = g.model_options.load_manifest(dir, g.orders.as_deref(), source)?;
     let thinking = g.model_options.load_thinking(&manifest)?;
     planned_engine_from_manifest(manifest, thinking, g)
@@ -1104,7 +1135,7 @@ fn run() -> Result<()> {
         }
         Cmd::Benchmark { m, g, options } => benchmark::run(&m, &g, &options)?,
         Cmd::Decide { m, g, request, timing, upstream } => {
-            let body = read_request(&request)?;
+            let body = read_request(&request, upstream)?;
             let mut engine = gpu_engine(&m, &g)?;
             let result = if upstream {
                 let started = std::time::Instant::now();
@@ -1133,7 +1164,7 @@ fn run() -> Result<()> {
         }
         Cmd::Prepare { m, request, upstream, orders, model_options } => {
             let engine = planning_engine(&m, orders.as_deref(), &model_options)?;
-            let body = read_request(&request)?;
+            let body = read_request(&request, upstream)?;
             let prepared = if upstream {
                 engine.plan_request_as(&body, basal_core::request::Dialect::Upstream).map(|p| p.prepared)
             } else {
@@ -1489,6 +1520,9 @@ fn run() -> Result<()> {
             // model files (local or downloaded), then GEMM tables (a search needs no model weights in GPU memory),
             // then the models
             let dirs: Vec<PathBuf> = c.models.iter().map(config::model_dir).collect::<Result<_>>()?;
+            for dir in &dirs {
+                g.state_store.check_location(dir)?;
+            }
             let manifests: Vec<ModelManifest> = dirs
                 .iter()
                 .zip(&c.models)
@@ -1565,6 +1599,10 @@ fn run() -> Result<()> {
                 c.models.iter().zip(tables).zip(manifests).zip(thinking).zip(placements).zip(batch_qualifications)
             {
                 let instances = placement.instances();
+                if instances.len() > 1 && api.decision_rules.is_some() {
+                    // Clone the initialized digest, keeping rule validation per replica.
+                    manifest.model_content_id()?;
+                }
                 // Replicas must agree even when they receive different neighbours in a batch.
                 // Auto on two-way Omni can vary the GEMM and softmax reduction length.
                 let isolate = instances.len() > 1

@@ -13,6 +13,11 @@ pub(crate) fn invalid(field: &str, message: impl Into<String>) -> DecideError {
 }
 
 pub(crate) fn validate(body: &Value) -> Result<bool, DecideError> {
+    // Owned wire adapters normalize this alias before planning. Never silently run text-only
+    // inference on a borrowed request from a library caller.
+    if !body["images"].is_null() {
+        return Err(invalid("images", "pass images as media entries when calling the engine directly"));
+    }
     if body.get("trace").is_some_and(|v| !v.is_boolean()) {
         return Err(invalid("trace", "trace must be true or false"));
     }

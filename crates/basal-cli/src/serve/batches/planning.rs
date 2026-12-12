@@ -247,7 +247,7 @@ fn plan_line(job: &PlanJob, limits: &PlanLimits) -> Result<PlannedRecord, PlanFa
         return Err(PlanFailure::Interrupted(reason));
     }
     let budget = PlanBudget::new(limits.slot_bytes);
-    let record = parse_in_slot(&job.line, limits, &budget)?;
+    let mut record = parse_in_slot(&job.line, limits, &budget)?;
     // The same model rule as online (`serve::resolve_model`): a missing or non-string model is the default one.
     let known = |name: &str| name == profile.name;
     let model = match super::super::resolve_model(&record.body, job.default_model.as_deref().unwrap_or(""), known) {
@@ -269,6 +269,16 @@ fn plan_line(job: &PlanJob, limits: &PlanLimits) -> Result<PlannedRecord, PlanFa
             ))
         }
     };
+    if let Some(images) = record.body["images"].as_array() {
+        // The array and payload strings move in place. Reserve the new {type,data} wrappers.
+        let count = images.len().min(basal_core::media::MAX_ITEMS) as u64;
+        budget
+            .reserve(PlanStage::Json, planner::json_value_bound(3 * count, 13 * count + 5))
+            .map_err(budget_issue)?
+            .retain();
+    }
+    record.body =
+        crate::native_input::normalize_images(record.body).map_err(|e| PlanFailure::data(codes::INVALID_BODY, e))?;
     basal_core::request::prepared_input_bytes(&record.body)
         .map_err(|e| PlanFailure::data(codes::INVALID_BODY, e.to_string()))?;
     let plan = plan_body(&profile.planner, &record.body, &budget, job.stop.as_ref())?;

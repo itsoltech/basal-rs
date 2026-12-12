@@ -298,6 +298,7 @@ fn model_files(model: &ModelArgs, g: &GpuArgs, report: &mut Value) -> Result<(Pa
     } else {
         model.dir()?
     };
+    g.state_store.check_location(&dir)?;
     let checkpoint_bytes = basal_core::checkpoint::bytes(&dir).context("checkpoint size")?;
     report["model"]["checkpoint_bytes"] = json!(checkpoint_bytes);
     let source = crate::config::model_ref(&model.model)?.source_name();
@@ -663,6 +664,8 @@ fn execute(
         loaded?;
         monitored.push((d, other, probe));
     }
+    // Hash the checkpoint before monitoring and the HTTP readiness deadline.
+    engine.manifest.model_content_id()?;
     // runtime watermarks: from here through the drained shutdown of every phase
     for pool in &mut pools {
         pool.reset("reset before the workloads");

@@ -443,6 +443,10 @@ fn run_local(
                 // Only the envelope keeps the input; otherwise its state moves into the request before model load.
                 let (original, body) = requests.build(value, output.stream);
                 let result = body.and_then(|mut body| {
+                    if dialect == Dialect::Upstream {
+                        body =
+                            crate::native_input::normalize_images(body).map_err(|e| Failure::message("request", e))?;
+                    }
                     let (source, engine) = if let Some(loaded) = session.as_mut() {
                         loaded
                     } else {

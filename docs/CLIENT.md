@@ -316,7 +316,9 @@ Przykładowe aliasy modeli to `2.0-mini`, `2.0-4.5B`, `3.0-mini`, `3.0-max`, `om
 Lokalny klient domyślnie wybiera `basal-2.0-4.5B`. Stare aliasy wskazują modele basal-1.5.
 Lokalny klient przyjmuje `--orders 1|2|auto|2leN` i `--media` na omni CUDA.
 `--dtype auto` dobiera precyzję do modelu i sprzętu.
-Z `--upstream` przekaż media w polu `media` w JSON z danymi base64.
+Z `--upstream` przekaż dane base64 w polu `media`. Dla samych obrazów możesz
+użyć [pola `images`](CHAT.md) zamiast `media`, także lokalnie w `client`,
+`decide`, `prepare` i `export`. Przetwarzanie wymaga modelu i backendu z obsługą obrazów.
 Pliki multipart można wysłać bezpośrednio przez [HTTP](SYSTEM_ONE.md#natywne-media-multipart).
 Dla dużych pełnych żądań z mediami zwiększ
 `--max-input-bytes`, np. do 67108864 (limit klienta: 64 MiB na rekord).

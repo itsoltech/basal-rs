@@ -15,7 +15,9 @@ W plikach JSONL zastosuj te same [zmiany pytań](TASKS.md) co w API online.
 Batch nie obsługuje pytań typu `rank` ani modeli z włączonym `--reread`.
 Takie decyzje wysyłaj bezpośrednio do `POST /v1/basal`. Multipart służy
 do przesyłania pliku JSONL. W `body` każdego rekordu używaj JSON-u
-bez złożonych reguł decyzyjnych.
+bez złożonych reguł decyzyjnych. Multimedia osadzaj w `media` lub, dla samych
+obrazów, w [`images`](CHAT.md). Nie łącz obu pól. Przetwarzanie multimediów
+wymaga obsługi w profilu modelu i podlega limitowi pamięci planera.
 
 Ruch online `/v1/basal` i `/v1/systemone` ma pierwszeństwo przed batchami,
 także przed ich zbliżającym się terminem. Okno wynosi 24 godziny od utworzenia

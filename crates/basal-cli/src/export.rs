@@ -79,79 +79,10 @@ pub fn export<B: Backend>(
     }
     let bench_s = t0.elapsed().as_secs_f64();
     let mut f = std::fs::File::create(out.join("systemone.jsonl"))?;
-    for case in read_jsonl(&inputs.join("systemone.jsonl"))? {
-        let mut line = json!({"id": case["id"], "source": case["source"], "request": case["request"]});
-        if dialect == basal_core::request::Dialect::Upstream && basal_core::ranking::contains_rank(&case["request"]) {
-            // Ranking is an adaptive sequence of subrequests. It has no single set of raw items.
-            let answer = match engine.decide_as(&case["request"], dialect) {
-                Ok(a) => a,
-                Err(DecideError::Internal(e)) => return Err(e),
-                Err(e) => e.to_upstream_json(),
-            };
-            line["items"] = json!([]);
-            line["answer"] = answer.clone();
-            line["answer_upstream"] = answer;
-            writeln!(f, "{line}")?;
-            continue;
-        }
-        let prepared = if dialect == basal_core::request::Dialect::TypeSafe
-            && engine.manifest.prompt_format == basal_core::prompt::PromptFormat::One
-        {
-            // Retain the legacy raw-export contract, including its capability errors and unexpanded multi item.
-            engine.prepare_request(&case["request"]).map(|p| (p, None))
-        } else {
-            engine.plan_request_as(&case["request"], dialect).map(|p| (p.prepared, p.media))
-        };
-        match prepared {
-            Ok((prep, media)) => {
-                let res = engine.run_prepared(&prep, media.as_deref(), Batching::Single)?;
-                let mut flags = masks(&prep, engine.manifest.two_way);
-                let items: Vec<Value> = prep
-                    .iter()
-                    .zip(&res)
-                    .map(|(p, r)| {
-                        json!({"name": p.item.name, "type": p.item.kind, "keys": p.item.keys, "options": p.item.options,
-                               "lang": p.item.lang.to_string(), "state_text": p.item.state,
-                               "question_text": p.item.question, "orders": orders_json(p, r, &mut flags), "pack": pack_json(p),
-                               "p_avg": r.p_avg, "temperature": r.temperature, "p_cal": r.p_cal})
-                    })
-                    .collect();
-                line["items"] = Value::Array(items);
-                // The served answer: questions of the request in one shared-prefix row (Engine::request_batching).
-                // Its distributions are compared with the per-question forwards above.
-                let answer = match engine.decide_as(&case["request"], dialect) {
-                    Ok(a) => a,
-                    Err(e) => e.to_json(),
-                };
-                let mut served_diff: f64 = 0.0;
-                for (p, r) in prep.iter().zip(&res) {
-                    let a = &answer["answers"][p.item.name.as_str()];
-                    let served: Vec<f64> = match a["noul"].as_f64() {
-                        Some(v) => vec![v, 1.0 - v],
-                        None => {
-                            p.item.keys.iter().map(|k| a["probabilities"][k].as_f64().unwrap_or(f64::NAN)).collect()
-                        }
-                    };
-                    for (x, y) in served.iter().zip(&r.p_cal) {
-                        served_diff = served_diff.max((x - y).abs());
-                    }
-                }
-                line["answer"] = answer;
-                line["answer_vs_items_max_abs_prob_diff"] = json!(served_diff);
-            }
-            Err(DecideError::Internal(e)) => return Err(e),
-            Err(e) => {
-                line["items"] = json!([]);
-                line["error"] =
-                    if dialect == basal_core::request::Dialect::Upstream { e.to_upstream_json() } else { e.to_json() };
-            }
-        }
-        // The answer of the upstream-compatible endpoint (/v1/basal) for the same request.
-        line["answer_upstream"] = match engine.decide_as(&case["request"], basal_core::request::Dialect::Upstream) {
-            Ok(a) => a,
-            Err(DecideError::Internal(e)) => return Err(e),
-            Err(e) => e.to_upstream_json(),
-        };
+    for mut case in read_jsonl(&inputs.join("systemone.jsonl"))? {
+        let mut line = json!({"id": case["id"], "source": case["source"], "request": null});
+        export_decision(engine, dialect, &case["request"], &mut line)?;
+        line["request"] = case["request"].take();
         writeln!(f, "{line}")?;
         eprintln!("systemone {}", str_of(&case, "id"));
     }
@@ -168,5 +99,104 @@ pub fn export<B: Backend>(
         "bench_s": bench_s, "total_s": t0.elapsed().as_secs_f64(), "run": extra,
     });
     std::fs::write(out.join("manifest.json"), serde_json::to_string_pretty(&manifest)? + "\n")?;
+    Ok(())
+}
+
+fn export_decision<B: Backend>(
+    engine: &mut Engine<B>,
+    dialect: basal_core::request::Dialect,
+    original: &Value,
+    line: &mut Value,
+) -> Result<()> {
+    // Preserve the wire request for comparison. Only the image alias needs a separate representation.
+    let native = if original["images"].is_null() {
+        Ok(std::borrow::Cow::Borrowed(original))
+    } else {
+        crate::native_input::normalize_images(original.clone())
+            .map(std::borrow::Cow::Owned)
+            .map_err(basal_core::request::api_usage_error)
+    };
+    let body = if dialect == basal_core::request::Dialect::Upstream {
+        match native.as_deref() {
+            Ok(body) => body,
+            Err(e) => {
+                line["items"] = json!([]);
+                line["error"] = e.to_upstream_json();
+                line["answer_upstream"] = line["error"].clone();
+                return Ok(());
+            }
+        }
+    } else {
+        original
+    };
+    if dialect == basal_core::request::Dialect::Upstream && basal_core::ranking::contains_rank(body) {
+        // Ranking is an adaptive sequence of subrequests. It has no single set of raw items.
+        let answer = match engine.decide_as(body, dialect) {
+            Ok(a) => a,
+            Err(DecideError::Internal(e)) => return Err(e),
+            Err(e) => e.to_upstream_json(),
+        };
+        line["items"] = json!([]);
+        line["answer"] = answer.clone();
+        line["answer_upstream"] = answer;
+        return Ok(());
+    }
+    let prepared = if dialect == basal_core::request::Dialect::TypeSafe
+        && engine.manifest.prompt_format == basal_core::prompt::PromptFormat::One
+    {
+        // Retain the legacy raw-export contract, including its capability errors and unexpanded multi item.
+        engine.prepare_request(body).map(|p| (p, None))
+    } else {
+        engine.plan_request_as(body, dialect).map(|p| (p.prepared, p.media))
+    };
+    match prepared {
+        Ok((prep, media)) => {
+            let res = engine.run_prepared(&prep, media.as_deref(), Batching::Single)?;
+            let mut flags = masks(&prep, engine.manifest.two_way);
+            let items: Vec<Value> = prep
+                    .iter()
+                    .zip(&res)
+                    .map(|(p, r)| {
+                        json!({"name": p.item.name, "type": p.item.kind, "keys": p.item.keys, "options": p.item.options,
+                               "lang": p.item.lang.to_string(), "state_text": p.item.state,
+                               "question_text": p.item.question, "orders": orders_json(p, r, &mut flags), "pack": pack_json(p),
+                               "p_avg": r.p_avg, "temperature": r.temperature, "p_cal": r.p_cal})
+                    })
+                    .collect();
+            line["items"] = Value::Array(items);
+            // The served answer: questions of the request in one shared-prefix row (Engine::request_batching).
+            // Its distributions are compared with the per-question forwards above.
+            let answer = match engine.decide_as(body, dialect) {
+                Ok(a) => a,
+                Err(e) => e.to_json(),
+            };
+            let mut served_diff: f64 = 0.0;
+            for (p, r) in prep.iter().zip(&res) {
+                let a = &answer["answers"][p.item.name.as_str()];
+                let served: Vec<f64> = match a["noul"].as_f64() {
+                    Some(v) => vec![v, 1.0 - v],
+                    None => p.item.keys.iter().map(|k| a["probabilities"][k].as_f64().unwrap_or(f64::NAN)).collect(),
+                };
+                for (x, y) in served.iter().zip(&r.p_cal) {
+                    served_diff = served_diff.max((x - y).abs());
+                }
+            }
+            line["answer"] = answer;
+            line["answer_vs_items_max_abs_prob_diff"] = json!(served_diff);
+        }
+        Err(DecideError::Internal(e)) => return Err(e),
+        Err(e) => {
+            line["items"] = json!([]);
+            line["error"] =
+                if dialect == basal_core::request::Dialect::Upstream { e.to_upstream_json() } else { e.to_json() };
+        }
+    }
+    // The answer of the upstream-compatible endpoint (/v1/basal) for the same request.
+    line["answer_upstream"] =
+        match native.and_then(|request| engine.decide_as(&request, basal_core::request::Dialect::Upstream)) {
+            Ok(a) => a,
+            Err(DecideError::Internal(e)) => return Err(e),
+            Err(e) => e.to_upstream_json(),
+        };
     Ok(())
 }
