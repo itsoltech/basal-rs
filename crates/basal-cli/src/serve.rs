@@ -368,10 +368,6 @@ impl McpDispatch {
     }
 }
 
-fn plan_prompts(p: &RequestPlan) -> Vec<&[u32]> {
-    p.prepared.iter().flat_map(|q| q.prompts()).collect()
-}
-
 /// Order in which waiting requests are admitted to a batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -438,9 +434,8 @@ impl Lane {
         let mut size = TrieSize::default();
         let mut rest = Vec::with_capacity(self.waiting.len());
         for mut w in self.waiting.drain(..) {
-            let prompts = plan_prompts(&w.plan);
-            if batch.is_empty() || size.tokens + size.growth(&prompts) <= self.max_batch_tokens {
-                size.insert(&prompts);
+            if batch.is_empty() || size.tokens + size.plan_growth(&w.plan) <= self.max_batch_tokens {
+                size.insert_plan(&w.plan);
                 // Both lanes leave queued only on admission, after planning and any long-lane handoff.
                 drop(w.job.queued.take());
                 batch.push((w.job, w.plan));
@@ -571,7 +566,7 @@ fn scheduler<B: Backend>(
             match planned {
                 Ok(plan) => {
                     let mut size = TrieSize::default();
-                    size.insert(&plan_prompts(&plan));
+                    size.insert_plan(&plan);
                     let w = Waiting { job, plan, tokens: size.tokens.max(1) };
                     match &long {
                         Some((tx, limit)) if w.tokens > *limit => {
@@ -1230,6 +1225,9 @@ fn metadata_for_model<B: Backend>(engine: &Engine<B>) -> Value {
     });
     if manifest.layout != basal_core::prompt::PromptLayout::Canonical {
         metadata["layout"] = manifest.layout.as_str().into();
+    }
+    if let Some(limits) = manifest.two_way {
+        metadata["two_way"] = json!({"max_prompt": limits.max_prompt, "max_record": limits.max_record});
     }
     let thinking = engine.thinking_profile();
     if let Some(caps) = engine.backend.early_exit_caps() {

@@ -606,8 +606,19 @@ pub fn template(models: &[ModelConfig]) -> String {
     s
 }
 
+/// Fixed-name Cortex sidecars included in both acquisition and the batch fingerprint.
+pub(crate) const CORTEX_FILES: &[&str] = &[
+    "varloop.json",
+    "varloop_gates.safetensors",
+    "pass2_lora.json",
+    "pass2_lora.safetensors",
+    "core_gate_head.json",
+    "core_gate_head.safetensors",
+    "u1a16_gauge_meta.json",
+];
+
 /// Files of a model directory the runtime reads (`evidence_head.pt` is optional: without it `evidence` is refused).
-const MODEL_FILES: [&str; 14] = [
+const MODEL_FILES: &[&str] = &[
     "config.json",
     "basal.json",
     "tokenizer.json",
@@ -622,6 +633,7 @@ const MODEL_FILES: [&str; 14] = [
     "processor_config.json",
     "preprocessor_config.json",
     "audio_preprocessor_config.json",
+    "u1_a16_cache_*.safetensors",
 ];
 
 /// Where the configuration of `basal serve` (and `basal doctor`) comes from.
@@ -656,7 +668,7 @@ pub fn select(config: Option<PathBuf>, models: &[String]) -> Result<(Source, Ser
 pub fn cached_model_dir(repo: &str, revision: Option<&str>) -> Option<PathBuf> {
     let (owner, name) = repo.split_once('/')?;
     let client = hf_hub::HFClientSync::new().ok()?;
-    let files: Vec<String> = MODEL_FILES.iter().map(|f| f.to_string()).collect();
+    let files: Vec<String> = MODEL_FILES.iter().chain(CORTEX_FILES).map(|f| f.to_string()).collect();
     let dir = client
         .model(owner, name)
         .snapshot_download()
@@ -709,7 +721,7 @@ fn download(repo: &str, revision: Option<&str>, thinking: bool, exits: bool) -> 
     let at = revision.unwrap_or("main");
     // a commit as its first 8 characters in the messages
     let at = if at.len() == 40 && at.bytes().all(|b| b.is_ascii_hexdigit()) { &at[..8] } else { at };
-    let mut files: Vec<String> = MODEL_FILES.iter().map(|f| f.to_string()).collect();
+    let mut files: Vec<String> = MODEL_FILES.iter().chain(CORTEX_FILES).map(|f| f.to_string()).collect();
     if thinking {
         files.extend(["think/*.json", "think/*.safetensors", "think/chat_template.jinja"].map(str::to_string));
     }

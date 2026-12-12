@@ -72,6 +72,7 @@ pub struct GemmaBackend {
     pub(crate) device: usize,
     cfg: GemmaConfig,
     two_way: Option<TwoWay>,
+    host_layers: usize,
     weights: Arc<OnStage<Weights>>,
     /// Only the controller owns following stages; their helpers use their local weights and device.
     following: Vec<GemmaBackend>,
@@ -173,12 +174,24 @@ impl GemmaBackend {
         readout: Readout,
         device: usize,
         media: bool,
+        host_layers: usize,
     ) -> Result<Self> {
         cfg.validate()?;
         ensure!(cfg!(feature = "cuda"), "Gemma 4 currently requires the CUDA backend");
         let dev = crate::gpu_device(device)?;
         ensure!(dev.is_cuda(), "Gemma 4 currently requires the CUDA backend");
-        Self::load_on(dir, cfg, precision, readout, dev, device, media, 0..cfg.layers.len(), Lineage::default())
+        Self::load_on(
+            dir,
+            cfg,
+            precision,
+            readout,
+            dev,
+            device,
+            media,
+            host_layers,
+            0..cfg.layers.len(),
+            Lineage::default(),
+        )
     }
 
     #[expect(clippy::too_many_arguments, reason = "validated per-stage load placement and arithmetic")]
@@ -190,12 +203,17 @@ impl GemmaBackend {
         dev: Device,
         device: usize,
         media: bool,
+        host_layers: usize,
         range: Range<usize>,
         lineage: Lineage,
     ) -> Result<Self> {
         let start = Instant::now();
         ensure!(!(media && cfg.text_only), "Cortex only supports text prompts");
         let two_way = TwoWay::load(dir)?;
+        ensure!(
+            host_layers == 0 || (two_way.is_some() && host_layers <= cfg.layers.len()),
+            "host layers require a two-way Gemma model and cannot exceed its layer count"
+        );
         let packed = packed::PackedWeights::open(dir, cfg)?;
         let varloop = if cfg.text_only {
             Some(varloop::VarLoop::load(dir, cfg, precision.compute(), &dev)?)
@@ -260,12 +278,33 @@ impl GemmaBackend {
             })
         };
         let load = |name: &str, shape: &[usize]| load_as(name, shape, precision.storage());
+        // Copy straight from the checked mapping. A second host staging buffer would
+        // double peak RAM for the per-layer embedding, several GiB even on Nano.
+        let host = |name: &str, shape: &[usize]| -> Result<Tensor> {
+            if let Some(packed) = &packed {
+                if let Some(weight) = packed.load(name, shape, precision.storage(), &Device::Cpu)? {
+                    return Ok(weight);
+                }
+            }
+            crate::check(&st, name, shape)?;
+            let view = st.get(name)?;
+            let weight = Tensor::from_raw_buffer(view.data(), DType::BF16, shape, &Device::Cpu)?;
+            Ok(weight.to_dtype(precision.storage())?)
+        };
         let root = if cfg.text_only { "model" } else { "model.language_model" };
         let h = cfg.hidden;
         let mut layers = Vec::with_capacity(range.len());
         for (i, c) in cfg.layers.iter().enumerate().skip(range.start).take(range.len()) {
             let prefix = format!("{root}.layers.{i}");
-            let get = |name: &str, shape: &[usize]| load(&format!("{prefix}.{name}"), shape);
+            let get = |name: &str, shape: &[usize]| {
+                let on_host = i < host_layers && name.starts_with(if cfg.moe.is_some() { "experts." } else { "mlp." });
+                let key = format!("{prefix}.{name}");
+                if on_host {
+                    host(&key, shape)
+                } else {
+                    load(&key, shape)
+                }
+            };
             let qd = c.heads.checked_mul(c.head_dim).context("query dimension overflow")?;
             let kvd = c.kv_heads.checked_mul(c.head_dim).context("KV dimension overflow")?;
             layers.push(Layer {
@@ -347,7 +386,9 @@ impl GemmaBackend {
             ple_embed: if packed_ple == 0 {
                 None
             } else {
-                Some(load(&format!("{root}.embed_tokens_per_layer.weight"), &[cfg.per_layer_vocab, packed_ple])?)
+                let key = format!("{root}.embed_tokens_per_layer.weight");
+                let shape = &[cfg.per_layer_vocab, packed_ple];
+                Some(if host_layers > 0 { host(&key, shape)? } else { load(&key, shape)? })
             },
             ple_projection: if packed_ple == 0 {
                 None
@@ -371,6 +412,7 @@ impl GemmaBackend {
             device,
             cfg: cfg.clone(),
             two_way,
+            host_layers,
             precision,
             attention_dtype: DType::F32,
             optimized: false,
@@ -463,6 +505,7 @@ impl GemmaBackend {
                 dev,
                 stage.device,
                 media && range.start == 0,
+                0,
                 range,
                 lineage.clone(),
             )?);
@@ -555,7 +598,7 @@ impl GemmaBackend {
     }
 
     fn project(&self, x: &Tensor, w: &Tensor, adapter: Option<&varloop::Lora>) -> Result<Tensor> {
-        let base = self.linear(x, w)?;
+        let base = if w.device().is_cpu() { self.linear(x, &w.to_device(&self.dev)?)? } else { self.linear(x, w)? };
         match adapter {
             Some(lora) => lora.apply(x, base),
             None => Ok(base),
@@ -986,12 +1029,12 @@ impl GemmaBackend {
                     x = Tensor::cat(&parts, 1)?;
                 }
             }
-            let ple_indices = Tensor::from_vec(ple_ids, ids.len(), &self.dev)?;
 
             let ple = if let (Some(embed), Some(proj), Some(w)) =
                 (&self.weights.get().ple_embed, &self.weights.get().ple_projection, &self.weights.get().ple_norm)
             {
-                let identity = (embed.index_select(&ple_indices, 0)?.to_dtype(dt)?
+                let ple_indices = Tensor::from_vec(ple_ids, ids.len(), embed.device())?;
+                let identity = (embed.index_select(&ple_indices, 0)?.to_device(&self.dev)?.to_dtype(dt)?
                     * rounded((self.cfg.per_layer_input as f64).sqrt(), dt))?
                 .reshape((batch, n, self.cfg.layers.len(), self.cfg.per_layer_input))?;
                 let context = (self.linear(&x, proj)? / (self.cfg.hidden as f64).sqrt())?.reshape(identity.shape())?;
@@ -1754,6 +1797,9 @@ impl Backend for GemmaBackend {
             description["encoder_weights"] = Value::Null;
             description["encoder_compute"] = Value::Null;
         }
+        if self.host_layers > 0 {
+            description["gemma_host_layers"] = json!(self.host_layers);
+        }
         if !self.following.is_empty() {
             description["layer_split"] = json!({"stages": self.stages().map(|s| json!({"device":s.device,
                 "layers":[s.range.start,s.range.end], "embedding":s.weights.get().embed.is_some(),
@@ -1775,6 +1821,7 @@ impl Backend for GemmaBackend {
             device: self.device,
             cfg: self.cfg.clone(),
             two_way: self.two_way,
+            host_layers: self.host_layers,
             following: self.following.iter().map(Self::fork).collect::<Result<_>>()?,
             range: self.range.clone(),
             lineage: self.lineage.clone(),

@@ -105,7 +105,7 @@ impl Moe {
 }
 
 // Candle's to_device transfers the full backing storage even for a view.
-// For host-resident BF16 stacks upload only the selected expert's matrix.
+// For host-resident stacks upload only the selected expert's matrix.
 fn expert_weight(stack: &Tensor, expert: usize, device: &Device) -> Result<Tensor> {
     let matrix = stack.get(expert)?;
     if matrix.device().same_device(device) {
@@ -116,6 +116,19 @@ fn expert_weight(stack: &Tensor, expert: usize, device: &Device) -> Result<Tenso
         anyhow::bail!("Gemma experts must reside on the host or the current device");
     };
     let (start, end) = layout.contiguous_offsets().context("non-contiguous Gemma expert weights")?;
-    let data = cpu.as_slice::<half::bf16>()?.get(start..end).context("invalid Gemma expert weight range")?;
-    Ok(Tensor::from_slice(data, matrix.shape(), device)?)
+    fn upload<T: candle_core::WithDType>(
+        data: &[T],
+        range: std::ops::Range<usize>,
+        matrix: &Tensor,
+        device: &Device,
+    ) -> Result<Tensor> {
+        let data = data.get(range).context("invalid Gemma expert weight range")?;
+        Ok(Tensor::from_slice(data, matrix.shape(), device)?)
+    }
+    match matrix.dtype() {
+        DType::BF16 => upload(cpu.as_slice::<half::bf16>()?, start..end, &matrix, device),
+        DType::F16 => upload(cpu.as_slice::<half::f16>()?, start..end, &matrix, device),
+        DType::F32 => upload(cpu.as_slice::<f32>()?, start..end, &matrix, device),
+        _ => anyhow::bail!("unsupported Gemma expert storage"),
+    }
 }

@@ -23,6 +23,8 @@ use crate::{
 pub enum PlannedPlacement<'a> {
     /// The whole model on one GPU.
     Single(usize),
+    /// One CUDA GPU with the first `layers` feed-forward blocks backed by host memory.
+    GemmaHost { device: usize, layers: usize },
     /// Consecutive layer ranges on the split's GPUs (CUDA).
     Split(&'a LayerSplit),
 }
@@ -117,6 +119,15 @@ impl RuntimeBackend {
             PlannedPlacement::Single(device) => {
                 Self::load(dir, cfg, precision, readout, kernels, quantization, device, media, plan.kernel_set())?
             }
+            PlannedPlacement::GemmaHost { device, layers } => {
+                let Architecture::Gemma4(c) = cfg else {
+                    anyhow::bail!("host-backed Gemma layers require a Gemma model");
+                };
+                anyhow::ensure!(quantization == Quantization::None, "Gemma needs quantization none");
+                Self::Gemma(Box::new(crate::gemma::GemmaBackend::load(
+                    dir, c, precision, readout, device, media, layers,
+                )?))
+            }
             PlannedPlacement::Split(split) => {
                 Self::load_split_with_media(dir, cfg, precision, readout, kernels, quantization, split, media)?
             }
@@ -185,7 +196,9 @@ impl RuntimeBackend {
                     quantization == Quantization::None,
                     "quantization {quantization} is implemented for Llama models only; Gemma needs none"
                 );
-                Ok(Self::Gemma(Box::new(crate::gemma::GemmaBackend::load(dir, c, precision, readout, device, media)?)))
+                Ok(Self::Gemma(Box::new(crate::gemma::GemmaBackend::load(
+                    dir, c, precision, readout, device, media, 0,
+                )?)))
             }
             Architecture::Llama(c) => {
                 anyhow::ensure!(!media, "media requires a Gemma omni model");

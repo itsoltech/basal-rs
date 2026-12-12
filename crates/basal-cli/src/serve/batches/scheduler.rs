@@ -41,7 +41,7 @@ pub(super) fn take(ready: &mut Vec<Ready>, packing: Packing) -> Vec<PlannedItem>
     let first = ready.remove(first).item;
     let solo = first.record.requires_solo || first_cost.media || !packing.composition_qualified;
     let mut trie = TrieSize::default();
-    trie.insert(&crate::serve::plan_prompts(&first.plan));
+    trie.insert_plan(&first.plan);
     let mut selected = vec![first];
     let limit = packing.max_tokens.min(packing.forward_max_tokens);
     while !solo && selected.len() < packing.max_requests.max(1) {
@@ -53,7 +53,7 @@ pub(super) fn take(ready: &mut Vec<Ready>, packing: Packing) -> Vec<PlannedItem>
                 if entry.item.record.requires_solo || cost.media || cost.packed_tokens > packing.forward_max_tokens {
                     return None;
                 }
-                let growth = trie.growth(&crate::serve::plan_prompts(&entry.item.plan));
+                let growth = trie.plan_growth(&entry.item.plan);
                 (trie.tokens.saturating_add(growth) <= limit).then_some((
                     index,
                     growth,
@@ -63,7 +63,7 @@ pub(super) fn take(ready: &mut Vec<Ready>, packing: Packing) -> Vec<PlannedItem>
             .min_by_key(|&(index, growth, length_difference)| (length_difference, growth, index));
         let Some((index, _, _)) = candidate else { break };
         let item = ready.remove(index).item;
-        trie.insert(&crate::serve::plan_prompts(&item.plan));
+        trie.insert_plan(&item.plan);
         selected.push(item);
     }
     for record in ready {
