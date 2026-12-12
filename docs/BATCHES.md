@@ -371,9 +371,10 @@ zakończenia lub świadomego wygaśnięcia.
 ### Zmiana wersji planera
 
 W API 3.0.5 `PLANNER_VERSION` zmienia się z `basal-planner.6` na
-`basal-planner.7`. Zmiana kontraktu pytań i odpowiedzi unieważnia stary
-fingerprint nawet przy tych samych wagach. Proces z wersją `.7` nie podejmie
-batcha przypisanego do `.6`. Aktualizacja katalogu nie migruje kolejki.
+`basal-planner.8`. Nowy kontrakt pytań, obsługa `images` i sposób sumowania
+kosztów `act` zmieniają fingerprint nawet przy tych samych wagach. Proces
+z wersją `.8` nie podejmie batcha przypisanego do `.6` ani do wersji
+przejściowej `.7`. Aktualizacja katalogu nie migruje kolejki.
 
 Przed zmianą zakończ oczekujące batche lub zachowaj dla nich zgodne procesy.
 Bez nich stare zlecenia czekają na anulowanie lub wygaśnięcie. Jeśli chcesz

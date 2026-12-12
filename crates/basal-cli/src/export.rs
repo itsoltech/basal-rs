@@ -81,8 +81,9 @@ pub fn export<B: Backend>(
     let mut f = std::fs::File::create(out.join("systemone.jsonl"))?;
     for mut case in read_jsonl(&inputs.join("systemone.jsonl"))? {
         let mut line = json!({"id": case["id"], "source": case["source"], "request": null});
-        export_decision(engine, dialect, &case["request"], &mut line)?;
-        line["request"] = case["request"].take();
+        let request = case.get_mut("request").context("systemone.jsonl record requires a request")?.take();
+        export_decision(engine, dialect, &request, &mut line)?;
+        line["request"] = request;
         writeln!(f, "{line}")?;
         eprintln!("systemone {}", str_of(&case, "id"));
     }
@@ -129,7 +130,7 @@ fn export_decision<B: Backend>(
     } else {
         original
     };
-    if dialect == basal_core::request::Dialect::Upstream && basal_core::ranking::contains_rank(body) {
+    if dialect == basal_core::request::Dialect::Upstream && basal_core::ranking::needs_session(body) {
         // Ranking is an adaptive sequence of subrequests. It has no single set of raw items.
         let answer = match engine.decide_as(body, dialect) {
             Ok(a) => a,
@@ -168,6 +169,8 @@ fn export_decision<B: Backend>(
             // Its distributions are compared with the per-question forwards above.
             let answer = match engine.decide_as(body, dialect) {
                 Ok(a) => a,
+                Err(DecideError::Internal(e)) => return Err(e),
+                Err(e) if dialect == basal_core::request::Dialect::Upstream => e.to_upstream_json(),
                 Err(e) => e.to_json(),
             };
             let mut served_diff: f64 = 0.0;
@@ -183,6 +186,11 @@ fn export_decision<B: Backend>(
             }
             line["answer"] = answer;
             line["answer_vs_items_max_abs_prob_diff"] = json!(served_diff);
+            if dialect == basal_core::request::Dialect::Upstream {
+                // Both fields describe the same served call, including with a lossy state cache.
+                line["answer_upstream"] = line["answer"].clone();
+                return Ok(());
+            }
         }
         Err(DecideError::Internal(e)) => return Err(e),
         Err(e) => {

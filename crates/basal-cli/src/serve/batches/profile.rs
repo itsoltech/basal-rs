@@ -23,7 +23,7 @@ use super::store::{Fingerprint, PlannerVersion, WorkerTarget};
 
 /// Contract version of offline planning: bump it whenever prompts, planning or result serialization change, so
 /// queued batches are never executed by a different planner.
-pub(crate) const PLANNER_VERSION: &str = "basal-planner.7";
+pub(crate) const PLANNER_VERSION: &str = "basal-planner.8";
 
 /// Files of a model directory that change its results (in this order); missing optional files are recorded as
 /// absent. Safetensors shards come from `model.safetensors.index.json` when present.

@@ -733,6 +733,18 @@ impl Backend for NoBackend {
     }
 }
 
+fn request_result<T>(result: Result<T, DecideError>, upstream: bool) -> Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(DecideError::Internal(e)) => Err(e),
+        Err(e) => {
+            let error = if upstream { e.to_upstream_json() } else { e.to_json() };
+            println!("{}", serde_json::to_string_pretty(&error)?);
+            std::process::exit(2);
+        }
+    }
+}
+
 fn read_request(src: &str, upstream: bool) -> Result<Value> {
     let mut s = String::new();
     if src == "-" {
@@ -742,7 +754,7 @@ fn read_request(src: &str, upstream: bool) -> Result<Value> {
     }
     let body = serde_json::from_str(&s)?;
     if upstream {
-        native_input::normalize_images(body).map_err(anyhow::Error::msg)
+        request_result(native_input::normalize_images(body).map_err(basal_core::request::api_usage_error), upstream)
     } else {
         Ok(body)
     }
@@ -1145,39 +1157,21 @@ fn run() -> Result<()> {
             } else {
                 engine.decide_timed(&body)
             };
-            match result {
-                Ok((resp, t)) => {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
-                    if timing {
-                        eprintln!("timing: {t}");
-                    }
-                }
-                Err(DecideError::Internal(e)) => return Err(e),
-                Err(e) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&if upstream { e.to_upstream_json() } else { e.to_json() })?
-                    );
-                    std::process::exit(2);
-                }
+            let (response, times) = request_result(result, upstream)?;
+            println!("{}", serde_json::to_string_pretty(&response)?);
+            if timing {
+                eprintln!("timing: {times}");
             }
         }
         Cmd::Prepare { m, request, upstream, orders, model_options } => {
-            let engine = planning_engine(&m, orders.as_deref(), &model_options)?;
             let body = read_request(&request, upstream)?;
+            let engine = planning_engine(&m, orders.as_deref(), &model_options)?;
             let prepared = if upstream {
                 engine.plan_request_as(&body, basal_core::request::Dialect::Upstream).map(|p| p.prepared)
             } else {
                 engine.prepare_request(&body)
             };
-            match prepared {
-                Ok(p) => println!("{}", serde_json::to_string_pretty(&p)?),
-                Err(DecideError::Internal(e)) => return Err(e),
-                Err(e) => {
-                    println!("{}", serde_json::to_string_pretty(&e.to_json())?);
-                    std::process::exit(2);
-                }
-            }
+            println!("{}", serde_json::to_string_pretty(&request_result(prepared, upstream)?)?);
         }
         Cmd::CheckPrompts { m, reference, out, orders, model_options } => {
             let engine = planning_engine(&m, orders.as_deref(), &model_options)?;

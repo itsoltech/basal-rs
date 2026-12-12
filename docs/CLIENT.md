@@ -318,7 +318,8 @@ Lokalny klient przyjmuje `--orders 1|2|auto|2leN` i `--media` na omni CUDA.
 `--dtype auto` dobiera precyzję do modelu i sprzętu.
 Z `--upstream` przekaż dane base64 w polu `media`. Dla samych obrazów możesz
 użyć [pola `images`](CHAT.md) zamiast `media`, także lokalnie w `client`,
-`decide`, `prepare` i `export`. Przetwarzanie wymaga modelu i backendu z obsługą obrazów.
+`decide` i `export`. Przetwarzanie wymaga modelu i backendu z obsługą obrazów.
+Polecenie `prepare` działa bez takiego backendu i odrzuca obrazy.
 Pliki multipart można wysłać bezpośrednio przez [HTTP](SYSTEM_ONE.md#natywne-media-multipart).
 Dla dużych pełnych żądań z mediami zwiększ
 `--max-input-bytes`, np. do 67108864 (limit klienta: 64 MiB na rekord).
