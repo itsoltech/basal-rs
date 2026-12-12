@@ -1,6 +1,8 @@
 //! Answer sets, abstention and decisions for plain upstream questions.
 //! Resolve request conditions before inference, then apply once to the final readout.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use crate::manifest::ModelManifest;
@@ -9,7 +11,7 @@ use crate::request::{Item, QType};
 use crate::rules::{self, Refusal, Rule};
 
 const NO_CONFORMAL: &str = "no conformal threshold for this type at this coverage: the set is every option";
-const NO_CERTIFICATE: &str = "no certified threshold for this type at this max_error";
+pub(crate) const NO_CERTIFICATE: &str = "no certified threshold for this type at this max_error";
 const NO_RULE_CERTIFICATE: &str =
     "the decision rule's answer has no certificate: the certified thresholds hold for the most probable answer only";
 
@@ -18,6 +20,7 @@ pub struct Policy {
     /// None for a readout outside the text calibration (including media).
     kind: Option<QType>,
     coverage: Option<f64>,
+    scalar_keys: Option<Arc<[Value]>>,
     max_error: Option<f64>,
     p_min: Option<f64>,
     threshold: Option<f64>,
@@ -53,9 +56,11 @@ impl Policy {
                 })
                 .transpose()
         };
+        let coverage = limit("coverage")?;
         let mut policy = Self {
             kind: (!item.uncalibrated).then_some(item.kind),
-            coverage: limit("coverage")?,
+            coverage,
+            scalar_keys: coverage.and(item.scalar_keys.as_ref()).cloned(),
             max_error: limit("max_error")?,
             ..Default::default()
         };
@@ -101,13 +106,20 @@ impl Policy {
         }
         let decision = self.rule.as_ref().and_then(|rule| rule.apply(&answer["probabilities"]));
         if let (Some(level), Some(probs)) = (self.coverage, answer["probabilities"].as_object()) {
-            let mut ranked: Vec<_> = probs.iter().filter_map(|(k, p)| Some((k, p.as_f64()?))).collect();
+            let mut ranked: Vec<_> =
+                probs.iter().enumerate().filter_map(|(i, (k, p))| Some((i, p.as_f64()?, k))).collect();
             ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             let keys = ranked
                 .into_iter()
                 .enumerate()
-                .filter(|(i, (_, p))| *i == 0 || self.p_min.is_none_or(|min| *p >= min))
-                .map(|(_, (k, _))| Value::String(k.clone()))
+                .filter(|(i, (_, p, _))| *i == 0 || self.p_min.is_none_or(|min| *p >= min))
+                .map(|(_, (i, _, k))| {
+                    self.scalar_keys
+                        .as_deref()
+                        .and_then(|keys| keys.get(i))
+                        .cloned()
+                        .unwrap_or_else(|| Value::String(k.clone()))
+                })
                 .collect();
             answer["answer_set"] = Value::Array(keys);
             answer["coverage"] = level.into();

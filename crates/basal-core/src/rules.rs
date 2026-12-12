@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::manifest::{read_distinct, ModelManifest};
 use crate::pyjson::dumps_sorted;
 use crate::request::{Item, QType, MAX_CHOICE_OPTIONS};
+use crate::trace::{quote, repr};
 
 const FORMAT: &str = "basal.decision_rules/1";
 const BUILTIN: &str = "builtin:argmax-v1";
@@ -371,7 +372,7 @@ pub struct Refusal {
 }
 
 fn refuse(name: &str, code: &'static str, why: &str) -> Refusal {
-    Refusal { code, message: format!("question {name:?}: {why}") }
+    Refusal { code, message: format!("question {}: {why}", quote(name)) }
 }
 
 /// Validate the selector before lowering the question, including types without a direct readout (rank).
@@ -382,10 +383,23 @@ pub fn check_selector(name: &str, q: &Value) -> Result<(), Refusal> {
 fn selector<'a>(name: &str, q: &'a Value) -> Result<Option<&'a str>, Refusal> {
     let Some(value) = q.get("decision_rule") else { return Ok(None) };
     let id = value.as_str().filter(|id| !id.is_empty()).ok_or_else(|| {
-        refuse(name, "invalid_selector", "decision_rule must be the id of a rule (a non-empty string)")
+        refuse(
+            name,
+            "invalid_selector",
+            &format!("decision_rule must be the id of a rule (a non-empty string), got {}", repr(value)),
+        )
     })?;
     if !matches!(q["type"].as_str(), Some("noul" | "score")) {
-        return Err(refuse(name, "unsupported_type", "decision rules apply to noul and score questions only"));
+        let kind = match q.get("type") {
+            None => "choice".to_owned(),
+            Some(Value::String(s)) => s.clone(),
+            Some(v) => repr(v),
+        };
+        return Err(refuse(
+            name,
+            "unsupported_type",
+            &format!("decision rules apply to noul and score questions, not to {kind}"),
+        ));
     }
     Ok(Some(id))
 }
@@ -422,14 +436,14 @@ pub(crate) fn resolve(
 ) -> Result<Option<Rule>, Refusal> {
     let name = item.name.as_str();
     let q = &body["questions"][name];
-    if thinking && q.get("decision_rule").is_some() {
+    let Some(id) = selector(name, q)? else { return Ok(None) };
+    if thinking {
         return Err(refuse(
             name,
             "unsupported_think",
             "decision rules are not applied in think mode: send the request with \"think\": \"off\"",
         ));
     }
-    let Some(id) = selector(name, q)? else { return Ok(None) };
     if media {
         return Err(refuse(
             name,

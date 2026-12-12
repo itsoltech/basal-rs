@@ -2,12 +2,17 @@
 //! readout items (port of upstream `server.to_items` / `named_options`, with the deviations listed in
 //! docs/SYSTEM_ONE.md). Capability limits of a backend are checked separately in [`check_capability`].
 
-use indexmap::IndexMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use indexmap::IndexSet;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::prompt::{lang_of, Lang, PromptFormat, MAX_OPTIONS};
-use crate::pyjson::text;
+use crate::pyjson::{dumps, float_repr, text};
+use crate::sets::Objective;
+use crate::trace::{quote, repr};
 
 pub(crate) const FACTS_REMOVED: &str = r#"the "facts" option was removed in basal 3.0.5; compute derived values in your application and include them in state"#;
 
@@ -63,13 +68,26 @@ pub struct MultiSpec {
     pub rules: crate::sets::Rules,
 }
 
-/// `act`: cost matrix `costs[action][outcome]` (actions in request order, outcomes in key order), the defer action
-/// and the certified error target. `threshold` (the certified confidence for `max_error`) and `calibrated` are filled
-/// from the model's CALIBRATION.json when the request is planned.
+/// One full-form action, with (outcome index, cost) pairs in the row's original summation order.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct CostRow {
+    pub action: String,
+    pub costs: Vec<(usize, f64)>,
+}
+
+/// Keep the short form implicit even when a plan clones its readout item.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) enum ActCosts {
+    Short { wrong: f64, defer: Option<f64> },
+    Full(Vec<CostRow>),
+}
+
+/// `act`: costs, defer action and certified error target. The planner fills `threshold` and `calibrated`
+/// from the model's CALIBRATION.json. Every non-null `max_error` has a validated defer action.
 #[derive(Clone, Debug, Serialize)]
 pub struct ActSpec {
     pub base: QType,
-    pub costs: Vec<(String, Vec<f64>)>,
+    pub(crate) costs: ActCosts,
     pub defer: Option<String>,
     /// Python `str()` of the requested `max_error` (the key of CALIBRATION.json thresholds)
     pub max_error: Option<String>,
@@ -95,7 +113,7 @@ pub enum Dialect {
     #[default]
     TypeSafe,
     /// Upstream basal `Server.decide` (`/v1/basal`): its lenient parsing (`to_items`), answer objects
-    /// (`confidence = max(p)`, noul with probabilities, score legend of shown option texts), 2..10 options.
+    /// (`confidence = max(p)`, noul with probabilities, score legend of shown option texts).
     Upstream,
 }
 
@@ -201,8 +219,11 @@ pub struct Item {
     pub name: String,
     #[serde(rename = "type")]
     pub kind: QType,
-    /// Answer keys in option order (choice names, "true"/"false", score level indices or names).
+    /// Canonical JSON object keys of probabilities, in option order.
     pub keys: Vec<String>,
+    /// Original list keys for scalar answers, in the same order and count as keys. Absent for string-only keys.
+    #[serde(skip)]
+    pub scalar_keys: Option<Arc<[Value]>>,
     /// Option texts shown to the model, in canonical order.
     pub options: Vec<String>,
     /// Original JSON values of score levels (legend); empty for other types.
@@ -224,6 +245,10 @@ pub struct Item {
 }
 
 impl Item {
+    pub(crate) fn answer_key(&self, index: usize) -> Value {
+        self.scalar_keys.as_deref().map_or_else(|| Value::String(self.keys[index].clone()), |keys| keys[index].clone())
+    }
+
     pub fn multi_spec(&self) -> Option<&MultiSpec> {
         match &self.ext {
             Ext::Multi(m) => Some(m),
@@ -344,19 +369,67 @@ fn is_description(v: &Value, allow_null: bool) -> bool {
 }
 
 /// upstream `named_options`: option texts for `{key: description}`.
-fn named_options(crit: &IndexMap<String, Value>, hide: bool) -> (Vec<String>, Vec<String>) {
-    let texts: Vec<String> = crit.iter().map(|(k, v)| if v.is_null() { k.clone() } else { text(v) }).collect();
-    let dup = |t: &String| texts.iter().filter(|x| *x == t).count() > 1;
-    let shown = crit
-        .iter()
-        .zip(&texts)
-        .map(|((k, v), t)| if v.is_null() || (hide && !dup(t)) { t.clone() } else { format!("{k}: {t}") })
-        .collect();
+fn named_options(crit: &Map<String, Value>, hide: bool) -> (Vec<String>, Vec<String>) {
+    let mut shown: Vec<_> = crit.iter().map(|(k, v)| if v.is_null() { k.clone() } else { text(v) }).collect();
+    let mut include = vec![!hide; crit.len()];
+    if hide {
+        // A bare key can also duplicate another option's description.
+        let mut seen = HashMap::with_capacity(shown.len());
+        for (i, label) in shown.iter().enumerate() {
+            if let Some(first) = seen.insert(label, i) {
+                include[first] = true;
+                include[i] = true;
+            }
+        }
+    }
+    for (((k, v), label), include) in crit.iter().zip(&mut shown).zip(include) {
+        if include && !v.is_null() {
+            *label = format!("{k}: {label}");
+        }
+    }
     (crit.keys().cloned().collect(), shown)
 }
 
-fn to_map(m: &serde_json::Map<String, Value>) -> IndexMap<String, Value> {
-    m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+/// List keys must be distinct both in JSON objects and as Python dictionary keys. Only integral
+/// floats and booleans need an extra comparison with integers. Never round a large integer to f64.
+fn listed_options(name: &str, values: &[Value]) -> Built {
+    let invalid = |i: usize, why: String| {
+        vec![qerr(name, &["criteria", &i.to_string()], format!("question {}: {why}", quote(name)), "value_error")]
+    };
+    let mut keys = IndexSet::with_capacity(values.len());
+    let mut integers = HashMap::new();
+    let mut mixed = false;
+    for (i, value) in values.iter().enumerate() {
+        let integer = match value {
+            Value::Array(_) | Value::Object(_) => {
+                let why = "an option key in a list must be a string or a number, not an object or a list; \
+                           give an option's description as criteria {key: description}";
+                return Err(invalid(i, why.into()));
+            }
+            Value::Number(n) if n.as_str().contains(['.', 'e', 'E']) => {
+                let f =
+                    n.as_f64().ok_or_else(|| invalid(i, "an option key must be a string or a finite number".into()))?;
+                (f.fract() == 0.0).then(|| if f == 0.0 { "0".into() } else { format!("{f:.0}") })
+            }
+            Value::Number(_) => Some(text(value)),
+            Value::Bool(v) => Some(u8::from(*v).to_string()),
+            _ => None,
+        };
+        let (first, unique) = keys.insert_full(text(value));
+        let collision = if unique { integer.and_then(|key| integers.insert(key, i)) } else { Some(first) };
+        if let Some(first) = collision {
+            let why = format!(
+                "the option keys {} and {} are one key of the answer; give each option its own key",
+                dumps(&values[first]),
+                dumps(value)
+            );
+            return Err(invalid(i, why));
+        }
+        mixed |= !value.is_string();
+    }
+    let keys: Vec<_> = keys.into_iter().collect();
+    let scalar_keys = mixed.then(|| Arc::from(values));
+    Ok((keys.clone(), keys, vec![], scalar_keys))
 }
 
 /// Estimated prompt expansion, checked before state/branch cloning. Servers can use it for admission.
@@ -379,14 +452,14 @@ pub fn parse_request_for_format(
     dialect: Dialect,
     fmt: PromptFormat,
 ) -> Result<ParsedRequest, DecideError> {
-    parse_selected(body, dialect, fmt, &mut serde_json::Map::new(), false)
+    parse_selected(body, dialect, fmt, &mut Map::new(), false)
 }
 
 pub(crate) fn parse_selected(
     body: &Value,
     dialect: Dialect,
     fmt: PromptFormat,
-    errors: &mut serde_json::Map<String, Value>,
+    errors: &mut Map<String, Value>,
     per_question: bool,
 ) -> Result<ParsedRequest, DecideError> {
     prepared_input_bytes(body)?;
@@ -440,6 +513,19 @@ pub(crate) fn parse_selected(
             None
         }
     };
+    if let (Dialect::Upstream, Some(_), Some(questions)) = (dialect, &state, questions) {
+        // Upstream checks all selectors before reading any question, including removed task types.
+        for (name, q) in questions {
+            if let Err(refusal) = crate::rules::check_selector(name, q) {
+                if !per_question {
+                    return Err(crate::options::refusal_error(name, refusal));
+                }
+                let mut error = crate::options::question_error(&refusal.message);
+                error["decision_rules_code"] = refusal.code.into();
+                errors.insert(name.clone(), error);
+            }
+        }
+    }
     let force_lang = match obj.get("lang") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s == "pl" => Some(Lang::Pl),
@@ -479,11 +565,6 @@ pub(crate) fn parse_selected(
             match built {
                 Ok(mut it) => {
                     it.prompt_format = fmt;
-                    if fmt == PromptFormat::Two {
-                        if let Ext::Act(a) = &mut it.ext {
-                            a.max_error = q.get("max_error").and_then(Value::as_f64).map(crate::pyjson::float_repr);
-                        }
-                    }
                     items.push(it);
                 }
                 Err(e) if per_question => {
@@ -603,16 +684,17 @@ fn question(
             ext = Ext::Multi(m);
             b
         }),
-        QType::Act => act(q, lang, hide, name).map(|(b, a)| {
+        QType::Act => act(q, lang, hide, name, max_opts).map(|(b, a)| {
             ext = Ext::Act(a);
             b
         }),
     };
     match built {
-        Ok((keys, options, legend)) if errs.is_empty() => Ok(Item {
+        Ok((keys, options, legend, scalar_keys)) if errs.is_empty() => Ok(Item {
             name: name.to_string(),
             kind,
             keys,
+            scalar_keys,
             options,
             legend,
             state: state.to_string(),
@@ -631,13 +713,13 @@ fn question(
     }
 }
 
-/// keys, option texts, score legend
-type Parts = (Vec<String>, Vec<String>, Vec<Value>);
+/// Probability keys, option texts, score legend and optional scalar list keys.
+type Parts = (Vec<String>, Vec<String>, Vec<Value>, Option<Arc<[Value]>>);
 type Built = Result<Parts, Vec<FieldError>>;
 
 /// Upstream `to_items` for one question: type defaults to choice, `instructions` is any JSON (null renders as "null"), falsy noul descriptions fall back to Tak/Nie,
-/// criteria values may be any JSON, a score legend holds the shown option texts, and every type but multi needs
-/// 2..10 options.
+/// criteria values may be any JSON, a score legend holds the shown option texts, and the choice limit
+/// follows the model prompt format.
 fn question_upstream(
     name: &str,
     q: &Value,
@@ -672,26 +754,9 @@ fn question_upstream(
             )])
         }
     };
-    let crit_or = |keys: &[&str]| -> Value {
-        keys.iter().filter_map(|k| q.get(*k)).find(|v| truthy(Some(v))).cloned().unwrap_or(Value::Null)
-    };
-    let as_map = |crit: &Value, path: &str| -> Result<IndexMap<String, Value>, Vec<FieldError>> {
-        match crit {
-            Value::Null => Ok(IndexMap::new()),
-            Value::Object(m) => Ok(to_map(m)),
-            Value::Array(xs) => {
-                let mut m = IndexMap::new();
-                for x in xs {
-                    m.entry(text(x)).or_insert(Value::Null);
-                }
-                Ok(m)
-            }
-            _ => Err(vec![qerr(name, &[path], format!("{path} must be an object or a list"), "type_error")]),
-        }
-    };
-    let (yes, no) = if lang == Lang::Pl { ("Tak", "Nie") } else { ("Yes", "No") };
+    let criteria = q.get("criteria").filter(|v| truthy(Some(v)));
     let mut ext = Ext::None;
-    let (keys, options, legend) = match kind {
+    let (keys, options, legend, scalar_keys) = match kind {
         QType::Tool => return tool_item(name, q, state, max_opts, force_lang),
         QType::Multi => {
             let (b, m) = multi(q, lang, name)?;
@@ -699,55 +764,43 @@ fn question_upstream(
             b
         }
         QType::Act => {
-            let (b, a) = act(q, lang, hide, name)?;
+            let (b, a) = act(q, lang, hide, name, max_opts)?;
             ext = Ext::Act(a);
             b
         }
         QType::Noul => {
-            let crit = match q.get("criteria") {
-                Some(v) if truthy(Some(v)) => match v {
-                    Value::Object(m) => m.clone(),
-                    _ => return Err(vec![qerr(name, &["criteria"], "noul criteria must be an object", "type_error")]),
-                },
-                _ => serde_json::Map::new(),
-            };
-            let side =
-                |k: &str, d: &str| crit.get(k).filter(|v| truthy(Some(v))).map(text).unwrap_or_else(|| d.to_string());
-            (vec!["true".into(), "false".into()], vec![side("true", yes), side("false", no)], vec![])
+            if criteria.is_some_and(|v| !v.is_object()) {
+                return Err(vec![qerr(name, &["criteria"], "noul criteria must be an object", "type_error")]);
+            }
+            yes_no(lang, criteria.and_then(Value::as_object))
         }
-        QType::Score => match crit_or(&["criteria", "levels"]) {
-            Value::Object(m) => {
-                let (k, o) = named_options(&to_map(&m), hide);
-                let legend = o.iter().cloned().map(Value::String).collect();
-                (k, o, legend)
-            }
-            Value::Null => (vec![], vec![], vec![]),
-            Value::Array(xs) => {
-                let o: Vec<String> = xs.iter().map(text).collect();
-                ((0..xs.len()).map(|i| i.to_string()).collect(), o.clone(), o.into_iter().map(Value::String).collect())
-            }
-            _ => {
-                return Err(vec![qerr(name, &["criteria"], "score criteria must be a list or an object", "type_error")])
-            }
-        },
+        QType::Score => {
+            let levels = criteria.or_else(|| q.get("levels").filter(|v| truthy(Some(v))));
+            check_count(name, levels, max_opts)?;
+            let (keys, options) = match levels {
+                Some(Value::Object(m)) => named_options(m, hide),
+                Some(Value::Array(xs)) => {
+                    ((0..xs.len()).map(|i| i.to_string()).collect(), xs.iter().map(text).collect())
+                }
+                None => (vec![], vec![]),
+                _ => {
+                    let msg = format!("question {}: the levels of a score question are a list, lowest first, or an object {{key: description}}", quote(name));
+                    return Err(vec![qerr(name, &["criteria"], msg, "type_error")]);
+                }
+            };
+            let legend = options.iter().cloned().map(Value::String).collect();
+            (keys, options, legend, None)
+        }
         QType::Choice => {
-            let crit = as_map(&crit_or(&["criteria"]), "criteria")?;
-            let (k, o) = named_options(&crit, hide);
-            (k, o, vec![])
+            check_count(name, criteria, max_opts)?;
+            choice_options(criteria, hide, name)?
         }
     };
-    if kind != QType::Multi && !(2..=max_opts).contains(&options.len()) {
-        return Err(vec![qerr(
-            name,
-            &["criteria"],
-            format!("question {name:?}: {} options (supported: 2..{max_opts})", options.len()),
-            "value_error",
-        )]);
-    }
     Ok(Item {
         name: name.to_string(),
         kind,
         keys,
+        scalar_keys,
         options,
         legend,
         state: state.to_string(),
@@ -762,7 +815,7 @@ fn question_upstream(
 
 fn tool_item(
     name: &str,
-    q: &serde_json::Map<String, Value>,
+    q: &Map<String, Value>,
     state: &str,
     max_opts: usize,
     force_lang: Option<Lang>,
@@ -782,6 +835,7 @@ fn tool_item(
         name: name.into(),
         kind: QType::Tool,
         keys: tool.keys,
+        scalar_keys: None,
         options: tool.options,
         legend: vec![],
         state: state.into(),
@@ -794,92 +848,131 @@ fn tool_item(
     })
 }
 
-/// Python `str()` of a JSON number (CALIBRATION.json threshold keys are written that way).
-fn py_str(v: &Value) -> Option<String> {
+fn yes_no(lang: Lang, criteria: Option<&Map<String, Value>>) -> Parts {
+    let side = |key: &str, default: &str| {
+        criteria.and_then(|m| m.get(key)).filter(|v| truthy(Some(v))).map(text).unwrap_or_else(|| default.to_owned())
+    };
+    let (yes, no) = if lang == Lang::Pl { ("Tak", "Nie") } else { ("Yes", "No") };
+    (vec!["true".into(), "false".into()], vec![side("true", yes), side("false", no)], vec![], None)
+}
+
+/// Bound ordinary upstream choices and levels before rendering descriptions or parsing costs.
+fn check_count(name: &str, criteria: Option<&Value>, max_opts: usize) -> Result<(), Vec<FieldError>> {
+    let n = match criteria {
+        Some(Value::Array(xs)) => xs.len(),
+        Some(Value::Object(m)) => m.len(),
+        None => 0,
+        _ => return Ok(()), // The type-specific reader reports the malformed criteria.
+    };
+    if !(2..=max_opts).contains(&n) {
+        let why = format!("question {}: {n} options (supported: 2..{max_opts})", quote(name));
+        return Err(vec![qerr(name, &["criteria"], why, "value_error")]);
+    }
+    Ok(())
+}
+
+fn choice_options(criteria: Option<&Value>, hide: bool, name: &str) -> Built {
+    match criteria {
+        Some(Value::Array(xs)) => listed_options(name, xs),
+        Some(Value::Object(m)) => {
+            let (keys, options) = named_options(m, hide);
+            Ok((keys, options, vec![], None))
+        }
+        None => Ok((vec![], vec![], vec![], None)),
+        _ => Err(vec![qerr(name, &["criteria"], "criteria must be an object or a list", "type_error")]),
+    }
+}
+
+/// A few legacy fields also accept numeric strings. Each caller validates the range.
+fn number_or_text(v: &Value) -> Option<f64> {
     match v {
-        Value::Number(n) if n.is_i64() || n.is_u64() => Some(n.to_string()),
-        Value::Number(n) => n.as_f64().map(crate::pyjson::float_repr),
+        Value::Number(n) => n.as_str().parse().ok(),
+        Value::String(s) => s.trim().parse().ok(),
         _ => None,
     }
 }
 
-/// `multi`: criteria `{key: description}` or `[keys]`, any number of labels; options of every branch are the default
-/// yes/no texts. Keys: the label keys; options: the yes/no texts.
-pub(crate) fn multi(
-    q: &serde_json::Map<String, Value>,
-    lang: Lang,
+/// Parse the integer limits, including threshold's legacy numeric text and integral floats.
+fn multi_bound(q: &Map<String, Value>, name: &str, key: &str, threshold: bool) -> Result<Option<i64>, Vec<FieldError>> {
+    let Some(value) = q.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let integer = match value {
+        Value::String(s) if threshold => s.trim().parse().ok(),
+        Value::Number(n) if threshold && n.is_f64() => n.as_f64().filter(|v| v.fract() == 0.0).map(|v| v as i64),
+        _ => value.as_i64(),
+    };
+    let Some(integer) = integer.filter(|&n| n >= 0) else {
+        let why = match value {
+            Value::Bool(_) if threshold => "must be a number",
+            Value::Number(_) => "must be a non-negative integer",
+            _ if threshold && integer.is_none() => "must convert to an integer",
+            _ => "must be a non-negative integer",
+        };
+        let msg = format!("question {}: {key} {why}, got {}", quote(name), repr(value));
+        return Err(vec![qerr(name, &[key], msg, "value_error")]);
+    };
+    Ok(Some(integer))
+}
+
+/// Canonical non-string keys already distinguish integer, float, boolean and null. Python's
+/// typed label identity equates both signs of floating zero, while strings are always literal.
+fn label_id(key: &str, is_string: bool) -> (bool, &str) {
+    (is_string, if !is_string && key == "-0.0" { "0.0" } else { key })
+}
+
+/// Resolve constraints once, retaining the number of labels that can be selected together.
+fn multi_rules(
+    q: &Map<String, Value>,
     name: &str,
-) -> Result<(Parts, MultiSpec), Vec<FieldError>> {
-    let crit: IndexMap<String, Value> = match q.get("criteria") {
-        Some(Value::Object(m)) => to_map(m),
-        Some(Value::Array(xs)) => {
-            let mut m = IndexMap::new();
-            for (i, x) in xs.iter().enumerate() {
-                let Value::String(s) = x else {
-                    return Err(vec![qerr(
-                        name,
-                        &["criteria", &i.to_string()],
-                        "labels must be strings",
-                        "string_type",
-                    )]);
-                };
-                m.entry(s.clone()).or_insert(Value::Null);
-            }
-            m
-        }
-        None | Some(Value::Null) => IndexMap::new(),
-        Some(_) => {
-            return Err(vec![qerr(name, &["criteria"], "multi criteria must be an object or a list", "dict_type")])
-        }
-    };
-    if crit.is_empty() {
-        return Err(vec![qerr(name, &["criteria"], "multi needs criteria", "missing")]);
-    }
-    let num = |k: &str| -> Result<Option<f64>, Vec<FieldError>> {
-        match q.get(k) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::Number(n)) => Ok(n.as_f64()),
-            Some(_) => Err(vec![qerr(name, &[k], format!("{k} must be a number"), "float_type")]),
-        }
-    };
-    let threshold = num("threshold")?.unwrap_or(0.5);
-    let int = |k: &str| -> Result<Option<i64>, Vec<FieldError>> { Ok(num(k)?.map(|v| v.trunc() as i64)) };
-    let labels: Vec<String> = crit.iter().map(|(k, v)| if v.is_null() { k.clone() } else { text(v) }).collect();
-    let (yes, no) = if lang == Lang::Pl { ("Tak", "Nie") } else { ("Yes", "No") };
+    keys: &[String],
+    scalar_keys: Option<&[Value]>,
+) -> Result<(crate::sets::Rules, usize), Vec<FieldError>> {
     let objective = match q.get("objective") {
-        None => crate::sets::Objective::Threshold,
-        Some(Value::String(s)) => crate::sets::Objective::parse(s).ok_or_else(|| {
+        None => Objective::Threshold,
+        Some(Value::String(s)) => Objective::parse(s).ok_or_else(|| {
             vec![qerr(name, &["objective"], "objective must be threshold, exact, iou or f1", "literal_error")]
         })?,
         Some(_) => return Err(vec![qerr(name, &["objective"], "objective must be a string", "string_type")]),
     };
+    if matches!(objective, Objective::Iou | Objective::F1) && keys.len() > 256 {
+        return Err(vec![qerr(name, &["criteria"], "IoU/F1 supports at most 256 labels", "value_error")]);
+    }
     let mut rules = crate::sets::Rules { objective, ..Default::default() };
-    let keys: Vec<String> = crit.keys().cloned().collect();
-    let index = |value: &Value, field: &str| -> Result<usize, Vec<FieldError>> {
-        let key =
-            value.as_str().ok_or_else(|| vec![qerr(name, &[field], "label key must be a string", "string_type")])?;
-        keys.iter()
-            .position(|k| k == key)
-            .ok_or_else(|| vec![qerr(name, &[field], format!("unknown label {key:?}"), "value_error")])
-    };
-    if let Some(value) = q.get("exclusive").filter(|v| !v.is_null()) {
-        for value in value
-            .as_array()
-            .ok_or_else(|| vec![qerr(name, &["exclusive"], "exclusive must be a list of label keys", "list_type")])?
-        {
-            let i = index(value, "exclusive")?;
-            if !rules.exclusive.contains(&i) {
-                rules.exclusive.push(i);
+    let exclusive = q.get("exclusive").filter(|v| !v.is_null());
+    let fallback = q.get("fallback").filter(|v| !v.is_null());
+    let mut excluded = HashSet::new();
+    if exclusive.is_some() || fallback.is_some() {
+        let by_key: HashMap<_, _> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let is_string = scalar_keys.is_none_or(|xs| xs[i].is_string());
+                (label_id(k, is_string), i)
+            })
+            .collect();
+        let index = |value: &Value, field: &str| -> Result<usize, Vec<FieldError>> {
+            let key = text(value);
+            by_key.get(&label_id(&key, value.is_string())).copied().ok_or_else(|| {
+                vec![qerr(name, &[field], format!("unknown {field} label {}", repr(value)), "value_error")]
+            })
+        };
+        if let Some(value) = exclusive {
+            let values = value.as_array().ok_or_else(|| {
+                vec![qerr(name, &["exclusive"], "exclusive must be a list of label keys", "list_type")]
+            })?;
+            for value in values {
+                let i = index(value, "exclusive")?;
+                if excluded.insert(i) {
+                    rules.exclusive.push(i);
+                }
             }
         }
-    }
-    if let Some(value) = q.get("fallback").filter(|v| !v.is_null()) {
-        rules.fallback = Some(index(value, "fallback")?);
+        if let Some(value) = fallback {
+            let i = index(value, "fallback")?;
+            excluded.insert(i);
+            rules.fallback = Some(i);
+        }
     }
     if let Some(value) = q.get("fallback_threshold").filter(|v| !v.is_null()) {
-        let threshold = value.as_f64().filter(|v| v.is_finite() && (0.0..=1.0).contains(v)).ok_or_else(|| {
-            vec![qerr(name, &["fallback_threshold"], "fallback_threshold must be a number in 0..1", "value_error")]
-        })?;
         if rules.fallback.is_none() {
             return Err(vec![qerr(
                 name,
@@ -888,123 +981,230 @@ pub(crate) fn multi(
                 "value_error",
             )]);
         }
+        let threshold = value.as_f64().filter(|v| (0.0..=1.0).contains(v)).ok_or_else(|| {
+            vec![qerr(name, &["fallback_threshold"], "fallback_threshold must be a number in 0..1", "value_error")]
+        })?;
         rules.fallback_threshold = Some(threshold);
         rules.fallback_threshold_source = Some("request");
     }
-    let (max, min) = (int("max")?, int("min")?);
-    if objective != crate::sets::Objective::Threshold {
-        if q.get("threshold").is_some_and(|v| !v.is_null()) {
+    Ok((rules, keys.len() - excluded.len()))
+}
+
+/// One yes/no readout per label. Constraints refer to exact scalar keys, including their types.
+pub(crate) fn multi(q: &Map<String, Value>, lang: Lang, name: &str) -> Result<(Parts, MultiSpec), Vec<FieldError>> {
+    let (keys, labels, scalar_keys) = match q.get("criteria") {
+        Some(Value::Object(m)) => {
+            let labels = m.iter().map(|(k, v)| if v.is_null() { k.clone() } else { text(v) }).collect();
+            (m.keys().cloned().collect(), labels, None)
+        }
+        Some(Value::Array(xs)) => {
+            let (keys, labels, _, scalar_keys) = listed_options(name, xs)?;
+            (keys, labels, scalar_keys)
+        }
+        None | Some(Value::Null) => (vec![], vec![], None),
+        _ => return Err(vec![qerr(name, &["criteria"], "multi criteria must be an object or a list", "dict_type")]),
+    };
+    if keys.is_empty() {
+        return Err(vec![qerr(name, &["criteria"], "multi needs criteria", "missing")]);
+    }
+    let (rules, together) = multi_rules(q, name, &keys, scalar_keys.as_deref())?;
+    let objective = rules.objective;
+    let threshold = match q.get("threshold").filter(|v| !v.is_null()) {
+        None => 0.5,
+        Some(_) if objective != Objective::Threshold => {
             return Err(vec![qerr(
                 name,
                 &["threshold"],
-                "threshold applies only to objective threshold",
+                "threshold applies only to objective \"threshold\"",
                 "value_error",
-            )]);
+            )])
         }
-        for k in ["min", "max"] {
-            if q.get(k).is_some_and(|v| !v.is_null() && v.as_u64().is_none()) {
-                return Err(vec![qerr(name, &[k], format!("{k} must be a non-negative integer"), "value_error")]);
-            }
+        Some(value) => {
+            let parsed = number_or_text(value);
+            let Some(t) = parsed.filter(|v| (0.0..=1.0).contains(v)) else {
+                let why = match parsed {
+                    None if value.is_boolean() => "must be a number",
+                    None => "must be a number (could not convert)",
+                    Some(v) if !v.is_finite() => "must be a finite number",
+                    Some(_) => "must be a number from 0 to 1",
+                };
+                let msg = format!("question {}: threshold {why}, got {}", quote(name), repr(value));
+                return Err(vec![qerr(name, &["threshold"], msg, "value_error")]);
+            };
+            t
         }
-        if min.is_some_and(|n| n as usize > keys.len()) || min.zip(max).is_some_and(|(a, b)| a > b) {
-            return Err(vec![qerr(name, &["min"], "min exceeds the label count or max", "value_error")]);
-        }
-        if matches!(objective, crate::sets::Objective::Iou | crate::sets::Objective::F1) && keys.len() > 256 {
-            return Err(vec![qerr(name, &["criteria"], "IoU/F1 supports at most 256 labels", "value_error")]);
-        }
+    };
+    let min = multi_bound(q, name, "min", objective == Objective::Threshold)?;
+    let max = multi_bound(q, name, "max", objective == Objective::Threshold)?;
+    if let Some(n) = min.filter(|&n| n > together as i64) {
+        let what = if together == keys.len() {
+            format!("the {together} labels")
+        } else {
+            format!("the {together} labels selected together (exclusive and fallback labels are selected alone)")
+        };
+        let msg = format!("question {}: min {n} is more than {what}: lower min", quote(name));
+        return Err(vec![qerr(name, &["min"], msg, "value_error")]);
     }
+    // For threshold, min wins over max. Other objectives require a non-empty range.
+    if objective != Objective::Threshold && min.zip(max).is_some_and(|(lo, hi)| lo > hi) {
+        return Err(vec![qerr(name, &["min"], "min exceeds max", "value_error")]);
+    }
+    let (yes, no) = if lang == Lang::Pl { ("Tak", "Nie") } else { ("Yes", "No") };
     let spec = MultiSpec { labels, threshold, max, min, rules };
-    Ok(((crit.keys().cloned().collect(), vec![yes.into(), no.into()], vec![]), spec))
+    Ok(((keys, vec![yes.into(), no.into()], vec![], scalar_keys), spec))
 }
 
-/// `act`: readout as `noul` (criteria keys within {true, false}, or `base: "noul"`) or as a choice over named
-/// options, plus the cost matrix (full form `{action: {outcome: cost}}` or short form `{wrong: W, defer: D}`).
+fn cost(name: &str, path: &[&str], value: &Value) -> Result<f64, Vec<FieldError>> {
+    // Upstream float() also accepts booleans in a cost row.
+    let parsed = match value {
+        Value::Bool(v) => Some(f64::from(*v)),
+        _ => number_or_text(value),
+    };
+    let why = match parsed {
+        None => format!("a cost must be a number, got {}", repr(value)),
+        Some(c) if !c.is_finite() => format!("a cost must be a finite number, got {}", repr(value)),
+        Some(c) if c.abs() > 1e300 => format!(
+            "a cost must be at most 1e+300 in size, got {}: scale the costs down (only their ratios decide the action)",
+            repr(value)
+        ),
+        Some(c) => return Ok(c),
+    };
+    Err(vec![qerr(name, path, format!("question {}: {why}", quote(name)), "value_error")])
+}
+
+/// Every full row gives one cost per outcome. Resolve its indices without reordering the row.
+fn cost_rows(
+    name: &str,
+    costs: &Map<String, Value>,
+    outcomes: &[String],
+    scalar_keys: Option<&[Value]>,
+) -> Result<Vec<CostRow>, Vec<FieldError>> {
+    let by_key: HashMap<_, _> = outcomes.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
+    let mut rows = Vec::with_capacity(costs.len());
+    for (action, row) in costs {
+        let bad_row = || {
+            let names = match scalar_keys {
+                Some(xs) => xs.iter().map(repr).collect::<Vec<_>>(),
+                None => outcomes.iter().map(|k| quote(k)).collect(),
+            };
+            let msg = format!(
+                "question {}: costs[{}] must give a cost for every outcome [{}]",
+                quote(name),
+                quote(action),
+                names.join(", ")
+            );
+            vec![qerr(name, &["costs", action], msg, "value_error")]
+        };
+        let row = row.as_object().filter(|r| r.len() == outcomes.len()).ok_or_else(bad_row)?;
+        let mut values = Vec::with_capacity(row.len());
+        for (key, value) in row {
+            let i = *by_key.get(key.as_str()).ok_or_else(bad_row)?;
+            values.push((i, cost(name, &["costs", action, key], value)?));
+        }
+        rows.push(CostRow { action: action.clone(), costs: values });
+    }
+    Ok(rows)
+}
+
 fn act(
-    q: &serde_json::Map<String, Value>,
+    q: &Map<String, Value>,
     lang: Lang,
     hide: bool,
     name: &str,
+    max_opts: usize,
 ) -> Result<(Parts, ActSpec), Vec<FieldError>> {
-    let crit = q.get("criteria").cloned().unwrap_or(Value::Null);
-    let yes_no = match &crit {
-        Value::Object(m) => m.keys().all(|k| k == "true" || k == "false"),
-        _ => false,
-    } || q.get("base").and_then(Value::as_str) == Some("noul")
-        || (crit.is_null() && q.get("base").is_none());
-    let (base, built) = if yes_no {
-        let mut qq = q.clone();
-        if !matches!(crit, Value::Object(_)) {
-            qq.remove("criteria");
+    let invalid = |field: &str, why: String| {
+        vec![qerr(name, &[field], format!("question {}: {why}", quote(name)), "value_error")]
+    };
+    if let Some(base) = q.get("base") {
+        if !matches!(base.as_str(), Some("choice" | "noul")) {
+            return Err(invalid("base", format!("base must be \"choice\" or \"noul\", got {}", repr(base))));
         }
-        (QType::Noul, noul(&qq, lang, name)?)
+    }
+    let criteria = q.get("criteria").filter(|v| truthy(Some(v)));
+    let map = criteria.and_then(Value::as_object);
+    let noul = criteria.is_none()
+        || q.get("base").is_some_and(|v| v == "noul")
+        || map.is_some_and(|m| m.keys().all(|k| matches!(k.as_str(), "true" | "false")));
+    let (base, built) = if noul {
+        (QType::Noul, yes_no(lang, map))
     } else {
-        let base = match q.get("base").and_then(Value::as_str) {
-            None | Some("choice") => QType::Choice,
-            Some("score") => QType::Score,
-            Some(b) => return Err(vec![qerr(name, &["base"], format!("unsupported act base {b:?}"), "literal_error")]),
-        };
-        (base, choice(q, hide, name)?)
+        check_count(name, criteria, max_opts)?;
+        (QType::Choice, choice_options(criteria, hide, name)?)
     };
-    let outcomes = &built.0;
-    let costs = match q.get("costs") {
-        Some(Value::Object(c)) if !c.is_empty() => c,
-        _ => return Err(vec![qerr(name, &["costs"], "act needs costs", "missing")]),
-    };
-    let f = |v: &Value, path: &[&str]| -> Result<f64, Vec<FieldError>> {
-        v.as_f64().ok_or_else(|| vec![qerr(name, path, "cost must be a number", "float_type")])
-    };
-    let short = costs.keys().all(|k| k == "wrong" || k == "defer") && !costs.get("wrong").is_some_and(Value::is_object);
-    let (rows, defer) = if short {
-        let w = f(costs.get("wrong").unwrap_or(&Value::Null), &["costs", "wrong"])?;
-        let mut rows: Vec<(String, Vec<f64>)> = outcomes
-            .iter()
-            .map(|y| (y.clone(), outcomes.iter().map(|z| if z == y { 0.0 } else { w }).collect()))
-            .collect();
-        let mut defer = None;
-        if let Some(d) = costs.get("defer") {
-            let d = f(d, &["costs", "defer"])?;
-            rows.push(("defer".into(), vec![d; outcomes.len()]));
-            defer = Some("defer".to_string());
-        }
-        (rows, defer)
-    } else {
-        let mut rows = Vec::new();
-        for (a, row) in costs {
-            let Some(row) =
-                row.as_object().filter(|r| r.len() == outcomes.len() && outcomes.iter().all(|z| r.contains_key(z)))
-            else {
-                return Err(vec![qerr(
-                    name,
-                    &["costs", a],
-                    format!("costs[{a:?}] must give a cost for every outcome {outcomes:?}"),
-                    "value_error",
-                )]);
+    let (outcomes, _, _, scalar_keys) = &built;
+    let max_error = match q.get("max_error").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let Some(target) = number_or_text(v).filter(|&f| f > 0.0 && f < 1.0) else {
+                let mut shown = dumps(v);
+                if shown.chars().count() > 80 {
+                    shown = shown.chars().take(77).collect();
+                    shown.push_str("...");
+                }
+                return Err(invalid("max_error", format!("max_error must be a number between 0 and 1, got {shown}")));
             };
-            let mut v = Vec::with_capacity(outcomes.len());
-            for z in outcomes {
-                v.push(f(&row[z], &["costs", a, z])?);
-            }
-            rows.push((a.clone(), v));
+            Some(float_repr(target))
         }
-        let defer = match q.get("defer_action").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            Some(d) => Some(d.to_string()),
-            None => ["defer", "human"].into_iter().find(|a| rows.iter().any(|(r, _)| r == a)).map(String::from),
+    };
+    let costs = q
+        .get("costs")
+        .and_then(Value::as_object)
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| invalid("costs", "act needs costs".into()))?;
+    let requested = q.get("defer_action").filter(|v| !v.is_null());
+    let short = costs.keys().all(|k| matches!(k.as_str(), "wrong" | "defer"))
+        && !costs.get("wrong").is_some_and(Value::is_object);
+    let (costs, defer) = if short {
+        let wrong = costs.get("wrong").ok_or_else(|| invalid("costs", "missing field 'wrong'".into()))?;
+        let wrong = cost(name, &["costs", "wrong"], wrong)?;
+        let defer = if let Some(value) = costs.get("defer") {
+            if outcomes.iter().any(|k| k == "defer") {
+                return Err(invalid("costs", "an outcome named 'defer' clashes with the defer action of costs".into()));
+            }
+            Some(cost(name, &["costs", "defer"], value)?)
+        } else {
+            None
         };
-        (rows, defer)
+        if let Some(v) = requested.filter(|v| defer.is_none() || *v != "defer") {
+            let msg = format!(
+                "defer_action {} must be 'defer' and costs must give 'defer' \
+                               (the short form {{\"wrong\": W, \"defer\": D}} has no other action)",
+                repr(v)
+            );
+            return Err(invalid("defer_action", msg));
+        }
+        (ActCosts::Short { wrong, defer }, defer.map(|_| "defer".to_owned()))
+    } else {
+        let rows = cost_rows(name, costs, outcomes, scalar_keys.as_deref())?;
+        let defer = if truthy(requested) {
+            requested.and_then(Value::as_str).filter(|d| costs.contains_key(*d))
+        } else {
+            ["defer", "human"].into_iter().find(|d| costs.contains_key(*d))
+        };
+        if let Some(v) = requested.filter(|_| defer.is_none()) {
+            let actions = costs.keys().map(|k| quote(k)).collect::<Vec<_>>().join(", ");
+            return Err(invalid(
+                "defer_action",
+                format!("defer_action {} is not among the actions [{actions}]", repr(v)),
+            ));
+        }
+        (ActCosts::Full(rows), defer.map(str::to_owned))
     };
-    let max_error = match q.get("max_error") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(
-            py_str(v).ok_or_else(|| vec![qerr(name, &["max_error"], "max_error must be a number", "float_type")])?,
-        ),
-    };
-    let spec = ActSpec { base, costs: rows, defer, max_error, hide, threshold: None, calibrated: false };
+    if max_error.is_some() && defer.is_none() {
+        return Err(invalid(
+            "max_error",
+            "max_error needs a defer action (\"defer\"/\"human\" or defer_action)".into(),
+        ));
+    }
+    let spec = ActSpec { base, costs, defer, max_error, hide, threshold: None, calibrated: false };
     Ok((built, spec))
 }
-fn noul(q: &serde_json::Map<String, Value>, lang: Lang, name: &str) -> Built {
+
+fn noul(q: &Map<String, Value>, lang: Lang, name: &str) -> Built {
     let crit = match q.get("criteria") {
-        None | Some(Value::Null) => serde_json::Map::new(),
-        Some(Value::Object(m)) => m.clone(),
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m),
         Some(v) => {
             return Err(vec![FieldError::new(
                 qloc(name, &["criteria".into()]),
@@ -1016,7 +1216,7 @@ fn noul(q: &serde_json::Map<String, Value>, lang: Lang, name: &str) -> Built {
     };
     let mut errs = Vec::new();
     let mut side = |key: &str, default: &str| -> String {
-        match crit.get(key) {
+        match crit.and_then(|m| m.get(key)) {
             // Only a missing or null description falls back to the default text; "" / {} / [] are kept as given
             // (upstream used truthiness, see docs/SYSTEM_ONE.md).
             None | Some(Value::Null) => default.to_string(),
@@ -1030,14 +1230,15 @@ fn noul(q: &serde_json::Map<String, Value>, lang: Lang, name: &str) -> Built {
     let (yes, no) = if lang == Lang::Pl { ("Tak", "Nie") } else { ("Yes", "No") };
     let opts = vec![side("true", yes), side("false", no)];
     if errs.is_empty() {
-        Ok((vec!["true".into(), "false".into()], opts, vec![]))
+        Ok((vec!["true".into(), "false".into()], opts, vec![], None))
     } else {
         Err(errs)
     }
 }
 
-fn choice(q: &serde_json::Map<String, Value>, hide: bool, name: &str) -> Built {
-    let crit: IndexMap<String, Value> = match q.get("criteria") {
+fn choice(q: &Map<String, Value>, hide: bool, name: &str) -> Built {
+    let criteria = q.get("criteria");
+    let count = match criteria {
         Some(Value::Object(m)) => {
             let bad: Vec<_> = m
                 .iter()
@@ -1047,28 +1248,9 @@ fn choice(q: &serde_json::Map<String, Value>, hide: bool, name: &str) -> Built {
             if !bad.is_empty() {
                 return Err(bad);
             }
-            to_map(m)
+            m.len()
         }
-        // Basal extension: a list of choice names (duplicates collapse, first position kept, as a Python dict).
-        Some(Value::Array(xs)) => {
-            let mut m = IndexMap::new();
-            for (i, x) in xs.iter().enumerate() {
-                match x {
-                    Value::String(s) => {
-                        m.entry(s.clone()).or_insert(Value::Null);
-                    }
-                    _ => {
-                        return Err(vec![FieldError::new(
-                            qloc(name, &["criteria".into(), i.into()]),
-                            "Input should be a valid string",
-                            "string_type",
-                        )
-                        .input(x)])
-                    }
-                }
-            }
-            m
-        }
+        Some(Value::Array(xs)) => xs.len(),
         Some(v) => {
             return Err(vec![FieldError::new(
                 qloc(name, &["criteria".into()]),
@@ -1079,17 +1261,16 @@ fn choice(q: &serde_json::Map<String, Value>, hide: bool, name: &str) -> Built {
         }
         None => return Err(vec![missing(qloc(name, &["criteria".into()]), &Value::Object(q.clone()))]),
     };
-    if crit.is_empty() {
+    if count == 0 {
         return Err(vec![usage(format!("Choice question must have at least one choice: {name}").into())]);
     }
-    if crit.len() > MAX_CHOICE_OPTIONS {
+    if count > MAX_CHOICE_OPTIONS {
         return Err(vec![usage(format!("Too many choices. Must have at most {MAX_CHOICE_OPTIONS} choices.").into())]);
     }
-    let (keys, opts) = named_options(&crit, hide);
-    Ok((keys, opts, vec![]))
+    choice_options(criteria, hide, name)
 }
 
-fn score(q: &serde_json::Map<String, Value>, hide: bool, name: &str, max_opts: usize) -> Built {
+fn score(q: &Map<String, Value>, hide: bool, name: &str, max_opts: usize) -> Built {
     // `levels` is accepted as an alias of `criteria` (upstream Basal extension).
     let (field, crit) = match (q.get("criteria"), q.get("levels")) {
         (Some(c), _) if !c.is_null() => ("criteria", c),
@@ -1115,7 +1296,7 @@ fn score(q: &serde_json::Map<String, Value>, hide: bool, name: &str, max_opts: u
                 return Err(vec![too_many()]);
             }
             let keys = (0..xs.len()).map(|i| i.to_string()).collect();
-            Ok((keys, xs.iter().map(text).collect(), xs.clone()))
+            Ok((keys, xs.iter().map(text).collect(), xs.clone(), None))
         }
         // Basal extension: ordered {name: description}; answers keyed by the names.
         Value::Object(m) => {
@@ -1125,9 +1306,8 @@ fn score(q: &serde_json::Map<String, Value>, hide: bool, name: &str, max_opts: u
             if m.len() > max_opts {
                 return Err(vec![too_many()]);
             }
-            let map = to_map(m);
-            let (keys, opts) = named_options(&map, hide);
-            Ok((keys, opts, map.values().cloned().collect()))
+            let (keys, opts) = named_options(m, hide);
+            Ok((keys, opts, m.values().cloned().collect(), None))
         }
         _ => Err(vec![
             FieldError::new(qloc(name, &[field.into()]), "Input should be a valid list", "list_type").input(crit)
