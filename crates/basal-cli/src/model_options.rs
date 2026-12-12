@@ -425,6 +425,7 @@ impl ModelOptions {
                     CalibrationSource::Automatic
                 },
                 strict_calibration: self.strict_calibration,
+                row_fp8: crate::row_fp8(),
                 served_identity: Some(ServedIdentity { model: snapshot_repo.as_deref().unwrap_or(source), revision }),
             },
         )

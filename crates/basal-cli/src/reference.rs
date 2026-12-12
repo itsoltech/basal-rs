@@ -31,6 +31,7 @@ pub fn bench_item(rec: &Value) -> Result<Item> {
         name: rec.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| rec["index"].to_string()),
         kind,
         keys: (0..options.len()).map(|i| i.to_string()).collect(),
+        scalar_keys: None,
         legend: if kind == QType::Score { options.iter().map(|o| Value::String(o.clone())).collect() } else { vec![] },
         lang: lang_of(&format!("{state}{question}")),
         options,

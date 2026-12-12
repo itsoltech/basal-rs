@@ -380,21 +380,15 @@ impl<'a> Profile<'a> {
         Self { model, engine: "think", gauge: None }
     }
 
-    pub(crate) fn load(dir: &Path, model: &'a str, cfg: &Value, two_way: bool) -> Result<Self> {
-        if !two_way {
-            return Ok(Self { model, engine: "bf16", gauge: None });
-        }
-        // Cortex Edge and Compact both carry U1 metadata. Only Edge defaults to the FP8 file.
-        let path = dir.join("u1a16_gauge_meta.json");
-        let gauge = path.try_exists()?.then(|| read_json(&path)).transpose()?;
-        let engine = if cfg["model_type"] == "llama" {
+    pub(crate) fn new(model: &'a str, cfg: &Value, two_way: bool, row_fp8: bool, gauge: Option<Value>) -> Self {
+        let engine = if two_way && cfg["model_type"] == "llama" {
             "llamagraph"
-        } else if gauge.as_ref().is_some_and(|g| g["physical_compact"] != true) {
+        } else if row_fp8 || gauge.as_ref().is_some_and(|g| g["physical_compact"] != true) {
             "fp8"
         } else {
             "bf16"
         };
-        Ok(Self { model, engine, gauge })
+        Self { model, engine, gauge }
     }
 
     /// The VarLoop options recorded by the released Edge and Compact checkpoints.
@@ -447,7 +441,7 @@ impl<'a> Profile<'a> {
         // The released Edge temperatures are fitted on FP8 projections. Dense
         // projections and dequantized U1 weights do not reproduce its thresholds.
         if self.engine == "fp8" {
-            return Ok(Some("Edge calibration assumes FP8 arithmetic".into()));
+            return Ok(Some("native projections do not certify upstream FP8 thresholds".into()));
         }
         if bindings.iter().any(Option::is_some) {
             let content = provenance.model_content_id(dir)?;

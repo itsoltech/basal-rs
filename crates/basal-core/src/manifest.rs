@@ -123,6 +123,8 @@ pub struct ModelLoadOptions<'a> {
     pub layout: Option<PromptLayout>,
     pub calibration: CalibrationSource<'a>,
     pub strict_calibration: bool,
+    /// Select the FP8 temperature file for dense Cortex as well as Edge.
+    pub row_fp8: bool,
     /// When unavailable here, the application must call `calibration_provenance.check_identity` later.
     pub served_identity: Option<ServedIdentity<'a>>,
 }
@@ -415,15 +417,27 @@ impl ModelManifest {
             );
         }
         let name = basal.get("name").and_then(Value::as_str).context("basal.json: name")?;
-        if name.starts_with("basal-cortex-") {
+        let cortex = name.starts_with("basal-cortex-");
+        if cortex {
             ensure!(
                 two_way.is_some() && dir.join("varloop.json").is_file(),
                 "Cortex requires two_way and varloop.json"
             );
-            if name.ends_with("-edge") || name.ends_with("-compact") {
-                let gauge = read_json(&dir.join("u1a16_gauge_meta.json"))?;
-                ensure!(gauge["name"] == name, "U1 metadata does not match the Cortex checkpoint");
-            }
+        }
+        let required = cortex && (name.ends_with("-edge") || name.ends_with("-compact"));
+        let gauge_path = dir.join("u1a16_gauge_meta.json");
+        let gauge = if required || (two_way.is_some() && gauge_path.try_exists()?) {
+            let value = read_json(&gauge_path)?;
+            ensure!(!required || value["name"] == name, "U1 metadata does not match the Cortex checkpoint");
+            Some(value)
+        } else {
+            None
+        };
+        if options.row_fp8 {
+            ensure!(
+                cortex && gauge.as_ref().is_none_or(|v| v["physical_compact"] != true),
+                "row FP8 requires Cortex without physical Compact"
+            );
         }
         let profile = if matches!(options.calibration, CalibrationSource::Off) {
             None
@@ -431,7 +445,7 @@ impl ModelManifest {
             Some(crate::calibration::Profile::thinking(name))
         } else {
             let model = options.served_identity.map_or(name, |identity| identity.model);
-            Some(crate::calibration::Profile::load(dir, model, &cfg, two_way.is_some())?)
+            Some(crate::calibration::Profile::new(model, &cfg, two_way.is_some(), options.row_fp8, gauge))
         };
         let (mut calibration, calibration_provenance, calibration_unvalidated) =
             crate::calibration::load(dir, options, layout, orders, profile.as_ref())?;

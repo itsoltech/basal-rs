@@ -359,7 +359,21 @@ pub struct Engine<B: Backend> {
 }
 
 impl<B: Backend> Engine<B> {
-    pub fn new(manifest: ModelManifest, backend: B) -> Result<Self> {
+    pub fn new(mut manifest: ModelManifest, backend: B) -> Result<Self> {
+        // A library caller can load a generic manifest before choosing a CUDA implementation.
+        if manifest.two_way.is_some()
+            && manifest.calibration_provenance.content_sha256.is_some()
+            && manifest.calibration_unvalidated.is_none()
+        {
+            let execution = backend.describe();
+            if execution["gemma_fp8"] == "row" || execution["u1_gemm"] == "fused" {
+                ensure!(
+                    !manifest.calibration_provenance.strict,
+                    "native FP8/U1 is not certified by the supplied calibration"
+                );
+                manifest.invalidate_limits("native FP8/U1 execution is not certified, only temperatures retained");
+            }
+        }
         let tok = BasalTokenizer::load_for(&manifest.dir.join("tokenizer.json"), manifest.chat_style)?;
         if manifest.chat_style != ChatStyle::Qwen35 && tok.token_id(&manifest.bos_token).is_none() {
             bail!("bos token {} is not in the vocabulary", manifest.bos_token);
@@ -1081,7 +1095,7 @@ impl<B: Backend> Engine<B> {
                             None,
                         )?;
                         redo.orders.remove(0);
-                        if let Some(error) = self.prepared_context_error(&redo) {
+                        if let Some(error) = self.prepared_context_error(&redo, || plan.owner(i - off)) {
                             // Discard the reversed orders already queued for this plan; skip its other questions.
                             reverse.truncate(queued);
                             owners.truncate(queued);
@@ -1164,10 +1178,11 @@ impl<B: Backend> Engine<B> {
                 for g in round {
                     self.check_stop()?;
                     let mut sub = l.item.clone();
+                    sub.scalar_keys = None;
                     sub.keys = g.iter().map(|&i| l.item.keys[i].clone()).collect();
                     sub.options = g.iter().map(|&i| l.item.options[i].clone()).collect();
                     let p = self.prepare_orders(sub, if last { 2 } else { strategy.screen_orders })?;
-                    if let Some(error) = self.prepared_context_error(&p) {
+                    if let Some(error) = self.prepared_context_error(&p, || &l.item.name) {
                         // `large` is in plan order, so this plan's queued groups (also those of its other grouped
                         // questions) form the tail. Discard them all, keeping both vectors aligned.
                         while owners.last().is_some_and(|&(queued, _, _)| large[queued].owner == l.owner) {
@@ -1353,7 +1368,7 @@ impl<B: Backend> Engine<B> {
                     images.as_ref(),
                     None,
                 )?;
-                if let Some(error) = self.prepared_context_error(&redo) {
+                if let Some(error) = self.prepared_context_error(&redo, || plan.owner(i)) {
                     if images.is_some() {
                         // Media never truncates. Refuse before starting the higher-detail session.
                         errors[pi].push(error);
@@ -1384,13 +1399,14 @@ impl<B: Backend> Engine<B> {
         Ok(usage)
     }
 
-    fn prepared_context_error(&self, prepared: &Prepared) -> Option<crate::request::FieldError> {
+    fn prepared_context_error<'a>(
+        &self,
+        prepared: &Prepared,
+        owner: impl FnOnce() -> &'a str,
+    ) -> Option<crate::request::FieldError> {
         let limit = self.manifest.config.max_positions();
         let longest = prepared.orders.iter().map(|o| o.input_ids.len()).max().unwrap_or(0);
-        (longest > limit).then(|| {
-            let name = prepared.item.name.split('#').next().unwrap_or(&prepared.item.name);
-            crate::planner::context_error(name, longest, limit, &self.manifest.name)
-        })
+        (longest > limit).then(|| crate::planner::context_error(owner(), longest, limit, &self.manifest.name))
     }
 
     fn run_media_plan(&mut self, plan: &RequestPlan) -> Result<PlanOutput> {
@@ -1432,7 +1448,7 @@ impl<B: Backend> Engine<B> {
                             None,
                         )?;
                         reverse.orders.remove(0);
-                        if let Some(error) = self.prepared_context_error(&reverse) {
+                        if let Some(error) = self.prepared_context_error(&reverse, || plan.owner(i)) {
                             return Ok((PlanOutput { context_errors: vec![error], ..Default::default() }, Vec::new()));
                         }
                         owners.push(i);
@@ -1512,7 +1528,7 @@ impl<B: Backend> Engine<B> {
             out.thoughts = vec![None; out.finals.len()];
             if plan.thinking.mode == ThinkMode::Off
                 || plan.truncated.is_some()
-                || (plan.reread.is_some() && plan.media.is_some())
+                || plan.media.is_some()
                 || !out.context_errors.is_empty()
             {
                 continue;
@@ -1586,18 +1602,16 @@ impl<B: Backend> Engine<B> {
             max_options: self.manifest.prompt_format.max_options(),
             context: self.manifest.config.max_positions(),
             tokenizer: self.tok.clone(),
-            thinking: self.thinking.is_some(),
-            early_exit: self
-                .backend
-                .early_exit_caps()
-                .map(|caps| caps.available().into_iter().map(str::to_owned).collect())
-                .unwrap_or_default(),
+            thinking: self.thinking.as_ref().map(|t| t.caps.clone()),
+            early_exit: self.backend.early_exit_caps().cloned(),
+            orders: self.manifest.orders,
+            max_prompt_bytes: crate::budget::MAX_TEXT_BYTES,
         }
     }
 
     /// [`Engine::decide`] with the conventions of an endpoint dialect.
     pub fn decide_as(&mut self, body: &Value, dialect: crate::request::Dialect) -> Result<Value, DecideError> {
-        if dialect == crate::request::Dialect::Upstream && crate::ranking::contains_rank(body) {
+        if dialect == crate::request::Dialect::Upstream && crate::ranking::needs_session(body) {
             let mut session = self.rank_settings().start(body.clone(), crate::rank::MAX_CANDIDATES)?;
             while let Some((part, sub)) = session.work()? {
                 session.accept(part, self.decide_ordinary(&sub, dialect))?;
@@ -1892,6 +1906,20 @@ pub struct RequestPlan {
     pub(crate) auto_reverse: Option<crate::planner::ReverseTokens>,
 }
 
+impl RequestPlan {
+    /// Resolve a branch via the plan, never by parsing a user-supplied name. Only used on errors.
+    pub(crate) fn owner(&self, index: usize) -> &str {
+        for question in &self.questions {
+            if let QuestionPlan::Multi { item, parts } = question {
+                if parts.contains(&index) {
+                    return &item.name;
+                }
+            }
+        }
+        &self.prepared[index].item.name
+    }
+}
+
 /// `meta.think` of an enabled server's answer: `tokens` of a successful thought, otherwise unused (off, ineligible,
 /// skipped).
 fn set_think_meta(answer: &mut Value, tokens: Option<u64>) {
@@ -1970,13 +1998,16 @@ pub fn plan_response(model: &str, plan: &RequestPlan, out: &PlanOutput) -> Resul
         .sum();
     let input_tokens: usize =
         plan.prepared.iter().flat_map(|p| &p.orders).map(|o| o.input_ids.len()).sum::<usize>() + out.final_round_tokens;
-    let mut response = json!({"model": model, "usage": {"input_tokens": input_tokens, "output_tokens": 0,
+    let mut response = json!({"model": model, "answers": null, "usage": {"input_tokens": input_tokens, "output_tokens": 0,
                                                              "questions": plan.questions.len(), "branches": branches}});
     response["answers"] = Value::Object(answers);
     response["usage"]["longest_prompt_tokens"] = out.longest_prompt_tokens.into();
     if plan.thinking.enabled {
         response["usage"]["think_questions"] = out.think_questions.into();
         response["usage"]["output_tokens"] = out.think_tokens.into();
+        if out.think_questions != 0 {
+            response["usage"]["reasoning_tokens"] = out.think_tokens.into();
+        }
     }
     if let Some(truncated) = plan.truncated {
         response["usage"]["truncated"] = json!(truncated);

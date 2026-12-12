@@ -93,6 +93,7 @@ pub(crate) fn choice_item(name: String, state: &str, question: &str, options: Ve
         name,
         kind: QType::Choice,
         keys: (0..options.len()).map(|i| format!("o{i}")).collect(),
+        scalar_keys: None,
         options,
         legend: vec![],
         state: state.to_string(),

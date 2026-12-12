@@ -137,7 +137,7 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
     entry["prefix_cache"] = (cache.template_entries != 0 || cache.state_budget_bytes != 0).into();
     if cache.state_budget_bytes != 0 {
         entry["state_cache_bits"] = config.get("state_cache_bits").cloned().unwrap_or_else(|| 16.into());
-        entry["state_cache_match"] = "exact".into();
+        entry["state_cache_match"] = "prefix".into();
     }
     if entry["orders"] == "auto" {
         entry["orders_auto"] = json!(engine.auto_orders());
@@ -163,6 +163,11 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
         entry["varloop_passes"] = v["passes"].clone();
         entry["varloop_exit_tau"] = v["exit_tau"].clone();
         entry["varloop_options"] = v.clone();
+    }
+    if config["gemma_fp8"] == "row" {
+        entry["fp8_scaling"] = "row".into();
+        entry["fp8_bf16_layers"] = 2.into();
+        entry["fp8_accum"] = "fast".into();
     }
     entry["decision_rules"] = manifest.decision_rules();
     Ok(entry)

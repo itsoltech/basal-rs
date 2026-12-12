@@ -641,6 +641,12 @@ impl<'a> PlanContext<'a> {
             crate::systemone::check_features(body)?;
         }
         let native = dialect == crate::request::Dialect::Upstream;
+        if native && self.budget.is_bounded() && crate::ranking::contains_rank(body) {
+            return Err(UnboundedFeature(
+                "rank requires the online subrequest queue and cannot use a single offline plan".into(),
+            )
+            .into());
+        }
         let per_question = native && crate::options::validate(body)?;
         let mut errors = serde_json::Map::new();
         // Keep any trace copy, failed questions and dependencies inside the background slot.
@@ -821,19 +827,18 @@ impl<'a> PlanContext<'a> {
             None
         };
         let ev: Vec<&Item> = req.items.iter().filter(|it| it.evidence).collect();
-        if media.is_some() && !ev.is_empty() {
-            return Err(DecideError::Unsupported(vec![crate::request::FieldError::new(
-                vec!["body".into(), "questions".into(), ev[0].name.clone().into(), "evidence".into()],
-                "evidence is not available with media",
-                "unsupported_feature",
-            )])
-            .into());
-        }
         if !ev.is_empty() {
             let mut errs = Vec::new();
             for it in ev {
                 let loc = vec!["body".into(), "questions".into(), it.name.clone().into(), "evidence".into()];
-                if self.manifest.two_way.is_some() {
+                if media.is_some() || it.multi_spec().is_some() {
+                    let msg = if media.is_some() {
+                        "evidence is not available with media"
+                    } else {
+                        "evidence is not supported for multi"
+                    };
+                    errs.push(crate::request::FieldError::new(loc, msg, "unsupported_feature"));
+                } else if self.manifest.two_way.is_some() {
                     errs.push(crate::request::FieldError::new(
                         loc,
                         "evidence is available only for a causal decision prompt",
@@ -924,10 +929,10 @@ impl<'a> PlanContext<'a> {
     /// With adaptive orders also returns the token lengths of the reversed-order prompts of the probe.
     fn context_lengths(&self, plan: &RequestPlan) -> Result<ContextLengths, PlanError> {
         let limit = self.manifest.config.max_positions();
-        let mut errs = Vec::new();
+        let mut oversized: Vec<(&str, usize)> = Vec::new();
         let mut request_longest = 0;
         let mut reverse = (self.manifest.orders == OptionOrders::Auto).then_some(ReverseTokens::default());
-        for p in &plan.prepared {
+        for (i, p) in plan.prepared.iter().enumerate() {
             self.check_stop()?;
             // a transient probe of every option order (at most three times this question's buffers, plus the
             // tokenizer's transient per prompt byte), returned at the end of this iteration
@@ -971,11 +976,12 @@ impl<'a> PlanContext<'a> {
             let longest = possible.as_ref().unwrap_or(p).orders.iter().map(|o| o.input_ids.len()).max().unwrap_or(0);
             request_longest = request_longest.max(longest);
             if longest > limit {
-                let name = p.item.name.split('#').next().unwrap_or(&p.item.name).to_string();
-                if errs.iter().any(|e: &crate::request::FieldError| e.loc.get(2) == Some(&Value::from(name.clone()))) {
-                    continue;
+                let name = plan.owner(i);
+                // The planner emits all branches of each question contiguously.
+                match oversized.last_mut() {
+                    Some((previous, max)) if *previous == name => *max = (*max).max(longest),
+                    _ => oversized.push((name, longest)),
                 }
-                errs.push(context_error(&name, longest, limit, &self.manifest.name));
             }
         }
         if self.truncates() && plan.media.is_none() {
@@ -1001,6 +1007,7 @@ impl<'a> PlanContext<'a> {
                 lengths.truncate(crate::prompt::MAX_OPTIONS);
                 lengths.sort_unstable_by_key(|&(i, _)| i);
                 let mut sub = item.clone();
+                sub.scalar_keys = None;
                 sub.keys = lengths.iter().map(|&(i, _)| item.keys[i].clone()).collect();
                 sub.options = lengths.iter().map(|&(i, _)| item.options[i].clone()).collect();
                 self.check_stop()?;
@@ -1008,14 +1015,20 @@ impl<'a> PlanContext<'a> {
                 let probe = self.prepare_orders_for(sub, 2, None)?;
                 let longest = probe.orders.iter().map(|o| o.input_ids.len()).max().unwrap_or(0);
                 request_longest = request_longest.max(longest);
-                if longest > limit && !errs.iter().any(|e| e.loc.get(2) == Some(&Value::from(item.name.clone()))) {
-                    errs.push(context_error(&item.name, longest, limit, &self.manifest.name));
+                if longest > limit {
+                    if let Some((_, max)) = oversized.iter_mut().find(|(name, _)| *name == item.name) {
+                        *max = (*max).max(longest);
+                    } else {
+                        oversized.push((&item.name, longest));
+                    }
                 }
                 drop(probe);
                 self.budget.release_attempt(before);
             }
         }
-        Ok(ContextLengths { reverse, longest: request_longest, errors: errs })
+        let errors =
+            oversized.into_iter().map(|(name, len)| context_error(name, len, limit, &self.manifest.name)).collect();
+        Ok(ContextLengths { reverse, longest: request_longest, errors })
     }
 
     /// Replacing the state preserves the original language, questions and options.
@@ -1191,10 +1204,23 @@ impl<'a> PlanContext<'a> {
                     .filter(|_| plan.media.is_none())
                     .and_then(|k| self.manifest.certified(k, crate::request::QType::Choice));
             }
-            let keys = it.keys.clone();
-            if let Some(m) = it.multi_spec_mut() {
-                if let Some(fallback) = m.rules.fallback.filter(|_| m.rules.fallback_threshold.is_none()) {
-                    let id = crate::sets::label_set_id(&keys, &m.labels, &keys[fallback])?;
+            if let Some(m) = it.multi_spec() {
+                if let Some(fallback) =
+                    m.rules.fallback.filter(|_| plan.media.is_none() && m.rules.fallback_threshold.is_none())
+                {
+                    let id = if let Some(keys) = it.scalar_keys.as_deref() {
+                        // sets.label_set_id uses str(key) for each pair but the typed fallback itself.
+                        let names: Vec<_> = keys
+                            .iter()
+                            .map(|k| match k {
+                                Value::Bool(_) | Value::Null => crate::trace::repr(k),
+                                _ => crate::pyjson::text(k),
+                            })
+                            .collect();
+                        crate::sets::label_set_id(&names, &m.labels, &keys[fallback])?
+                    } else {
+                        crate::sets::label_set_id(&it.keys, &m.labels, &it.keys[fallback])?
+                    };
                     if let Some(threshold) = self
                         .manifest
                         .multi_calibration
@@ -1205,8 +1231,10 @@ impl<'a> PlanContext<'a> {
                         if !(threshold.is_finite() && (0.0..=1.0).contains(&threshold)) {
                             return Err(anyhow::anyhow!("calibration: invalid fallback threshold").into());
                         }
-                        m.rules.fallback_threshold = Some(threshold);
-                        m.rules.fallback_threshold_source = Some("calibration");
+                        if let Some(m) = it.multi_spec_mut() {
+                            m.rules.fallback_threshold = Some(threshold);
+                            m.rules.fallback_threshold_source = Some("calibration");
+                        }
                     }
                 }
             }
@@ -1221,6 +1249,7 @@ impl<'a> PlanContext<'a> {
                     let mut sub = it.clone();
                     sub.name = format!("{}#{k}", it.name);
                     sub.kind = crate::request::QType::Noul;
+                    sub.scalar_keys = None;
                     sub.keys = vec!["true".into(), "false".into()];
                     sub.question = crate::request::multi_question(it.lang, &it.question, label);
                     sub.ext = crate::request::Ext::None;
@@ -1251,6 +1280,7 @@ impl<'a> PlanContext<'a> {
                         None => None,
                     };
                     let mut sub = it.clone();
+                    sub.scalar_keys = None;
                     sub.keys = g.iter().map(|&i| it.keys[i].clone()).collect();
                     sub.options = g.iter().map(|&i| it.options[i].clone()).collect();
                     parts.push(plan.prepared.len());
@@ -1425,6 +1455,7 @@ pub fn result_bound(model: &str, plan: &RequestPlan) -> u64 {
             .iter()
             .map(|k| escaped(k).saturating_add(2))
             .chain(item.legend.iter().map(json_bound))
+            .chain(item.scalar_keys.as_deref().unwrap_or_default().iter().map(json_bound))
             .chain(item.options.iter().map(|o| escaped(o)))
             .sum();
         let answer = 256u64
@@ -1440,15 +1471,35 @@ pub fn result_bound(model: &str, plan: &RequestPlan) -> u64 {
     bytes.min(MAX_RESULT_BYTES)
 }
 
-/// Heap bytes of an item (strings, keys, options, legend) with a fixed allowance for its extension.
+/// Heap bytes of an item, including the original scalar keys and full-form cost rows.
 pub(crate) fn item_bytes(it: &Item) -> u64 {
     let strings: u64 =
         [it.name.capacity(), it.state.capacity(), it.question.capacity()].iter().map(|n| *n as u64).sum();
     let lists: u64 =
         it.keys.iter().chain(&it.options).map(|s| s.capacity() as u64 + std::mem::size_of::<String>() as u64).sum();
     let legend: u64 = it.legend.iter().map(|v| json_value_bound(1, json_bound(v))).sum();
-    // `ext` (multi rules, act/tool specs) holds labels and keys of the same item: bounded by its strings again
-    std::mem::size_of::<Item>() as u64 + strings.saturating_mul(2) + lists.saturating_mul(2) + legend + 4096
+    let scalar_keys = it
+        .scalar_keys
+        .as_deref()
+        .map_or(0, |keys| json_value_bound(keys.len() as u64, keys.iter().map(json_bound).sum()));
+    let mut costs = 0;
+    if let crate::request::Ext::Act(a) = &it.ext {
+        costs += a.defer.as_ref().map_or(0, String::capacity) as u64;
+        if let crate::request::ActCosts::Full(rows) = &a.costs {
+            costs += std::mem::size_of_val(rows.as_slice()) as u64;
+            for row in rows {
+                costs += (row.action.capacity() + std::mem::size_of_val(row.costs.as_slice())) as u64;
+            }
+        }
+    }
+    // Multi and tool specs retain labels and keys covered by the second copy of the item strings.
+    std::mem::size_of::<Item>() as u64
+        + strings.saturating_mul(2)
+        + lists.saturating_mul(2)
+        + legend
+        + scalar_keys
+        + costs
+        + 4096
 }
 
 /// Upper bound of a packed row of `orders` (ids, positions, nodes, parents and readouts per token).

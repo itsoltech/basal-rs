@@ -355,10 +355,22 @@ pub fn architecture_projection_shapes(cfg: &basal_core::architecture::Architectu
     let Architecture::Gemma4(c) = cfg else {
         return Ok(projection_shapes(cfg.llama()?));
     };
+    gemma_projection_shapes(c, |_| true)
+}
+
+/// Dense GEMMs needed by the selected decoder layers, deduplicated after excluding
+/// projections handled by dedicated quantized kernels.
+pub fn gemma_projection_shapes(
+    c: &basal_core::architecture::GemmaConfig,
+    dense: impl Fn(usize) -> bool,
+) -> Result<Vec<(usize, usize)>> {
     c.validate()?;
     let h = c.hidden;
     let mut shapes = std::collections::BTreeSet::new();
-    for layer in &c.layers {
+    for (i, layer) in c.layers.iter().enumerate() {
+        if !dense(i) {
+            continue;
+        }
         let q = layer.heads.checked_mul(layer.head_dim).context("Gemma query shape overflow")?;
         let kv = layer.kv_heads.checked_mul(layer.head_dim).context("Gemma KV shape overflow")?;
         shapes.extend([(q, h), (h, q), (layer.intermediate, h), (h, layer.intermediate)]);

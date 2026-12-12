@@ -997,7 +997,7 @@ async fn dispatch(
     let admitted = app.metrics.as_ref().map(|metrics| metrics.admitted(model));
     // Look the route up while `model` still borrows the body, which request hashing may take below.
     let route = &app.routes[model];
-    let ranked = if dialect == Dialect::Upstream && basal_core::ranking::contains_rank(&body) {
+    let ranked = if dialect == Dialect::Upstream && basal_core::ranking::needs_session(&body) {
         Some(app.rank_models[model].clone())
     } else {
         None

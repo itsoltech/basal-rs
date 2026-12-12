@@ -49,7 +49,11 @@ impl Rules {
 }
 
 /// Stable upstream calibration key: compact UTF-8 JSON of sorted (key, label) pairs and the fallback key.
-pub fn label_set_id(keys: &[String], labels: &[String], fallback: &str) -> anyhow::Result<String> {
+pub fn label_set_id(
+    keys: &[String],
+    labels: &[String],
+    fallback: &(impl Serialize + ?Sized),
+) -> anyhow::Result<String> {
     use sha2::{Digest, Sha256};
     let mut pairs: Vec<_> = keys.iter().zip(labels).collect();
     pairs.sort_unstable();
@@ -162,6 +166,7 @@ pub(crate) fn select(keys: &[String], p: &[f64], spec: &crate::request::MultiSpe
     order.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
     let one_ok = spec.min.unwrap_or(0) <= 1 && spec.max.is_none_or(|n| n >= 1);
     let mut chosen = "labels";
+    let mut forced_one = false;
     let (mut indices, mut score) = if rules.objective == Objective::Threshold {
         let mut indices: Vec<usize> = order.iter().copied().filter(|&i| p[i] >= spec.threshold).collect();
         if let Some(max) = spec.max {
@@ -170,6 +175,7 @@ pub(crate) fn select(keys: &[String], p: &[f64], spec: &crate::request::MultiSpe
         }
         if let Some(min) = spec.min {
             if (indices.len() as i64) < min {
+                forced_one = min == 1;
                 indices = order.iter().copied().take(min.max(0) as usize).collect();
             }
         }
@@ -200,7 +206,7 @@ pub(crate) fn select(keys: &[String], p: &[f64], spec: &crate::request::MultiSpe
         if rules.objective == Objective::Threshold {
             let mut best = None;
             for &i in &alone {
-                if p[i] >= spec.threshold && best.is_none_or(|j| p[i] > p[j]) {
+                if (forced_one || p[i] >= spec.threshold) && best.is_none_or(|j| p[i] > p[j]) {
                     best = Some(i);
                 }
             }

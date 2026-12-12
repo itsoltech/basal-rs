@@ -330,6 +330,8 @@ pub(crate) fn gemma_decoder_bytes(
         u1_layers: Vec<usize>,
         #[serde(default)]
         u1_embed: bool,
+        #[serde(default)]
+        physical_compact: bool,
     }
 
     ensure!(host_layers <= cfg.layers.len(), "gemma_host_layers exceeds the layer count");
@@ -359,7 +361,7 @@ pub(crate) fn gemma_decoder_bytes(
     } else {
         bytes.host += table;
     }
-    let fp8 = crate::row_fp8() && cfg.text_only && cfg.moe.is_none() && host_layers == 0;
+    let fp8 = crate::row_fp8() && !gauge.physical_compact && cfg.text_only && cfg.moe.is_none() && host_layers == 0;
     for (i, layer) in cfg.layers.iter().enumerate() {
         let mut heads = 2 * layer.heads as u64; // Q and O
         if !layer.shared_kv {
