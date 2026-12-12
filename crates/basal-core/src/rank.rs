@@ -1,14 +1,22 @@
 //! Portable two-stage ranking from upstream basal/rank.py. A caller submits one screening
 //! request per chunk and, when needed, one choice over the best screening scores.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::ops::Range;
 
 use serde_json::{json, Map, Value};
 
 use crate::trace::{quote, repr};
-use crate::{budget::MAX_TEXT_BYTES, prompt::Lang, pyjson, request::truthy};
+use crate::{
+    budget::{self, MAX_TEXT_BYTES},
+    prompt::Lang,
+    pyjson,
+    request::truthy,
+    DecideError,
+};
 
 /// Default cap across all rank questions in a request.
 pub const MAX_CANDIDATES: usize = 10_000;
@@ -31,10 +39,28 @@ enum Context {
     Shortlist,
 }
 
+// Measure a repeated label without copying or rescanning it for every candidate.
+enum Fragment<'a> {
+    Text(&'a str),
+    Name(usize),
+}
+
+// One space and a one-based decimal position follow each label.
+fn entry_bytes(label: usize, position: usize) -> usize {
+    label.saturating_add(2 + position.ilog10() as usize)
+}
+
 #[derive(Clone, Debug)]
 struct Part {
     indices: Range<usize>,
+    bytes: usize,
     recorded: bool,
+}
+
+impl Part {
+    fn new(indices: Range<usize>) -> Self {
+        Self { indices, bytes: 0, recorded: false }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +76,7 @@ struct Score {
 pub struct Rank {
     name: String,
     instructions: String,
+    placeholders: usize,
     candidates: Vec<Candidate>,
     label: String,
     title: Option<String>,
@@ -76,11 +103,13 @@ impl Rank {
                 return Err(format!("{field} is not available on a rank question"));
             }
         }
-        let Some(instructions) = q["instructions"].as_str().filter(|s| s.contains(PLACEHOLDER)) else {
+        let instructions = q["instructions"].as_str().unwrap_or_default();
+        let placeholders = instructions.matches(PLACEHOLDER).count();
+        if placeholders == 0 {
             return Err("a rank question needs instructions that name the candidate with {candidate}, \
                         e.g. \"Does {candidate} answer the question?\""
                 .into());
-        };
+        }
         let candidates = candidates(&q["candidates"], cap)?;
         let mut keys = HashMap::with_capacity(candidates.len());
         for (i, candidate) in candidates.iter().enumerate() {
@@ -123,6 +152,7 @@ impl Rank {
         Ok(Self {
             name: name.into(),
             instructions: instructions.into(),
+            placeholders,
             candidates,
             label: label.into(),
             title,
@@ -162,17 +192,21 @@ impl Rank {
         if !fields["media"].is_null() || !fields["images"].is_null() {
             return Err("rank questions do not take media".into());
         }
+        let whole = self.try_whole(max_branches) && fits(&self.screen_body(state, fields, 0..self.len())?);
+        self.parts = self.plan_parts(max_branches, whole)?;
+        Ok(())
+    }
+
+    fn try_whole(&self, max_branches: usize) -> bool {
+        self.chunk == Some(0) && self.len() <= max_branches && self.screen_text_fits(self.len())
+    }
+
+    fn plan_parts(&self, max_branches: usize, whole: bool) -> Result<Vec<Part>, String> {
         let auto = max_branches.clamp(1, CHUNK);
-        let chunk = self.chunk.unwrap_or(auto);
-        let size = if chunk != 0 {
-            chunk
-        } else if self.len() <= max_branches
-            && self.screen_text_fits(self.len())
-            && fits(&self.screen_body(state, fields, 0..self.len())?)
-        {
-            self.len()
-        } else {
-            auto
+        let size = match self.chunk {
+            Some(0) if whole => self.len(),
+            Some(0) | None => auto,
+            Some(size) => size,
         };
         let parts = pack(&self.candidates, size);
         if self.context == Context::Screen && self.top > 0 && parts.len() > 1 {
@@ -187,21 +221,61 @@ impl Rank {
         if self.name_bytes(self.top).saturating_mul(2) > MAX_TEXT_BYTES {
             return Err("rank choice exceeds the host prompt budget; lower top".into());
         }
-        self.parts = parts;
-        Ok(())
+        Ok(parts)
     }
 
     fn name_bytes(&self, count: usize) -> usize {
-        (1..=count).fold(0usize, |n, i| n.saturating_add(self.label.len() + 2 + i.ilog10() as usize))
+        (1..=count).fold(0usize, |n, i| n.saturating_add(entry_bytes(self.label.len(), i)))
     }
 
     // Bound the multiplicative expansion of label and instructions before allocating the body.
     // The usual prompt budget still applies to the rendered questions and their shared state.
     fn screen_text_fits(&self, count: usize) -> bool {
-        let occurrences = self.instructions.matches(PLACEHOLDER).count();
+        let occurrences = self.placeholders;
         let literal = self.instructions.len() - occurrences * PLACEHOLDER.len();
         literal.saturating_mul(count).saturating_add(self.name_bytes(count).saturating_mul(occurrences + 1))
             <= MAX_TEXT_BYTES
+    }
+
+    // Measure against the same budget as a rendered body. A failed whole-list
+    // probe falls back to normal packing. A failed part is reported at dispatch.
+    pub(crate) fn probe_bytes(&self, state: usize) -> Option<usize> {
+        self.try_whole(budget::MAX_BRANCHES).then(|| self.screen_sizes(state)(0..self.len()))
+    }
+
+    pub(crate) fn prepare_session(&mut self, state: usize, probe: Option<usize>, whole: bool) -> Result<(), String> {
+        let mut parts = self.plan_parts(budget::MAX_BRANCHES, whole)?;
+        if let (Some(bytes), [part]) = (probe, parts.as_mut_slice()) {
+            part.bytes = bytes;
+        } else {
+            let size = self.screen_sizes(state);
+            for part in &mut parts {
+                part.bytes = size(part.indices.clone());
+            }
+        }
+        self.parts = parts;
+        Ok(())
+    }
+
+    fn screen_sizes(&self, state: usize) -> impl Fn(Range<usize>) -> usize + '_ {
+        let literal = budget::string_bytes(&self.instructions) - self.placeholders * PLACEHOLDER.len();
+        let label = budget::escaped_bytes(&self.label);
+        let base = self.listing_base(state);
+        move |indices| {
+            let count = indices.len();
+            let shared = self.listing_bytes(base, label, indices);
+            (1..=count).fold(0usize, |total, i| {
+                let name = entry_bytes(label, i);
+                let instructions = literal.saturating_add(name.saturating_mul(self.placeholders));
+                total.saturating_add(budget::rank_question_bytes(shared, instructions, None))
+            })
+        }
+    }
+
+    pub(crate) fn screen_bytes(&self, part: usize) -> Result<usize, DecideError> {
+        // Session cursors always point at a part prepared for the session's immutable state.
+        let part = &self.parts[part];
+        budget::check(part.bytes, part.indices.len())
     }
 
     /// Number of screening requests, excluding the optional final choice.
@@ -219,49 +293,82 @@ impl Rank {
         let mut questions = Map::with_capacity(indices.len());
         for n in 0..indices.len() {
             let mut question = json!({"type": "noul"});
-            question["instructions"] = self.instructions.replace(PLACEHOLDER, &self.entry_name(n)).into();
+            question["instructions"] = self.screen_instruction(n).into();
             questions.insert(n.to_string(), question);
         }
         body(fields, self.listing(state, indices), questions)
+    }
+
+    pub(crate) fn screen_instruction(&self, n: usize) -> String {
+        self.instructions.replace(PLACEHOLDER, &self.entry_name(n))
     }
 
     fn entry_name(&self, n: usize) -> String {
         format!("{} {}", self.label, n + 1)
     }
 
-    fn listing(&self, state: &str, indices: impl Iterator<Item = usize>) -> String {
+    /// State and separator are shared by all listings, in either order. Include the
+    /// two string quotes here so the list only contributes its escaped contents.
+    pub(crate) fn state_bytes(state: &str) -> usize {
+        let separator = if state.is_empty() { 0 } else { budget::escaped_bytes("\n\n") };
+        budget::string_bytes(state).saturating_add(separator)
+    }
+
+    fn listing_base(&self, state: usize) -> usize {
+        self.title.as_deref().map_or(state, |title| {
+            state.saturating_add(budget::escaped_bytes(title)).saturating_add(budget::escaped_bytes(":\n"))
+        })
+    }
+
+    fn listing_bytes(&self, mut bytes: usize, label: usize, indices: impl Iterator<Item = usize>) -> usize {
+        self.write_entries(indices, |part| {
+            bytes = bytes.saturating_add(match part {
+                Fragment::Text(s) => budget::escaped_bytes(s),
+                Fragment::Name(i) => entry_bytes(label, i),
+            });
+        });
+        bytes
+    }
+
+    pub(crate) fn listing(&self, state: &str, indices: impl Iterator<Item = usize>) -> String {
         let mut out = String::new();
+        if !state.is_empty() && !self.candidates_first {
+            out.push_str(state);
+            out.push_str("\n\n");
+        }
         if let Some(title) = &self.title {
             out.push_str(title);
             out.push_str(":\n");
         }
+        self.write_entries(indices, |part| match part {
+            Fragment::Text(text) => out.push_str(text),
+            Fragment::Name(i) => write!(out, "{} {i}", self.label).expect("writing to a String cannot fail"),
+        });
+        if !state.is_empty() && self.candidates_first {
+            out.push_str("\n\n");
+            out.push_str(state);
+        }
+        out
+    }
+
+    fn write_entries(&self, indices: impl Iterator<Item = usize>, mut push: impl FnMut(Fragment<'_>)) {
+        use Fragment::{Name, Text};
         let mut previous = None;
         for (n, i) in indices.enumerate() {
             if n > 0 {
-                out.push('\n');
+                push(Text("\n"));
             }
             let candidate = &self.candidates[i];
-            let group = candidate.group.as_ref().map(|s| {
-                let mut flat = String::new();
-                append_lines(&mut flat, s, " ");
-                flat
-            });
+            let group = candidate.group.as_deref().map(flat_group);
             if let Some(g) = group.as_ref().filter(|_| group != previous) {
-                out.push('[');
-                out.push_str(g);
-                out.push_str("]\n");
+                push(Text("["));
+                push(Text(g));
+                push(Text("]\n"));
             }
             previous = group;
-            out.push_str(&self.entry_name(n));
-            out.push_str(": ");
-            append_lines(&mut out, &candidate.text, "\n  ");
-        }
-        if state.is_empty() {
-            out
-        } else if self.candidates_first {
-            [out.as_str(), "\n\n", state].concat()
-        } else {
-            [state, "\n\n", &out].concat()
+            push(Name(n + 1));
+            push(Text(": "));
+            append_lines(&candidate.text, "\n  ", |line| push(Text(line)));
         }
     }
 
@@ -301,13 +408,45 @@ impl Rank {
     /// Return the final choice body, or None when no choice is required. Options are presented
     /// in input order and keyed by the original zero-based candidate indices.
     pub fn choice(&self, state: &str, fields: &Value) -> Result<Option<Value>, String> {
-        let (head, _) = self.split_scores()?;
-        if head.is_empty() {
+        let short = self.shortlist()?;
+        if short.is_empty() {
             return Ok(None);
         }
+        self.choice_body(state, fields, short).map(Some)
+    }
+
+    pub(crate) fn shortlist(&self) -> Result<Vec<usize>, String> {
+        let (head, _) = self.split_scores()?;
         let mut short: Vec<_> = head.iter().map(|s| s.index).collect();
         short.sort_unstable();
-        let shared = self.context != Context::Shortlist && self.chunks() == 1;
+        Ok(short)
+    }
+
+    fn shared(&self) -> bool {
+        self.context != Context::Shortlist && self.chunks() == 1
+    }
+
+    pub(crate) fn choice_bytes(&self, state: usize, short: &[usize]) -> Result<usize, DecideError> {
+        let shared = self.shared();
+        let base = self.listing_base(state);
+        let label = budget::escaped_bytes(&self.label);
+        let listing = if shared {
+            self.listing_bytes(base, label, 0..self.len())
+        } else {
+            self.listing_bytes(base, label, short.iter().copied())
+        };
+        let criteria = budget::object_bytes(short.iter().enumerate().map(|(n, &i)| {
+            let key = 3 + i.max(1).ilog10() as usize; // Zero-based index in quotes.
+            let position = if shared { i } else { n };
+            (key, entry_bytes(label, position + 1).saturating_add(2))
+        }));
+        let bytes =
+            budget::rank_question_bytes(listing, budget::string_bytes(&self.choice_instructions), Some(criteria));
+        budget::check(bytes, 1)
+    }
+
+    pub(crate) fn choice_body(&self, state: &str, fields: &Value, short: Vec<usize>) -> Result<Value, String> {
+        let shared = self.shared();
         let state =
             if shared { self.listing(state, 0..self.len()) } else { self.listing(state, short.iter().copied()) };
         let mut criteria = Map::with_capacity(short.len());
@@ -318,7 +457,7 @@ impl Rank {
                                   "criteria": null, "option_keys": "hide"});
         question["criteria"] = Value::Object(criteria);
         let questions = Map::from_iter([("choice".into(), question)]);
-        body(fields, state, questions).map(Some)
+        body(fields, state, questions)
     }
 
     /// Combine the screening results and optional full choice response into one rank answer.
@@ -461,33 +600,43 @@ fn pack(candidates: &[Candidate], size: usize) -> Vec<Part> {
     for group in candidates.chunk_by(|a, b| a.group.is_some() && a.group == b.group) {
         let end = offset + group.len();
         if start < offset && end - start > size {
-            parts.push(Part { indices: start..offset, recorded: false });
+            parts.push(Part::new(start..offset));
             start = offset;
         }
         while end - start > size {
-            parts.push(Part { indices: start..start + size, recorded: false });
+            parts.push(Part::new(start..start + size));
             start += size;
         }
         offset = end;
     }
-    parts.push(Part { indices: start..offset, recorded: false });
+    parts.push(Part::new(start..offset));
     parts
 }
 
+const BREAKS: [char; 10] = ['\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}'];
+
+fn flat_group(group: &str) -> Cow<'_, str> {
+    if !group.contains(BREAKS) {
+        return Cow::Borrowed(group);
+    }
+    let mut flat = String::with_capacity(group.len());
+    append_lines(group, " ", |line| flat.push_str(line));
+    Cow::Owned(flat)
+}
+
 /// Python separator.join(text.splitlines()), including CRLF and no extra line after a trailing break.
-fn append_lines(out: &mut String, mut text: &str, separator: &str) {
-    const BREAKS: [char; 10] = ['\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}'];
+fn append_lines(mut text: &str, separator: &str, mut push: impl FnMut(&str)) {
     while let Some((i, line_break)) = text.match_indices(BREAKS).next() {
-        out.push_str(&text[..i]);
+        push(&text[..i]);
         text = &text[i + line_break.len()..];
         if line_break == "\r" {
             text = text.strip_prefix('\n').unwrap_or(text);
         }
         if !text.is_empty() {
-            out.push_str(separator);
+            push(separator);
         }
     }
-    out.push_str(text);
+    push(text);
 }
 
 fn body(fields: &Value, state: String, questions: Map<String, Value>) -> Result<Value, String> {

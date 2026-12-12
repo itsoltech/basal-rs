@@ -7,8 +7,23 @@ use basal_core::{
 };
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::TryAcquireError;
+
+impl From<DecideError> for DispatchError {
+    fn from(error: DecideError) -> Self {
+        Self::Api(error)
+    }
+}
+
+fn admit(app: &App, permits: &mut JobPermits, expanded: &mut bool, bytes: usize) -> Result<(), DispatchError> {
+    if !*expanded && bytes > super::LARGE_INPUT_BYTES {
+        super::BodyLimits::reserve_large(app, &mut permits.large)?;
+        *expanded = true;
+    }
+    Ok(())
+}
 
 async fn submit(
     app: &App,
@@ -35,22 +50,28 @@ async fn submit(
 }
 
 pub(super) async fn execute(
-    app: &App,
+    app: &Arc<App>,
     route: &Route,
     body: Value,
     settings: Settings,
-    permits: JobPermits,
+    mut permits: JobPermits,
     review: Option<&super::decisions::Review>,
 ) -> Result<Result<Value, DecideError>, DispatchError> {
     let cap = app.rank_max_candidates;
-    // Even planning chunk=0 can build a screen to check whether the entire list fits.
+    // Keep both permits in the blocking task even if the client disconnects
+    // while chunk=0 is checking the whole list against the model context.
     let reserve = || app.rank_permits.clone().acquire_owned();
     let first = reserve().await.map_err(|_| DispatchError::Stopped)?;
-    let (result, mut permits, mut first) =
-        tokio::task::spawn_blocking(move || (settings.start(body, cap), permits, Some(first)))
-            .await
-            .map_err(|e| DispatchError::Api(DecideError::Internal(e.into())))?;
-    let mut session = result.map_err(DispatchError::Api)?;
+    let planning = Arc::clone(app);
+    let (result, mut permits, mut first, mut expanded) = tokio::task::spawn_blocking(move || {
+        let mut expanded = false;
+        let session =
+            settings.start_with_admission(body, cap, |bytes| admit(&planning, &mut permits, &mut expanded, bytes));
+        (session, permits, Some(first), expanded)
+    })
+    .await
+    .map_err(|e| DispatchError::Api(DecideError::Internal(e.into())))?;
+    let mut session = result?;
     // Bound the *expanded* working set too. One screen can already account for 32 MiB
     // of text before tokenization and backend staging. Do not retain all 10k screens.
     let window = (app.max_inflight / 2).clamp(1, 16);
@@ -71,25 +92,9 @@ pub(super) async fn execute(
                     Err(TryAcquireError::Closed) => return Err(DispatchError::Stopped),
                 }
             };
-            let Some((part, body)) = session.work().map_err(DispatchError::Api)? else { break };
-            let size = match basal_core::request::prepared_input_bytes(&body) {
-                Ok(size) => size,
-                Err(error) => {
-                    // A rejected screen or choice is still one of the session's outstanding parts.
-                    session.accept(part, Err(error)).map_err(DispatchError::Api)?;
-                    continue;
-                }
-            };
+            let work = session.work_with_admission(|size| admit(app, &mut permits, &mut expanded, bytes + size))?;
+            let Some((part, body, size)) = work else { break };
             bytes += size;
-            // A small request may repeat the full candidate list for every prompt.
-            // Admit the session's expanded window once, and retain its permit in
-            // queued jobs even if the caller disconnects during a screen.
-            if bytes > super::LARGE_INPUT_BYTES && permits.large.is_none() {
-                super::BodyLimits::reserve_large(app, &mut permits.large)?;
-                if app.response_cache.is_some() {
-                    super::response_cache::remember_limits(super::BodyLimits { expanded: true, media: false });
-                }
-            }
             let child = JobPermits {
                 job,
                 large: permits.large.clone(),
@@ -101,7 +106,12 @@ pub(super) async fn execute(
         let Some((result, size)) = pending.next().await else { break };
         bytes -= size;
         let (part, reply) = result?;
-        session.accept(part, reply).map_err(DispatchError::Api)?;
+        session.accept(part, reply)?;
+    }
+    // The cache is task-local. A probe can require admission even when all
+    // dispatched parts fit the small window or failed in per-question mode.
+    if expanded && app.response_cache.is_some() {
+        super::response_cache::remember_limits(super::BodyLimits { expanded: true, media: false });
     }
     Ok(session.finish())
 }
