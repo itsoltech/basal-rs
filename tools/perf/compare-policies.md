@@ -7,6 +7,9 @@ pewności oraz te same modele użyte pojedynczo. **Główny cel to najwyżej
 ręczną ocenę.** Wynik jest eksploracyjny. Nie daje gwarancji ryzyka
 produkcyjnego i nie zmienia konfiguracji serwera.
 
+[Raport z pomiaru na 2526 poleceniach](../../reports/cascade-policies-2026-12-12/README.md)
+podaje adres publicznego archiwum, sumy kontrolne i sposób odtworzenia analizy.
+
 ## Odtworzenie
 
 Potrzebujesz Pythona 3.8+ z biblioteką standardową. Wskaż istniejący

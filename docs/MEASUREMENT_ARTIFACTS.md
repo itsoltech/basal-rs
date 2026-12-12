@@ -38,6 +38,14 @@ które odczytują archiwizowane wyniki, powinny przyjmować katalog przez
 To konwencja dla takich runnerów, np. `tools/perf/run-w4a16-cloud.py` i
 `tools/perf/run-layer-split-cloud.py`; CLI basal nie ma tej opcji.
 
+## Trzy modele na jednym GPU i porównanie reguł
+
+[Raport z 2526 polskich poleceń](../reports/cascade-policies-2026-12-12/README.md)
+podaje URI, SHA-256 i sposób odtworzenia wyników. W archiwum katalog
+`reports/cascade-policies-2026-12-12/` zawiera rozkłady, porównanie reguł,
+dane serwera trzech modeli i pomiary CUDA. Korpus MASSIVE 1.1 jest na
+licencji CC BY 4.0. Opis zmian i atrybucję zawiera `quality/massive/CORPUS.md`.
+
 ## Cortex Max, Edge i dobór progów kaskady
 
 [Raport z pomiarów CUDA i doboru progów](../reports/cortex-routing-2026-12-12/README.md)
