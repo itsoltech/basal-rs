@@ -8,24 +8,25 @@ konta i magazyn zadań serwera Rust nie konfigurują procesu Python.
 
 ## Instalacja przed uruchomieniem
 
-Użyj osobnego środowiska. Pakiet `basal` 2.x zajmował ten sam katalog co
-`basal-engine`. Wskaż bezwzględną ścieżkę do zaufanego interpretera w tym
-środowisku. Przykład zakłada Linuksa, kartę NVIDIA i sterownik zgodny z CUDA 12.8.
+Użyj osobnego środowiska z Pythonem 3.10 lub nowszym. Pakiet `basal` 2.x
+zajmował ten sam katalog co `basal-engine`. Wskaż bezwzględną ścieżkę do
+zaufanego interpretera w tym środowisku. Przykład zakłada Linuksa, kartę
+NVIDIA i sterownik zgodny z CUDA 12.8.
 
 ```sh
 uv venv --python 3.12 "$HOME/basal-305"
 export BASAL_PYTHON="$HOME/basal-305/bin/python"
 uv pip install --python "$BASAL_PYTHON" torch==2.11.0 torchvision==0.26.0 \
   --index-url https://download.pytorch.org/whl/cu128
-uv pip install --python "$BASAL_PYTHON" 'basal-sdk==3.0.5' \
-  'basal-engine[fp8,media,finetune,gguf-export,navigate,pdf]==3.0.5'
+uv pip install --python "$BASAL_PYTHON" \
+  'basal-engine[fp8,media,finetune,gguf-export,navigate,pdf,mcp]==3.0.5'
 uv pip check --python "$BASAL_PYTHON"
 basal navigate build --help
 ```
 
 Wybierz potrzebne dodatki w nawiasie. Do narzędzi HTTP wystarczy
-`basal-engine==3.0.5` z zależnościami, w tym Torch (na CPU wybierz indeks
-`https://download.pytorch.org/whl/cpu`). Pakiet przypina `basal-sdk==3.0.5`
+`basal-engine==3.0.5` z zależnościami, w tym `torch>=2.11,<2.15` (na CPU wybierz
+indeks `https://download.pytorch.org/whl/cpu`). Pakiet przypina `basal-sdk==3.0.5`
 i `transformers==5.17.0`. Zapisz zestaw wersji także dla zależności pośrednich
 przez `uv pip freeze --python "$BASAL_PYTHON" > basal-305-requirements.txt`.
 W nowym środowisku na takiej samej platformie zainstaluj najpierw te same
@@ -39,7 +40,8 @@ wersje Torch i torchvision z tego samego indeksu, a potem resztę przez
 | `finetune` | Trening LoRA z PEFT. Zaplanuj miejsce na model wynikowy i adapter. |
 | `gguf-export`, `gguf` | Pierwszy służy do eksportu. Drugi instaluje llama-cpp-python do inferencji w trybie `gguf`. |
 | `navigate`, `pdf` | Klasteryzacja stron przez scikit-learn oraz czytanie PDF przez pypdf 6.21.2. |
-| `mlx`, `vllm`, `tpu`, `mcp` | Odpowiednio Apple Silicon z natywnym Pythonem 3.11+, vLLM z własnym zestawem zależności Torch, eksperymentalny TPU na Linuksie z Pythonem 3.12+ i MCP upstream. Zobacz [instalację dla danej platformy](https://github.com/rkinas/basal/blob/v3.0.5/docs/INSTALL.md). |
+| `mcp` | Instaluje `mcp>=2.3,<3` dla `mcp-upstream` i `serve-upstream --mcp on`. |
+| `mlx`, `vllm`, `tpu` | Odpowiednio Apple Silicon z natywnym Pythonem 3.11+, vLLM z własnym zestawem zależności Torch i eksperymentalny TPU na Linuksie z Pythonem 3.12+. Zobacz [instalację dla danej platformy](https://github.com/rkinas/basal/blob/v3.0.5/docs/INSTALL.md). |
 
 Wagi i pozostałe pliki pobierz osobno przed uruchomieniem. Poniższe polecenie
 pobiera Basal 3.0 Mini w [rewizji z katalogu Rust](../crates/basal-cli/src/models.rs).
@@ -59,13 +61,16 @@ Klienci HTTP, router i zewnętrzne usługi nadal mogą łączyć się z siecią.
 
 `basal help navigate` wyświetla lokalny opis. Po ustawieniu `BASAL_PYTHON`
 `basal navigate --help` i `basal navigate search --help` pokazują już pełną pomoc
-z pakietu. Ta sama zasada dotyczy innych poleceń z tej strony. W pomocy upstreamu
-`basal-NAME` odpowiada `basal NAME` z dwoma wyjątkami.
+z pakietu. Ta sama zasada dotyczy innych poleceń z tej strony. CLI udostępnia
+[wszystkie 20 programów pakietu](https://github.com/rkinas/basal/blob/v3.0.5/pyproject.toml).
+W pomocy upstreamu `basal-NAME` odpowiada `basal NAME` z czterema wyjątkami.
 
 | Program Python | Wywołanie w CLI | Odrębne polecenie Rust |
 |---|---|---|
 | `basal-serve` | `basal serve-upstream` | `basal serve` uruchamia natywny serwer |
 | `basal-prepare` | `basal prepare-upstream` | `basal prepare` pokazuje prompty, tokeny i wiersze żądania bez GPU, również z `--upstream` |
+| `basal-bench` | `basal bench-upstream` | `basal bench` mierzy silnik Rust z `--reference` i `--out` |
+| `basal-mcp` | `basal mcp-upstream` | `basal mcp` łączy stdio z `/v1/basal` bez Pythona |
 
 Opcje Rust podaj przed nazwą polecenia. Po nazwie zachowaj składnię upstreamu,
 łącznie z separatorem `--` routera. CLI wywołuje interpreter z `-I` bez powłoki,
@@ -76,18 +81,19 @@ CLI, więc Ctrl-C, pozostałe sygnały i kod zakończenia obsługuje program ups
 Używaj zaufanego środowiska, kodu konwertera i plików modeli. Izolacja importów
 Pythona nie ogranicza dostępu do plików.
 
-## Serwowanie i router
+## Serwowanie
 
-Poniższe przykłady to osobne uruchomienia. Jawne `--mode` pozwala kontrolować
-wybór trybu. Bez tej opcji obowiązuje automatyczny dobór przez upstream.
+Przykłady to osobne uruchomienia z lokalnymi wagami. Bez `--mode` upstream
+dobiera tryb na podstawie sprzętu i modelu. Listę trybów, w tym `int8`,
+`nvfp4`, `gguf`, `ollama`, `llamacpp`, `vllm`, `sglang`, `strix` i `tpu`,
+podaje `basal serve-upstream --help`. Sprawdź wymagania dla swoich wag
+w [instrukcji instalacji](https://github.com/rkinas/basal/blob/v3.0.5/docs/INSTALL.md#engines).
 
 ```sh
 basal serve-upstream --model ./models/basal-3.0-mini --mode fast \
   --llama-graph on --template-prefix off --port 8000
-basal serve-upstream --model ./models/basal-cortex-1.0-edge --mode fp8
-basal serve-upstream --model ./models/basal-cortex-1.0-max --mode fast \
-  --varloop-passes 2 --varloop-contrast-omega 0.10
-basal serve-upstream --model ./models/dual --mode fast --dual-reading prefix
+basal serve-upstream --model ./models/basal-3.0-mini-MLX-8bit --mode mlx --mlx-forward metal
+basal serve-upstream --model ./models/basal-omni-1.0-mini --mode eager --media on
 basal serve-upstream --model ./models/basal-2.0-mini --mode eager --adapter ./lora
 basal serve-upstream --model ./models/basal-2.0-mini --mode fast --reread 0.7
 basal prepare-upstream --model ./models/basal-2.0-mini --mode fast --out ./prepared
@@ -95,32 +101,181 @@ basal serve-upstream --model ./models/basal-2.0-mini --mode fast --prepared ./pr
 ```
 
 - Dla Basal 3.0 na CUDA włącz `--llama-graph on`, dla Mini wyłącz też prefiks
-  szablonu. `--mode fp8` obsługuje m.in. odpowiednie wagi ModelOpt i Cortex Edge.
-  Wyniki i certyfikowane progi zależą od precyzji oraz ustawień modelu.
-- W Cortex `--varloop-auto auto` korzysta z ustawień checkpointu, w tym V6/V7.
-  `--varloop-auto off` wyłącza automatyczne ustawienia, wyuczone wagi nadal działają.
-  `--varloop-exit-tau off` wymusza wszystkie przebiegi. Dodatnia wartość
-  `--varloop-contrast-omega` włącza LoopCD.
-- Model z `two_way` i `prefix_bidir` w `basal.json` obsługuje `--dual-reading auto`,
-  `two-way` lub `prefix`. W trybie automatycznym kilka pytań może współdzielić
-  dwukierunkowy prefiks. Media lub pusty stan wymuszają odczyt dwukierunkowy
-  całego promptu. `--reread` ponawia odczyt niepewnych odpowiedzi na kompatybilnych
-  modelach jednokierunkowych.
-- `prepare-upstream` kompiluje grafy na GPU CUDA dla określonej konfiguracji.
-  Użyj tych samych opcji przy serwowaniu. Katalog zawiera kod wykonywalny, więc
-  korzystaj wyłącznie z zaufanych artefaktów. `--prepared off` wyłącza ich ładowanie.
+  szablonu. Dotyczy to również wersji `-FP8` z `--mode fp8`. W trybie `mlx`
+  modele dwukierunkowe wymagają `--mlx-forward metal`.
+- `--media on` wymaga modelu z odpowiednim enkoderem. Do `/v1/basal` lub
+  `/v1/systemone` wyślij obrazy i audio w `media` jako base64 albo użyj
+  `multipart/form-data` z częścią JSON `request` i plikami `media`.
+- `--adapter` przyjmuje LoRA PEFT lub mlx-lm. Dla GGUF najpierw użyj
+  `fuse-adapter`, a potem `export-gguf`. Nie nakładaj adaptera na checkpoint FP8.
+- `--reread 0.7` ponawia odczyt niepewnych odpowiedzi na pytania wyboru
+  i tak/nie w krótkich żądaniach (domyślnie do 2048 tokenów w najdłuższym
+  prompcie). Drugi odczyt powtarza stan na zgodnym modelu formatu 2.
+  `--reread-combine mean` uśrednia logarytmy prawdopodobieństw, `second` bierze
+  tylko drugi odczyt. Z `--media on` można też podać `--reread-image 560`
+  jako budżet tokenów obrazu w drugim odczycie.
+- `prepare-upstream` zapisuje skompilowane kernele dla danej konfiguracji CUDA.
+  Użyj tych samych ustawień przy serwowaniu. Grafy CUDA są rejestrowane przy
+  każdym starcie. Katalog zawiera kod wykonywalny, więc korzystaj wyłącznie
+  z zaufanych artefaktów. `--prepared off` wyłącza ich ładowanie.
 
-`router` może kierować ruch do istniejących replik HTTP albo uruchomić własne
-procesy Python na wskazanych GPU. Po `--` przekaż opcje `serve-upstream`.
-Ustawienia `--blend`, `--escalate`, `--route` i `--fallback` mogą zmienić model
-odpowiadający na żądanie lub ujawnić treść innemu serwerowi.
+### Obciążenie i powtarzalność
+
+W trybie `fast` opcje `--max-batch` i `--batch-window-ms` sterują wielkością
+grup i czasem oczekiwania na następne żądania. `--long-lane auto` pozwala
+oddzielić długie dokumenty od krótkich żądań na obsługiwanych modelach.
+`--deterministic` przetwarza po jednym żądaniu i wyklucza `--state-cache-gb`
+oraz `--prefix-cache on`. Skutki dla wydajności i wyników sprawdź przez
+`loadtest` oraz `loadtest --determinism N` na tym samym serwerze.
+
+Pamięć stanu jest wspólna dla klientów. Na zgodnych modelach jednokierunkowych
+z grafami CUDA `--state-cache-dir` wraz z `--state-cache-gb` przechowuje także
+na dysku tokeny, z których można odtworzyć tekst. Chroń katalog jak dane wejściowe.
+Osobna opcja `--response-cache-mb` przechowuje gotowe odpowiedzi, z podziałem
+według klucza przy `--api-keys`. Wyłącz ją przy pomiarach silnika i zbieraniu
+próby audytowej (`--review-sample`).
+
+### Odczyt dwukierunkowy, prefiks i izolacja opcji
+
+Sposób odczytu określają [metadane w `basal.json`](https://github.com/rkinas/basal/blob/v3.0.5/basal/prompt.py).
+Katalogi `dual`, `prefix` i `isolated` poniżej oznaczają odpowiednio wytrenowane
+modele Gemma 4. Samo dopisanie pola do pliku nie wystarczy.
+
+```sh
+basal serve-upstream --model ./models/dual --mode fast --dual-reading auto
+basal serve-upstream --model ./models/prefix --mode fast --state-cache-gb 2
+basal serve-upstream --model ./models/isolated --mode eager --eager-forward basal
+```
+
+- Przy **`two_way`** warstwy globalne czytają cały prompt w obu kierunkach.
+  Po przekroczeniu `max_prompt` dla promptu lub `max_record` dla żądania
+  odczyt jest jednokierunkowy (domyślnie 4096 i 8192 tokeny).
+  Model z samym `two_way` nie współdzieli stanu między pytaniami. Wyklucza
+  `--soam on`, pamięć podręczną stanu i `--reread`.
+- Przy **`prefix_bidir`** model czyta w obu kierunkach prefiks do końca stanu
+  (powyżej `max_prefix`, domyślnie 4096 tokenów, w jednym kierunku).
+  Pytania korzystają z niego w układzie `canonical` lub grupami w `header`.
+  W trybie `fast` opcja `--state-cache-gb` pozwala zachować cały prefiks na GPU.
+  `--prefix-cache on` dotyczy samego szablonu i jest tu niedozwolone, podobnie
+  jak `--template-prefix on`, `--batches compact` i `--reread`. Model z samym
+  `prefix_bidir` obsługuje tylko tekst.
+- **Dual** łączy `two_way` i `prefix_bidir` (także w polu
+  `dual.modes.prefix_header.prefix_bidir`). `--dual-reading auto` wybiera `two-way` dla jednego
+  pytania, a `prefix` dla kilku. Można wskazać `--dual-reading two-way` lub
+  `--dual-reading prefix`. Media lub brak prefiksu stanu wymuszają `two-way`
+  nawet przy wyborze `prefix`. Pamięć stanu działa tylko przy odczycie prefiksu.
+- Przy **`option_isolation`** każda opcja czyta stan, pytanie i własny blok na tej
+  samej pozycji początkowej. Dopiero odpowiedź widzi wszystkie bloki.
+  Wymagany jest odczyt jednokierunkowy w formacie 2, tylko tekst, `--mode eager`
+  i `--eager-forward basal`, bez SOAM, pamięci stanu, `--prefix-cache on` i `--reread`.
+  Osobną funkcją jest uśrednianie kolejności opcji (`--orders 2` lub
+  `--order-average K`), które wymaga odpowiedniej kalibracji.
+
+### Cortex i LoopCD
+
+[Basal Cortex 1.0](https://github.com/rkinas/basal/blob/v3.0.5/docs/RELEASE_NOTES_3_0_5.md)
+wymaga GPU NVIDIA i przyjmuje tekst. Dla Max, Expert, Ultra i Ultra Compact użyj
+`--mode fast`, dla wariantów Edge użyj `--mode fp8`. Domyślnie silnik czyta
+`default_passes` i `default_exit_tau` z `varloop.json`. Przy dwóch przebiegach
+osiągnięcie progu pewności po pierwszym pozwala pominąć drugi.
+
+```sh
+basal serve-upstream --model ./models/basal-cortex-1.0-edge --mode fp8
+basal serve-upstream --model ./models/basal-cortex-1.0-max --mode fast --varloop-passes 1
+basal serve-upstream --model ./models/basal-cortex-1.0-max --mode fast \
+  --varloop-passes 2 --varloop-exit-tau off
+VARLOOP_CD_OUTLIER_THRESH=8.0 VARLOOP_CD_RMS_MATCH=1 \
+  basal serve-upstream --model ./models/basal-cortex-1.0-max --mode fast \
+    --varloop-contrast-omega 0.10
+```
+
+`--varloop-passes 1` ogranicza odczyt do jednego przebiegu. `--varloop-exit-tau`
+przyjmuje próg od 0 do 1 lub `off` dla wszystkich zadanych przebiegów.
+Dodatnia wartość `--varloop-contrast-omega` włącza LoopCD. Silnik wzmacnia
+różnicę między stanem końcowym a pierwszym bez kolejnego przebiegu.
+W przykładzie zmienne środowiskowe wyłączają z tej korekty wartości
+odstające i wyrównują RMS. `--varloop-auto off` wyłącza automatyczne ustawienia
+checkpointu. Wyuczone wagi `pass2_lora`, `pass_embed` i kontrolerów V6/V7 nadal
+działają. Z adapterem silnik pomija automatyczny próg wczesnego wyjścia.
+Po zmianie trybu, precyzji lub adaptera sprawdź ponownie kalibrację.
+
+### MCP i czat
+
+```sh
+basal mcp-upstream --url http://127.0.0.1:8000 --timeout 60
+basal mcp-upstream --url http://127.0.0.1:8000 --tree tree.jsonl
+basal serve-upstream --model ./models/basal-2.0-mini --mode fast --mcp on --mcp-tree tree.jsonl
+basal serve-upstream --model ./models/basal-2.0-mini --mode eager \
+  --chat sidecar --chat-url http://127.0.0.1:8100 --chat-name chat
+```
+
+`mcp-upstream` łączy klienta MCP przez stdio z działającym serwerem HTTP
+(`/v1/systemone`, opcjonalnie `--model` i klucz z `BASAL_API_KEY`).
+Dla serwera Rust wybierz `--systemone-dialect upstream`.
+`serve-upstream --mcp on` udostępnia MCP przez HTTP pod `/mcp`. Oba warianty oferują `decide`
+i `decide_many`. Drzewo z `navigate build` dodaje `navigate` i `read_page`.
+Parametry wyszukiwania w JSON podaj przez `--navigate` z `--tree` w stdio lub
+`--mcp-navigate` z `--mcp-tree` w HTTP.
+
+Eksperymentalny `--chat sidecar` udostępnia `/v1/chat/completions`. W przykładzie
+działający serwer czatu obsługuje model o nazwie `chat`. Aby uruchomić własny
+proces vLLM, zastąp `--chat-url` i `--chat-name` opcjami `--chat-model ./chat`
+i `--chat-python` ze ścieżką do Pythona z vLLM. Tryby z grafami CUDA wymagają
+także `--graph-memory-gb`. Nie łącz tego trybu z `--mode fast-exit`,
+`--chat-classify on` ani `--think auto`. Opcja `--chat-classify on` obsługuje na
+tej samej ścieżce [specjalny format klasyfikacji](https://github.com/rkinas/basal/blob/v3.0.5/docs/API.md).
+[`--think auto`](https://github.com/rkinas/basal/blob/v3.0.5/docs/THINKING.md)
+dotyczy tylko Basal 2.0 4.5B z wagami `think/`.
+
+## Router i kaskady
+
+`router` kieruje ruch do działających replik HTTP albo uruchamia procesy
+Python na wskazanych GPU. Po `--` przekaż opcje `serve-upstream`.
+Poniżej każde polecenie uruchamia osobną konfigurację routera.
 
 ```sh
 basal router --replicas http://127.0.0.1:8001 http://127.0.0.1:8002 --port 8000
 basal router --gpus 0,1 --port 8000 -- --model ./models/basal-2.0-mini --mode fast
+basal router --replicas http://127.0.0.1:8001 \
+  --escalate http://127.0.0.1:8002 --escalate-below 0.8 \
+  --escalate http://127.0.0.1:8003 --escalate-below 0.9
+basal router --replicas http://127.0.0.1:8003 \
+  --blend http://127.0.0.1:8002 --blend http://127.0.0.1:8001 --blend-weights 0.6 0.2 0.2
+basal router --replicas http://127.0.0.1:8001 \
+  --fallback http://127.0.0.1:8100/v1 --fallback-model chat --fallback-below 0.7
 ```
 
+- **Kaskada** wysyła dalej tylko pytania, których najwyższe prawdopodobieństwo
+  jest poniżej progu danego poziomu. Każde `--escalate` dodaje poziom. Podaj
+  jeden próg z przedziału (0, 1] na poziom lub pomiń wszystkie (domyślnie 0,8).
+  W przykładzie pytanie przechodzi z portu 8001 na 8002 poniżej 0,8 i dalej
+  na 8003, jeśli druga odpowiedź jest poniżej 0,9. Niedostępny kolejny poziom
+  pozostawia poprzednią odpowiedź. Pytania `multi` i `rank` nie przechodzą dalej.
+- **`--blend`** uśrednia prawdopodobieństwa zwykłych pytań `choice`, `noul`
+  i `score`. Pierwsza waga dotyczy `--replicas`, każda następna kolejnego
+  `--blend`. Wynik ma `calibrated: false`. Wyklucza `--escalate` i `--fallback`.
+- **`--fallback`** po ostatniej uzyskanej odpowiedzi może przekazać niepewne
+  pytanie `choice` do czatu zgodnego z OpenAI. Pomija żądania z mediami oraz
+  pytania z `coverage`, `max_error` lub `evidence`. Przy błędzie zachowuje
+  odpowiedź Basal. Klucz czatu pobiera z `BASAL_FALLBACK_API_KEY`.
+- **`--route cyrillic=http://127.0.0.1:8201`** wybiera pulę według pisma
+  dominującego w stanie. `--state-holders on` i `--prefix-affinity on` pomagają
+  ponownie trafić do repliki znającej stan lub jego początek.
+
+Kaskada, blend i fallback dotyczą `/v1/basal` i `/v1/systemone`. W tych trybach
+router ocenia `ask_if` na końcowych odpowiedziach i odrzuca żądania
+z `decision_rule`. Z tymi opcjami lub `--route` wysyłaj JSON, bo router
+odrzuca multipart. Używaj zaufanych adresów. Repliki otrzymują treść żądania
+i klucz klienta, a czat fallback może otrzymać dokument, pytanie i opcje.
+Zobacz [opis routera i serwera](https://github.com/rkinas/basal/blob/v3.0.5/docs/SERVING.md).
+
 ## Decyzje, kalibracja i etykiety
+
+[API 3.0.5](https://github.com/rkinas/basal/blob/v3.0.5/docs/QUESTION_TYPES.md)
+przyjmuje `choice`, `noul`, `score`, `multi` oraz eksperymentalne `act`, `tool`
+i `rank`. Serwer odrzuca typy `classify`, `verify`, `compress`, `extract`
+oraz pole `facts` w żądaniu, także z wartością `"off"`. Wartości pochodne
+oblicz przed wysłaniem `state`.
 
 Do współpracy z [serwerem Rust](SYSTEM_ONE.md) wybierz `--systemone-dialect upstream`.
 Na czas zbierania danych wskaż jedną instancję z jednym modelem. Narzędzia
@@ -186,6 +341,7 @@ url=http://127.0.0.1:8000
 basal run --input requests.jsonl --output answers.jsonl --url "$url/v1/systemone"
 basal loadtest --url "$url/v1/systemone" --synthetic 1500 --concurrency 16
 basal selfcheck --url "$url" --reference ref.json
+basal bench-upstream --model ./models/basal-2.0-mini --modes eager-fp32 fast --lat-n 39
 basal agree --model ./models/basal-2.0-mini --backends eager fast
 basal viz --model ./models/basal-2.0-mini --port 8080
 ```
@@ -198,10 +354,21 @@ basal viz --model ./models/basal-2.0-mini --port 8080
   prawdopodobieństwa bez obciążenia i pod obciążeniem. `selfcheck` wymaga
   zgodnego modelu bez kalibracji oraz pliku referencyjnego. Zwraca kod 1,
   gdy zgodność poza bliskimi remisami jest poniżej `--gate` (domyślnie 0,98).
+- `bench-upstream` mierzy opóźnienie i przepustowość bez serwera Basal oraz
+  zgodność wyborów z pierwszym trybem na liście `--modes`. Używa przykładów
+  z pakietu albo plików `--questions` w formacie JSONL (`state`, `question`,
+  `options`, opcjonalny indeks `gold`). Potrzeba co najmniej sześciu przykładów
+  pasujących do modelu. `--out` zapisuje JSON. Osobne tryby
+  `--identity` i `--order-check` sprawdzają odpowiednio zgodność obliczeń
+  na CUDA oraz wpływ kolejności opcji. Każdy ma własne `--help`.
 - `agree` porównuje backendy upstreamu z referencją, domyślnie `eager-fp32`.
+  Dla modeli z `prefix_bidir` (w tym dual), układem `header` lub izolacją opcji
+  użyj `selfcheck`. `agree` i zwykły pomiar `bench-upstream` odrzucają te modele.
   [Natywne porównania](BENCHMARKS.md) wykonują `export` i `compare`.
-  `viz` ładuje własny model i pokazuje lokalnie prompty, odczyty warstw
-  i decyzje. Pole `"trace":true` żądania HTTP daje uzasadnienie decyzji bez tego UI.
+- `viz` ładuje własny model i pokazuje lokalnie prompty, odczyty warstw
+  i decyzje. Pole `"trace":true` żądania HTTP zwraca opis decyzji dla każdego
+  pytania. Dla `rank` wypełnione są `action` i `reason`, a pozostałe pola
+  opisu mają wartość `null`.
 
 ## Wyszukiwanie w dokumentach
 

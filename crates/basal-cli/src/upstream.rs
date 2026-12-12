@@ -21,12 +21,16 @@ pub(crate) enum Command {
     Finetune(Arguments),
     /// Check a live server against reference probabilities (Python)
     Selfcheck(Arguments),
+    /// Measure latency and throughput across inference modes (Python, basal-bench)
+    BenchUpstream(Arguments),
     /// Compare inference backends on the same prompts (Python)
     Agree(Arguments),
     /// Measure HTTP latency, throughput or determinism (Python)
     Loadtest(Arguments),
     /// Stream JSONL requests to a running server and write JSONL answers (Python)
     Run(Arguments),
+    /// Bridge MCP over stdio to a running server (Python, basal-mcp)
+    McpUpstream(Arguments),
     /// Convert a checkpoint to GGUF or fix an existing GGUF tokenizer (Python)
     ExportGguf(Arguments),
     /// Prepare compiled CUDA graph kernels for serve-upstream (Python, basal-prepare)
@@ -71,9 +75,11 @@ impl Command {
             Self::Feedback(a) => ("feedback", a),
             Self::Finetune(a) => ("finetune", a),
             Self::Selfcheck(a) => ("selfcheck", a),
+            Self::BenchUpstream(a) => ("bench-upstream", a),
             Self::Agree(a) => ("agree", a),
             Self::Loadtest(a) => ("loadtest", a),
             Self::Run(a) => ("run", a),
+            Self::McpUpstream(a) => ("mcp-upstream", a),
             Self::ExportGguf(a) => ("export-gguf", a),
             Self::PrepareUpstream(a) => ("prepare-upstream", a),
             Self::Attach(a) => ("attach", a),
