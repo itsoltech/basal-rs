@@ -35,6 +35,7 @@ pub struct CalibrationProvenance {
     pub identity_warning: Option<String>,
     fitted_model: Option<String>,
     fitted_revision: Option<String>,
+    content_verified: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -45,11 +46,14 @@ impl CalibrationProvenance {
     /// Only explicit files require identity checks. A warning preserves temperatures and certificates;
     /// strict mode refuses the file. Call again with the configured identity if it was not known at load time.
     pub fn check_identity(&self, served: ServedIdentity<'_>) -> Result<Option<String>, CalibrationIdentityError> {
-        let warning = if self.explicit && !self.off {
-            calibration_identity_mismatch(self.fitted_model.as_deref(), self.fitted_revision.as_deref(), served)
-        } else {
-            None
-        };
+        // A local copy can have a different directory name. Two known HF revisions still need comparison.
+        let both_revisions = self.fitted_revision.as_deref().is_some_and(|s| !s.is_empty())
+            && served.revision.is_some_and(|s| !s.is_empty());
+        if !self.explicit || self.off || (self.content_verified && !both_revisions) {
+            return Ok(None);
+        }
+        let warning =
+            calibration_identity_mismatch(self.fitted_model.as_deref(), self.fitted_revision.as_deref(), served);
         if self.strict {
             if let Some(why) = &warning {
                 return Err(CalibrationIdentityError(why.clone()));
@@ -238,15 +242,17 @@ impl<'a> TwoWayProfile<'a> {
 
     /// A copied calibration can have the right file name but belong to another checkpoint or operating point.
     /// Keep warnings suitable for public metadata (no fitted paths or user-provided identifiers).
-    fn mismatch(&self, data: &Value, dir: &Path, strict: bool) -> Result<Option<String>> {
+    fn mismatch(
+        &self,
+        data: &Value,
+        dir: &Path,
+        strict: bool,
+        bindings: [Option<&Value>; 2],
+    ) -> Result<Option<String>> {
         if data.as_object().is_none_or(serde_json::Map::is_empty) {
             return Ok(None);
         }
         let fitted = &data["fitted_on"];
-        let checkpoint = ServedIdentity { model: self.model, revision: None };
-        if calibration_identity_mismatch(fitted["model"].as_str(), None, checkpoint).is_some() {
-            return Ok(Some("calibration was fitted on another model".into()));
-        }
         if let Some(recorded) = data.get("engine").and_then(Value::as_str) {
             let family = match recorded {
                 "eager" | "fast" | "fast-nocompile" => "bf16",
@@ -261,17 +267,22 @@ impl<'a> TwoWayProfile<'a> {
         if self.engine == "fp8" {
             return Ok(Some("Edge calibration assumes FP8 arithmetic".into()));
         }
-        let bindings = ["model_content", "model_weights"].map(|k| fitted[k].as_str());
         if bindings.iter().any(Option::is_some) {
             let content = model_content_id(dir)?;
-            if bindings.into_iter().flatten().any(|id| Some(id) != content.as_deref()) {
+            if content.is_none() || bindings.into_iter().flatten().any(|id| id.as_str() != content.as_deref()) {
                 return Ok(Some("checkpoint content differs from calibration".into()));
             }
-        } else if ["thresholds", "task_thresholds", "multi"]
-            .iter()
-            .any(|key| data[*key].as_object().is_some_and(|m| !m.is_empty()))
-        {
-            return Ok(Some("calibration has no verified checkpoint content binding".into()));
+        } else {
+            let checkpoint = ServedIdentity { model: self.model, revision: None };
+            if calibration_identity_mismatch(fitted["model"].as_str(), None, checkpoint).is_some() {
+                return Ok(Some("calibration was fitted on another model".into()));
+            }
+            if ["thresholds", "task_thresholds", "multi"]
+                .iter()
+                .any(|key| data[*key].as_object().is_some_and(|m| !m.is_empty()))
+            {
+                return Ok(Some("calibration has no verified checkpoint content binding".into()));
+            }
         }
         let varloop = dir.join("varloop.json");
         if !varloop.try_exists()? {
@@ -339,13 +350,21 @@ pub(crate) fn load(
                 .map(|fitted| format!("calibration was fitted on {fitted} option order(s), served with {orders}"));
         }
     }
-    if let Some(profile) = profile {
-        if unvalidated.is_none() {
-            unvalidated = profile.mismatch(&data, dir, options.strict_calibration)?;
-        }
-        if let Some(why) = &unvalidated {
-            ensure!(!options.strict_calibration, "{}: {why} (--strict-calibration)", path.display());
-        }
+    let fitted = &data["fitted_on"];
+    // This runtime serves the base weights without an adapter, even when their content matches.
+    let adapter = &fitted["adapter"];
+    let requires_adapter = !adapter.is_null() && adapter != "";
+    if requires_adapter && unvalidated.is_none() {
+        unvalidated = Some("calibration was fitted with an adapter, none is active".into());
+    }
+    let mut content_verified = false;
+    if let Some(profile) = profile.filter(|_| unvalidated.is_none()) {
+        let bindings = ["model_content", "model_weights"].map(|k| fitted.get(k).filter(|v| !v.is_null()));
+        unvalidated = profile.mismatch(&data, dir, options.strict_calibration, bindings)?;
+        content_verified = unvalidated.is_none() && bindings.iter().any(Option::is_some);
+    }
+    if let Some(why) = unvalidated.as_ref().filter(|_| profile.is_some() || requires_adapter) {
+        ensure!(!options.strict_calibration, "{}: {why} (--strict-calibration)", path.display());
     }
     let mut provenance = CalibrationProvenance {
         path: (!off).then_some(path),
@@ -354,8 +373,9 @@ pub(crate) fn load(
         off,
         strict: options.strict_calibration,
         identity_warning: None,
-        fitted_model: data.pointer("/fitted_on/model").and_then(Value::as_str).map(str::to_owned),
-        fitted_revision: data.pointer("/fitted_on/revision").and_then(Value::as_str).map(str::to_owned),
+        fitted_model: fitted["model"].as_str().map(str::to_owned),
+        fitted_revision: fitted["revision"].as_str().map(str::to_owned),
+        content_verified,
     };
     if let Some(identity) = options.served_identity {
         provenance.identity_warning = provenance.check_identity(identity)?;

@@ -13,6 +13,7 @@ use basal_core::engine::Prepared;
 use basal_core::{Backend, DecideError, Engine};
 use serde_json::{json, Value};
 
+use crate::export::{masks, order_json, pack_json};
 use crate::reference::{bench_item, f64s, read_jsonl, str_of};
 use crate::stats::{quality, summary, tv};
 
@@ -44,7 +45,7 @@ impl TokenCheck {
         json!({"orders_compared": self.orders, "mismatches": self.mismatches, "known_deviations": self.deviations})
     }
 
-    /// Records with `orders[{perm, prompt, input_ids, letter_ids}]` and `pack{prefix_len, packed_len}`.
+    /// Compare order inputs, optional two-way masks and packing metadata.
     fn compare(&mut self, tag: &str, a: &Value, b: &Value, deviation: Option<&str>) -> bool {
         let mut diffs = Vec::new();
         let (ao, bo) =
@@ -82,12 +83,9 @@ impl TokenCheck {
     }
 }
 
-fn prepared_json(p: &Prepared) -> Value {
-    json!({
-        "name": p.item.name,
-        "orders": p.orders.iter().map(|o| json!({"perm": o.perm, "prompt": o.prompt, "input_ids": o.input_ids, "letter_ids": o.letter_ids})).collect::<Vec<_>>(),
-        "pack": {"prefix_len": p.packed.prefix_len, "packed_len": p.packed.ids.len(), "readout_cols": p.packed.last},
-    })
+fn prepared_json(p: &Prepared, masks: &mut impl Iterator<Item = bool>) -> Value {
+    let orders: Vec<_> = p.orders.iter().map(|o| order_json(o, None, masks.next())).collect();
+    json!({"name": p.item.name, "orders": orders, "pack": pack_json(p)})
 }
 
 fn error_of(case: &Value) -> Option<Value> {
@@ -107,7 +105,8 @@ pub fn check_prompts<B: Backend>(engine: &Engine<B>, reference: &Path) -> Result
     let mut tc = TokenCheck::default();
     for rec in read_jsonl(&reference.join("bench.jsonl"))? {
         let p = engine.prepare(bench_item(&rec)?)?;
-        tc.compare(&format!("bench/{}", rec["index"]), &rec, &prepared_json(&p), None);
+        let mut flags = masks(std::slice::from_ref(&p), engine.manifest.two_way);
+        tc.compare(&format!("bench/{}", rec["index"]), &rec, &prepared_json(&p, &mut flags), None);
     }
     let mut cases = Vec::new();
     for case in read_jsonl(&reference.join("systemone.jsonl"))? {
@@ -121,12 +120,15 @@ pub fn check_prompts<B: Backend>(engine: &Engine<B>, reference: &Path) -> Result
             };
         let ours_error = match prepared {
             Ok(prep) => {
+                let mut flags = masks(&prep, engine.manifest.two_way);
                 for p in &prep {
+                    // Consume every order, even if a question is absent from the reference.
+                    let item = prepared_json(p, &mut flags);
                     let same = match item_named(&case, &p.item.name) {
                         Some(r) => tc.compare(
                             &format!("systemone/{id}/{}", p.item.name),
                             r,
-                            &prepared_json(p),
+                            &item,
                             known_deviation(id, &p.item.name),
                         ),
                         None => false,

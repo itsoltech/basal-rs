@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use basal_core::decision::argmax;
-use basal_core::engine::{ItemResult, Prepared};
+use basal_core::engine::{ItemResult, OrderJob, Prepared};
 use basal_core::{Backend, Batching, DecideError, Engine};
 use serde_json::{json, Value};
 
@@ -17,7 +17,7 @@ use crate::reference::{bench_item, read_jsonl, str_of};
 
 // Include the mask selected for each order. Bench items are separate requests,
 // while all System One questions in a round share a single record limit.
-fn masks(items: &[Prepared], limits: Option<basal_core::manifest::TwoWay>) -> impl Iterator<Item = bool> {
+pub(crate) fn masks(items: &[Prepared], limits: Option<basal_core::manifest::TwoWay>) -> impl Iterator<Item = bool> {
     limits
         .map(|limits| {
             let prompts: Vec<_> = items.iter().flat_map(|p| p.orders.iter().map(|o| o.input_ids.as_slice())).collect();
@@ -27,25 +27,28 @@ fn masks(items: &[Prepared], limits: Option<basal_core::manifest::TwoWay>) -> im
         .flatten()
 }
 
+pub(crate) fn order_json(o: &OrderJob, result: Option<(&[f32], &[f64])>, two_way: Option<bool>) -> Value {
+    let mut order = json!({"perm": o.perm, "prompt": o.prompt, "input_ids": o.input_ids, "letter_ids": o.letter_ids});
+    if let Some((logits, probs)) = result {
+        order["letter_logits"] = json!(logits);
+        order["probs"] = json!(probs);
+    }
+    if let Some(flag) = two_way {
+        order["two_way"] = json!(flag);
+    }
+    order
+}
+
 fn orders_json(p: &Prepared, r: &ItemResult, masks: &mut impl Iterator<Item = bool>) -> Value {
-    let orders: Vec<Value> = p
-        .orders
+    p.orders
         .iter()
         .zip(&r.letter_logits)
         .zip(&r.probs)
-        .map(|((o, lg), pr)| {
-            let mut order = json!({"perm": o.perm, "prompt": o.prompt, "input_ids": o.input_ids, "letter_ids": o.letter_ids,
-                   "letter_logits": lg, "probs": pr});
-            if let Some(two_way) = masks.next() {
-                order["two_way"] = json!(two_way);
-            }
-            order
-        })
-        .collect();
-    json!(orders)
+        .map(|((o, lg), pr)| order_json(o, Some((lg, pr)), masks.next()))
+        .collect()
 }
 
-fn pack_json(p: &Prepared) -> Value {
+pub(crate) fn pack_json(p: &Prepared) -> Value {
     json!({"prefix_len": p.packed.prefix_len, "packed_len": p.packed.ids.len(), "readout_cols": p.packed.last})
 }
 
