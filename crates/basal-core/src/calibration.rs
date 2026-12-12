@@ -1,9 +1,10 @@
-//! Calibration file selection and explicit-file identity checks, independent of the serving backend.
+//! Calibration selection, identity checks and validation of certified thresholds and conformal levels.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{ensure, Context, Result};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::manifest::{read_json, ModelLoadOptions};
@@ -36,20 +37,29 @@ pub struct CalibrationProvenance {
     fitted_model: Option<String>,
     fitted_revision: Option<String>,
     content_verified: bool,
+    model_content: OnceLock<Option<String>>,
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("explicit calibration identity mismatch: {0} (--strict-calibration)")]
+#[error("calibration identity mismatch: {0} (--strict-calibration)")]
 pub struct CalibrationIdentityError(pub String);
 
 impl CalibrationProvenance {
-    /// Only explicit files require identity checks. A warning preserves temperatures and certificates;
-    /// strict mode refuses the file. Call again with the configured identity if it was not known at load time.
+    /// The immutable checkpoint behind this manifest is shared by calibration and decision rules.
+    pub(crate) fn model_content_id(&self, dir: &Path) -> Result<Option<String>> {
+        if let Some(content) = self.model_content.get() {
+            return Ok(content.clone());
+        }
+        let content = model_content_id(dir)?;
+        Ok(self.model_content.get_or_init(|| content).clone())
+    }
+
+    /// Check calibration against the configured identity. Strict mode refuses a mismatch.
     pub fn check_identity(&self, served: ServedIdentity<'_>) -> Result<Option<String>, CalibrationIdentityError> {
         // A local copy can have a different directory name. Two known HF revisions still need comparison.
         let both_revisions = self.fitted_revision.as_deref().is_some_and(|s| !s.is_empty())
             && served.revision.is_some_and(|s| !s.is_empty());
-        if !self.explicit || self.off || (self.content_verified && !both_revisions) {
+        if self.off || (self.content_verified && !both_revisions) {
             return Ok(None);
         }
         let warning =
@@ -63,8 +73,8 @@ impl CalibrationProvenance {
     }
 }
 
-/// Upstream identity matching: compare the last path/repository component without case or trailing slashes;
-/// compare revisions only when both are known. No filesystem or model-directory inference is performed.
+/// Compare full repository identifiers and revisions if both revisions are known. For a local copy, compare
+/// only the last component, ignoring case and trailing slashes.
 pub fn calibration_identity_mismatch(
     fitted_model: Option<&str>,
     fitted_revision: Option<&str>,
@@ -72,7 +82,13 @@ pub fn calibration_identity_mismatch(
 ) -> Option<String> {
     let fitted = fitted_model.filter(|s| !s.is_empty())?;
     let key = |s: &str| s.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_lowercase();
-    if key(fitted) != key(served.model) {
+    let full = fitted_revision.is_some_and(|s| !s.is_empty()) && served.revision.is_some_and(|s| !s.is_empty());
+    let mismatch = if full {
+        fitted.trim_end_matches('/').to_lowercase() != served.model.trim_end_matches('/').to_lowercase()
+    } else {
+        key(fitted) != key(served.model)
+    };
+    if mismatch {
         return Some(format!("it was fitted on {fitted}, the served model is {}", served.model));
     }
     if let (Some(fitted), Some(actual)) = (fitted_revision.filter(|s| !s.is_empty()), served.revision) {
@@ -88,10 +104,100 @@ pub fn calibration_identity_mismatch(
     None
 }
 
+/// Numeric text is valid in a calibration file. Request fields and decision-rule parameters use JSON numbers only.
+pub(crate) fn number(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str()?.trim().parse().ok())
+}
+
+type Entries = Map<String, Value>;
+
+/// Extract all three tables together so no fitted fallback survives a discarded certificate.
+#[derive(Default)]
+pub(crate) struct Limits {
+    pub thresholds: Entries,
+    pub levels: Entries,
+    pub multi: Entries,
+}
+
+impl Limits {
+    pub(crate) fn take(calibration: &mut Value) -> Result<Self> {
+        let thresholds = numeric_entries(&mut calibration["thresholds"], "thresholds", "confidence")?;
+        let conformal = &mut calibration["conformal"];
+        ensure!(conformal.is_null() || conformal.is_object(), "conformal must be an object");
+        let levels = numeric_entries(&mut conformal["levels"], "conformal.levels", "p_min")?;
+        let mut multi = entries(&mut calibration["multi"], "multi")?;
+        for (id, value) in &mut multi {
+            normalize(value, "fallback_threshold").with_context(|| format!("multi[{id:?}]"))?;
+        }
+        Ok(Self { thresholds, levels, multi })
+    }
+}
+
+/// Null entries denote missing certificates. Keep an explicit null per_type distinct from an absent one.
+fn entries(value: &mut Value, section: &str) -> Result<Entries> {
+    let map = match value.take() {
+        Value::Null => return Ok(Entries::new()),
+        Value::Object(map) => map,
+        _ => anyhow::bail!("{section} must be an object"),
+    };
+    for (key, entry) in &map {
+        ensure!(entry.is_object() || entry.is_null(), "{section}[{key:?}] must be an object");
+    }
+    Ok(map)
+}
+
+fn normalize(entry: &mut Value, field: &str) -> Result<()> {
+    if let Some(value) = entry.get_mut(field).filter(|v| !v.is_null()) {
+        let n = number(value)
+            .filter(|x| (0.0..=1.0).contains(x))
+            .with_context(|| format!("{field} must be a number from 0 to 1"))?;
+        *value = n.into();
+    }
+    Ok(())
+}
+
+fn numeric_entries(value: &mut Value, section: &str, field: &str) -> Result<Entries> {
+    let mut result = Entries::new();
+    for (key, mut entry) in entries(value, section)? {
+        let level = key
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|x| (0.0..=1.0).contains(x))
+            .with_context(|| format!("{section} key {key:?} must be a number from 0 to 1"))?;
+        let canonical = crate::pyjson::float_repr(level);
+        ensure!(!result.contains_key(&canonical), "{section} has duplicate numeric key {canonical}");
+        if field == "confidence" {
+            normalize(&mut entry, field).with_context(|| format!("{section}[{key:?}]"))?;
+        }
+        if let Some(types) = entry.get_mut("per_type").filter(|v| !v.is_null()) {
+            let at = format!("{section}[{key:?}].per_type");
+            let mut types_map = entries(types, &at)?;
+            for (kind, per_type) in &mut types_map {
+                normalize(per_type, field).with_context(|| format!("{at}[{kind:?}]"))?;
+            }
+            *types = Value::Object(types_map);
+        }
+        result.insert(canonical, entry);
+    }
+    Ok(result)
+}
+
 fn read(path: &Path) -> Result<(Value, String)> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let data: Value = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    let data = crate::manifest::read_distinct(&bytes).with_context(|| format!("parsing {}", path.display()))?;
     ensure!(data.is_object(), "{}: calibration must be an object", path.display());
+    let fitted = &data["fitted_on"];
+    // Basal 1.5 stored a prose description of the split in fitted_on.
+    ensure!(fitted.is_null() || fitted.is_object() || fitted.is_string(), "{}: invalid fitted_on", path.display());
+    ensure!(data["engine"].is_null() || data["engine"].is_string(), "{}: engine must be a string", path.display());
+    for key in ["model", "revision", "model_content", "model_weights"] {
+        ensure!(
+            fitted[key].is_null() || fitted[key].is_string(),
+            "{}: fitted_on.{key} must be a string",
+            path.display()
+        );
+    }
     Ok((data, format!("{:x}", Sha256::digest(&bytes))))
 }
 
@@ -145,30 +251,91 @@ fn automatic_file(dir: &Path, layout: PromptLayout, engine: Option<&str>) -> Res
     Ok((dir.join("CALIBRATION.json"), false))
 }
 
-/// Upstream 3.0.5 server.model_content_id for the flat native checkpoints.
-/// Bind thresholds to the actual bytes, including tokenizer, configuration and sidecars.
-/// A nested model layout is outside this contract and cannot validate a certificate.
-fn model_content_id(dir: &Path) -> Result<Option<String>> {
-    use std::io::Read;
+/// Logical UTF-8 paths, including additional checkpoints such as think/. Do not descend through directory
+/// links. A layout whose contents cannot be established has no usable fingerprint.
+fn model_files(dir: &Path) -> Result<Option<Vec<String>>> {
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name().into_string().map_err(|_| anyhow::anyhow!("non-UTF8 model filename"))?;
-        if name.starts_with('.')
-            || name.starts_with("SHA256SUMS")
-            || name.starts_with("LICENSE")
-            || (name.starts_with("CALIBRATION") && name.ends_with(".json"))
-            || [".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"].iter().any(|ext| name.ends_with(ext))
-            || name == "prepared"
-        {
-            continue;
+    let mut pending = vec![String::new()];
+    let mut has_shard = false;
+    while let Some(prefix) = pending.pop() {
+        for entry in std::fs::read_dir(dir.join(&prefix))? {
+            let entry = entry?;
+            let base = entry.file_name().into_string().map_err(|_| anyhow::anyhow!("non-UTF8 model filename"))?;
+            if base.starts_with('.') {
+                continue;
+            }
+            let name = format!("{prefix}{base}");
+            if entry.file_type()?.is_dir() {
+                if name != "prepared" {
+                    pending.push(format!("{name}/"));
+                }
+                continue;
+            }
+            has_shard |= prefix.is_empty() && name.ends_with(".safetensors");
+            if name.starts_with("SHA256SUMS")
+                || name.starts_with("LICENSE")
+                || (name.starts_with("CALIBRATION") && name.ends_with(".json"))
+                || [".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"].iter().any(|ext| name.ends_with(ext))
+            {
+                continue;
+            }
+            if !entry.path().is_file() {
+                return Ok(None);
+            }
+            files.push(name);
         }
-        if !entry.path().is_file() {
-            return Ok(None);
+    }
+    // A shard selected by the weight index always counts, even when its name matches a documentation glob.
+    if has_shard && dir.join("model.safetensors.index.json").is_file() && !dir.join("model.safetensors").is_file() {
+        let shards = crate::checkpoint::files(dir)?;
+        for shard in shards {
+            files.push(shard.file_name().and_then(|n| n.to_str()).context("invalid checkpoint shard name")?.into());
         }
-        files.push(name);
     }
     files.sort_unstable();
+    files.dedup();
+    Ok(Some(files))
+}
+
+/// Older calibration files can lack a full content digest. As upstream, only an intact Hub snapshot with
+/// links into its own blob store can then identify the weights. A metadata-only folder has nothing to serve.
+fn unbound_weights(dir: &Path) -> Result<bool> {
+    let Some(files) = model_files(dir)? else { return Ok(true) };
+    if !files.iter().any(|name| name.ends_with(".safetensors")) {
+        return Ok(false);
+    }
+    let Some(snapshot) = dir.parent().filter(|p| p.file_name().is_some_and(|s| s == "snapshots")) else {
+        return Ok(true);
+    };
+    let Some(repo) =
+        snapshot.parent().filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|s| s.starts_with("models--")))
+    else {
+        return Ok(true);
+    };
+    let blobs = repo.join("blobs");
+    if !blobs.is_dir() {
+        return Ok(true);
+    }
+    let blobs = blobs.canonicalize()?;
+    for name in files {
+        let path = dir.join(name);
+        if !path.is_symlink() || path.canonicalize()?.parent() != Some(&blobs) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Upstream 3.0.5 server.model_content_id and model_weights_id for native checkpoints. Read whole files,
+/// including tokenizer, configuration and sidecars. Metadata alone does not identify a model.
+pub fn model_content_id(dir: &Path) -> Result<Option<String>> {
+    use std::io::Read;
+    let Some(files) = model_files(dir)? else { return Ok(None) };
+    if !files.iter().any(|name| !name.contains('/') && name.ends_with(".safetensors"))
+        || !files.iter().any(|name| matches!(name.as_str(), "model.safetensors" | "model.safetensors.index.json"))
+    {
+        return Ok(None);
+    }
     let mut buffer = vec![0; 4 << 20];
     let mut digest = Sha256::new();
     for name in files {
@@ -193,15 +360,22 @@ fn model_content_id(dir: &Path) -> Result<Option<String>> {
     Ok(Some(format!("{:x}", digest.finalize())[..16].to_owned()))
 }
 
-/// Published calibration defaults for two-way checkpoints. Runtime precision is selected by the backend.
-pub(crate) struct TwoWayProfile<'a> {
+/// Published calibration defaults for native checkpoints. Runtime precision is selected by the backend.
+pub(crate) struct Profile<'a> {
     model: &'a str,
     engine: &'static str,
     gauge: Option<Value>,
 }
 
-impl<'a> TwoWayProfile<'a> {
-    pub(crate) fn load(dir: &Path, model: &'a str, cfg: &Value) -> Result<Self> {
+impl<'a> Profile<'a> {
+    pub(crate) fn thinking(model: &'a str) -> Self {
+        Self { model, engine: "think", gauge: None }
+    }
+
+    pub(crate) fn load(dir: &Path, model: &'a str, cfg: &Value, two_way: bool) -> Result<Self> {
+        if !two_way {
+            return Ok(Self { model, engine: "bf16", gauge: None });
+        }
         // Cortex Edge and Compact both carry U1 metadata. Only Edge defaults to the FP8 file.
         let path = dir.join("u1a16_gauge_meta.json");
         let gauge = path.try_exists()?.then(|| read_json(&path)).transpose()?;
@@ -246,7 +420,7 @@ impl<'a> TwoWayProfile<'a> {
         &self,
         data: &Value,
         dir: &Path,
-        strict: bool,
+        provenance: &CalibrationProvenance,
         bindings: [Option<&Value>; 2],
     ) -> Result<Option<String>> {
         if data.as_object().is_none_or(serde_json::Map::is_empty) {
@@ -268,7 +442,7 @@ impl<'a> TwoWayProfile<'a> {
             return Ok(Some("Edge calibration assumes FP8 arithmetic".into()));
         }
         if bindings.iter().any(Option::is_some) {
-            let content = model_content_id(dir)?;
+            let content = provenance.model_content_id(dir)?;
             if content.is_none() || bindings.into_iter().flatten().any(|id| id.as_str() != content.as_deref()) {
                 return Ok(Some("checkpoint content differs from calibration".into()));
             }
@@ -277,9 +451,14 @@ impl<'a> TwoWayProfile<'a> {
             if calibration_identity_mismatch(fitted["model"].as_str(), None, checkpoint).is_some() {
                 return Ok(Some("calibration was fitted on another model".into()));
             }
-            if ["thresholds", "task_thresholds", "multi"]
-                .iter()
-                .any(|key| data[*key].as_object().is_some_and(|m| !m.is_empty()))
+            // The separately pinned thinking checkpoint uses a dedicated P2 file with an engine tag
+            // and no model_content. Never treat its thresholds as P1 certificates or vice versa.
+            let dedicated_think = self.engine == "think" && data["engine"] == "think";
+            if !dedicated_think
+                && ["thresholds", "conformal", "multi"]
+                    .iter()
+                    .any(|key| data[*key].as_object().is_some_and(|m| !m.is_empty()))
+                && unbound_weights(dir)?
             {
                 return Ok(Some("calibration has no verified checkpoint content binding".into()));
             }
@@ -292,7 +471,7 @@ impl<'a> TwoWayProfile<'a> {
             .iter()
             .any(|k| fitted.get(k).is_some())
         {
-            return Ok(strict.then(|| "calibration records no VarLoop operating point".into()));
+            return Ok(provenance.strict.then(|| "calibration records no VarLoop operating point".into()));
         }
         let config = read_json(&varloop)?;
         let omega = &fitted["varloop_contrast_omega"];
@@ -309,7 +488,7 @@ pub(crate) fn load(
     options: ModelLoadOptions<'_>,
     layout: PromptLayout,
     orders: OptionOrders,
-    profile: Option<&TwoWayProfile<'_>>,
+    profile: Option<&Profile<'_>>,
 ) -> Result<(Value, CalibrationProvenance, Option<String>)> {
     let explicit = matches!(options.calibration, CalibrationSource::File(_));
     let off = matches!(options.calibration, CalibrationSource::Off);
@@ -357,15 +536,6 @@ pub(crate) fn load(
     if requires_adapter && unvalidated.is_none() {
         unvalidated = Some("calibration was fitted with an adapter, none is active".into());
     }
-    let mut content_verified = false;
-    if let Some(profile) = profile.filter(|_| unvalidated.is_none()) {
-        let bindings = ["model_content", "model_weights"].map(|k| fitted.get(k).filter(|v| !v.is_null()));
-        unvalidated = profile.mismatch(&data, dir, options.strict_calibration, bindings)?;
-        content_verified = unvalidated.is_none() && bindings.iter().any(Option::is_some);
-    }
-    if let Some(why) = unvalidated.as_ref().filter(|_| profile.is_some() || requires_adapter) {
-        ensure!(!options.strict_calibration, "{}: {why} (--strict-calibration)", path.display());
-    }
     let mut provenance = CalibrationProvenance {
         path: (!off).then_some(path),
         content_sha256: hash,
@@ -375,10 +545,24 @@ pub(crate) fn load(
         identity_warning: None,
         fitted_model: fitted["model"].as_str().map(str::to_owned),
         fitted_revision: fitted["revision"].as_str().map(str::to_owned),
-        content_verified,
+        content_verified: false,
+        model_content: OnceLock::new(),
     };
+    if let Some(profile) = profile.filter(|_| unvalidated.is_none()) {
+        let bindings = ["model_content", "model_weights"].map(|k| fitted.get(k).filter(|v| !v.is_null()));
+        unvalidated = profile.mismatch(&data, dir, &provenance, bindings)?;
+        provenance.content_verified = unvalidated.is_none() && bindings.iter().any(Option::is_some);
+    }
+    if let (Some(why), Some(path)) = (&unvalidated, &provenance.path) {
+        ensure!(!options.strict_calibration, "{}: {why} (--strict-calibration)", path.display());
+    }
     if let Some(identity) = options.served_identity {
-        provenance.identity_warning = provenance.check_identity(identity)?;
+        if let Some(why) = provenance.check_identity(identity)? {
+            unvalidated.get_or_insert_with(|| "calibration was fitted on another model or revision".into());
+            if explicit {
+                provenance.identity_warning = Some(why);
+            }
+        }
     }
     Ok((data, provenance, unvalidated))
 }
