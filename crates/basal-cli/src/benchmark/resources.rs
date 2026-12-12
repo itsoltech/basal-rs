@@ -1,5 +1,6 @@
 //! Host checkpoints outside timing intervals. Swap counters are global, not attributed to basal.
 
+use super::WeightBytes;
 use anyhow::{Context, Result};
 use basal_gpu::{GpuMemory, GpuMemoryProbe};
 use serde::Serialize;
@@ -35,7 +36,7 @@ impl Guard {
         }
     }
 
-    pub fn check(&mut self, host: &HostMemory, gpu: &GpuMemory, weights: u64) -> Result<()> {
+    pub fn check(&mut self, host: &HostMemory, gpu: &GpuMemory, weights: WeightBytes) -> Result<()> {
         self.checks += 1;
         self.min_ram = self.min_ram.min(host.available_bytes);
         self.min_gpu = self.min_gpu.min(gpu.available_bytes);
@@ -52,21 +53,25 @@ impl Guard {
         // A unified Vulkan heap budget is dynamic, not a separate fixed VRAM capacity. Before loading,
         // require both the weights and the larger reserve to fit shared RAM, and the weights to fit
         // the current heap budget. Recheck the full GPU reserve against actual usage after loading
-        // (weights = 0) and during inference. Discrete GPUs and Metal keep their existing preflight.
-        let shared_preflight = basal_gpu::INTEL_BACKEND && gpu.unified && weights > 0;
+        // (no additional weights) and during inference.
+        let shared_preflight = basal_gpu::INTEL_BACKEND && gpu.unified && weights.gpu > 0;
         let ram_reserve = if shared_preflight { self.ram_reserve.max(self.gpu_reserve) } else { self.ram_reserve };
-        let ram_need = ram_reserve.saturating_add(if gpu.unified { weights } else { 0 });
+        let ram_weights = weights.host.saturating_add(if gpu.unified { weights.gpu } else { 0 });
+        let ram_need = ram_reserve.saturating_add(ram_weights);
         anyhow::ensure!(
             host.available_bytes >= ram_need,
             "insufficient RAM: {:.2} GiB available, {:.2} GiB required ({:.2} GiB reserve, \
-             {:.2} GiB estimated additional shared weights)",
+             {:.2} GiB estimated additional weights in RAM)",
             host.available_bytes as f64 / GIB,
             ram_need as f64 / GIB,
             ram_reserve as f64 / GIB,
-            if gpu.unified { weights as f64 / GIB } else { 0.0 }
+            ram_weights as f64 / GIB
         );
-        let gpu_need =
-            if shared_preflight { self.gpu_reserve.max(weights) } else { self.gpu_reserve.saturating_add(weights) };
+        let gpu_need = if shared_preflight {
+            self.gpu_reserve.max(weights.gpu)
+        } else {
+            self.gpu_reserve.saturating_add(weights.gpu)
+        };
         anyhow::ensure!(
             gpu.available_bytes >= gpu_need,
             "insufficient GPU headroom: {:.2} GiB available, {:.2} GiB required ({:.2} GiB reserve, \
@@ -74,7 +79,7 @@ impl Guard {
             gpu.available_bytes as f64 / GIB,
             gpu_need as f64 / GIB,
             self.gpu_reserve as f64 / GIB,
-            weights as f64 / GIB,
+            weights.gpu as f64 / GIB,
             if shared_preflight { "shared-memory preflight checks each separately" } else { "weights plus reserve" }
         );
         Ok(())
@@ -161,7 +166,7 @@ impl Monitor {
                         let (cpu_s, rss) = process_usage()?;
                         let mut checked = Ok(());
                         for ((d, guard, _), gpu) in devices.iter_mut().zip(&gpus) {
-                            let c = guard.check(&host, gpu, 0);
+                            let c = guard.check(&host, gpu, WeightBytes::default());
                             if checked.is_ok() {
                                 checked = if gpus.len() > 1 { c.with_context(|| format!("device {d}")) } else { c };
                             }

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
+use crate::benchmark::WeightBytes;
 use crate::config::{self, ServeConfig};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -510,14 +511,39 @@ fn configuration(r: &mut Report, file: Option<PathBuf>, model_refs: &[String]) -
     }
 }
 
+/// A missing estimate must not hide a capacity warning for the other models.
+#[derive(Default)]
+struct WeightTotal {
+    known: u64,
+    incomplete: bool,
+}
+
+impl WeightTotal {
+    fn add(&mut self, bytes: Option<u64>) {
+        // A missing checkpoint size is represented by zero, including proportional split estimates.
+        match bytes {
+            Some(n) if n > 0 => self.known = self.known.saturating_add(n),
+            _ => self.incomplete = true,
+        }
+    }
+
+    fn report_gap(&self, r: &mut Report, memory: &str) {
+        if !self.incomplete {
+            return;
+        }
+        if self.known == 0 {
+            r.info("models", format!("{memory}: weight estimate unavailable"));
+        } else {
+            let known = self.known as f64 / GIB;
+            r.info("models", format!("{memory}: incomplete estimate, known weights alone ~{known:.2} GiB"));
+        }
+    }
+}
+
 fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
     let mut download = 0u64;
-    // Keep checking device availability even when a model's resident size is unknown.
-    let mut resident = std::collections::BTreeMap::<usize, Option<u64>>::new();
-    let mut add_weights = |device, bytes: Option<u64>| {
-        let total = resident.entry(device).or_insert(Some(0));
-        *total = total.and_then(|n| n.checked_add(bytes?));
-    };
+    let mut resident = std::collections::BTreeMap::<usize, WeightTotal>::new();
+    let mut host = WeightTotal::default();
     let mut repos = Vec::new();
     // replica groups and layer splits (several devices) whose GPUs are compared below
     let mut groups: Vec<(String, config::Placement)> = Vec::new();
@@ -615,23 +641,23 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
                 let estimate = if cuda && quantization == basal_gpu::Quantization::None {
                     cuda_weight_bytes(r, m, model_dir.as_deref(), bytes)
                         .inspect_err(|e| {
-                            r.info(
-                                "models",
-                                format!("{}: GPU weight estimate unavailable ({e:#})", config::describe(m)),
-                            )
+                            r.info("models", format!("{}: weight estimate unavailable ({e:#})", config::describe(m)))
                         })
                         .ok()
                 } else {
-                    Some(bytes)
+                    Some(WeightBytes::gpu_only(bytes))
                 };
                 for d in placement.instances().into_iter().flatten() {
-                    add_weights(d, estimate);
+                    resident.entry(d).or_default().add(estimate.map(|b| b.gpu));
+                    if m.model_options.gemma_host_layers.unwrap_or(0) > 0 {
+                        host.add(estimate.map(|b| b.host));
+                    }
                 }
             }
             // each stage holds its part of the weights
             Some(split) => {
                 for (d, b) in split_bytes(r, m, split, model_dir.as_deref(), checkpoint, bytes, quantization) {
-                    add_weights(d, Some(b));
+                    resident.entry(d).or_default().add(Some(b));
                 }
             }
         }
@@ -681,8 +707,23 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             r.ok("models", format!("{model}: {} replicas on devices {devices:?} ({})", devices.len(), kinds[0].name));
         }
     }
+    host.report_gap(r, "Host RAM");
+    if host.known > 0 {
+        if let Some(total) = memory_bytes().filter(|&total| host.known > total) {
+            r.warn(
+                "models",
+                format!(
+                    "offloaded weights alone need ~{:.2} GiB of RAM, {:.2} GiB installed",
+                    host.known as f64 / GIB,
+                    total as f64 / GIB
+                ),
+                "lower `gemma_host_layers` or serve fewer replicas or models",
+            );
+        }
+    }
     let several = resident.keys().any(|&d| d > 0);
-    for (&device, &resident) in &resident {
+    for (&device, resident) in &resident {
+        resident.report_gap(r, &format!("GPU memory on device {device}"));
         if device > 0 && !cuda {
             r.fail(
                 "models",
@@ -710,13 +751,14 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
         if g.cap.is_some_and(|c| c < MIN_COMPUTE_CAP) {
             r.fail("models", min_cap_message(&format!("device {device} ({})", g.name)), "give the models a newer GPU");
         }
-        let (Some(b), Some(resident)) = (g.memory, resident) else { continue };
+        let Some(b) = g.memory else { continue };
         // Allow a rough margin for activations and caches.
-        let need = resident as f64 * 1.1;
+        let need = resident.known as f64 * 1.1;
         if need > b as f64 {
+            let models = if resident.incomplete { "known models alone" } else { "models" };
             r.warn(
                 "models",
-                format!("models{on} need ~{:.1} GiB of GPU memory, {:.1} GiB available", need / GIB, b as f64 / GIB),
+                format!("{models}{on} need ~{:.1} GiB of GPU memory, {:.1} GiB available", need / GIB, b as f64 / GIB),
                 if cuda {
                     "serve fewer or smaller models (`basal serve --model mini`) or spread them over GPUs \
                      (`device` per model)"
@@ -724,7 +766,7 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
                     "serve fewer or smaller models (`basal serve --model mini`)"
                 },
             );
-        } else if resident > 0 {
+        } else if !resident.incomplete && resident.known > 0 {
             r.ok("models", format!("GPU memory{on}: ~{:.1} of {:.1} GiB", need / GIB, b as f64 / GIB));
         }
     }
@@ -754,7 +796,12 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
 }
 
 /// For packed or host-backed models the download size cannot stand in for resident weights.
-fn cuda_weight_bytes(r: &mut Report, m: &config::ModelConfig, dir: Option<&Path>, checkpoint: u64) -> Result<u64> {
+fn cuda_weight_bytes(
+    r: &mut Report,
+    m: &config::ModelConfig,
+    dir: Option<&Path>,
+    checkpoint: u64,
+) -> Result<WeightBytes> {
     let host_layers = m.model_options.gemma_host_layers.unwrap_or(0);
     let Some(dir) = dir else {
         use crate::models::ModelId::{Cortex10Edge, Cortex10ExpertEdge, Cortex10UltraCompact, Cortex10UltraEdge};
@@ -762,21 +809,26 @@ fn cuda_weight_bytes(r: &mut Report, m: &config::ModelConfig, dir: Option<&Path>
         let packed =
             matches!(model, Some(Cortex10Edge | Cortex10ExpertEdge | Cortex10UltraEdge | Cortex10UltraCompact));
         anyhow::ensure!(host_layers == 0 && !packed && checkpoint > 0, "model metadata not downloaded");
-        return Ok(checkpoint);
+        return Ok(WeightBytes::gpu_only(checkpoint));
     };
     if basal_core::manifest::TwoWay::load(dir)?.is_none() {
-        return Ok(checkpoint);
+        return Ok(WeightBytes::gpu_only(checkpoint));
     }
-    let basal_core::architecture::Architecture::Gemma4(cfg) = architecture(dir)? else {
-        return Ok(checkpoint);
+    let arch = architecture(dir)?;
+    let basal_core::architecture::Architecture::Gemma4(cfg) = &arch else {
+        return Ok(WeightBytes::gpu_only(checkpoint));
     };
-    let bytes = crate::benchmark::gemma_decoder_bytes(dir, &cfg, host_layers)?;
+    // Gemma auto selects BF16 or FP16, both with the same storage size.
+    let precision = basal_gpu::model_precision(&m.dtype, &arch)?;
+    let bytes = crate::benchmark::gemma_decoder_bytes(dir, cfg, host_layers, precision)?;
     r.info(
         "models",
         format!(
-            "{}: CUDA decoder matrices ~{:.1} GB (excludes host weights, media, VarLoop, norms and temporary buffers)",
+            "{}: decoder matrices per replica ~{:.2} GiB on CUDA, ~{:.2} GiB in host RAM \
+             (excludes media, VarLoop, norms and temporary buffers)",
             config::describe(m),
-            bytes as f64 / GB
+            bytes.gpu as f64 / GIB,
+            bytes.host as f64 / GIB
         ),
     );
     Ok(bytes)
