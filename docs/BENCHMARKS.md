@@ -19,7 +19,9 @@ mocy, zegary, wersje bibliotek, rewizje modelu i upstream.
 ## Referencja upstream
 
 Repozytorium upstream w przypiętej rewizji i jego środowisko Pythona
-umieszczamy w `.baseline/` (poza repozytorium). Eksport referencji:
+umieszczamy w `.baseline/` (poza repozytorium). Poniższy przykład odtwarza
+referencję dla upstream 1.5. Plik `systemone_cases_1.5.jsonl` zawiera też
+historyczne żądania z polem `facts`, które upstream 3.0.5 odrzuca.
 
 ```sh
 # basal-1.5-max: FP32 na CPU (wagi FP32 11B nie mieszczą się w 48 GB GPU razem z aktywacjami)
@@ -277,6 +279,10 @@ python3 tools/bench/loadtest.py --gpu --model basal-1.5-max --requests tools/ben
   --url http://127.0.0.1:8000/v1/systemone --out wynik.json
 ```
 
+`make_mixed.py` pomija przypadki z polem `facts` przy wyborze żądań klasy
+`features`. Domyślnie generuje 400 żądań dla `loadtest.py`. Osadzony profil
+`basal benchmark` korzysta z osobnego generatora opisanego poniżej.
+
 Loadtest porównuje odpowiedzi na to samo żądanie między fazami; różnica inna
 niż 0,0 przy tabeli `--invariant` oznacza zależność wyniku od partii.
 `answers_differing_vs_first` liczy odpowiedzi, których pełny obiekt `answers`
@@ -312,7 +318,7 @@ Domyślnie wykonywane są dwa scenariusze:
    identyfikatorów z ziarnem 7; jest taka sama przy każdym poziomie.
 
 Oba workloady są osadzone w binarce jako profil
-`public_900_and_synthetic_mixed_v2`. Mixed korzysta z publicznych pytań i
+`public_900_and_synthetic_mixed_v3`. Mixed korzysta z publicznych pytań i
 istniejących syntetycznych fixture'ów `requests_fanout.jsonl`,
 `systemone_cases_1.5.jsonl` i `long_states.jsonl`. Udziały odpowiadają
 profilowi `make_mixed.py`:
@@ -321,7 +327,7 @@ profilowi `make_mixed.py`:
 |---|---:|---:|---|
 | `short-1q` | 360 | 40% | pytania z publicznego zestawu, jedno na request |
 | `short-multi` | 180 | 20% | kilka pytań o wspólny stan |
-| `features` | 90 | 10% | multi, request mieszany typów, evidence, facts |
+| `features` | 90 | 10% | multi, kilka typów w jednym żądaniu, evidence, act |
 | `doc-1k-2k` | 180 | 20% | dokumenty około 1k–2k tokenów, 1 lub 5 pytań |
 | `doc-4k-8k` | 72 | 8% | dokumenty około 4k–8k tokenów, 1 lub 5 pytań |
 | `doc-16k` | 18 | 2% | dokumenty około 16k tokenów, 1 lub 5 pytań |
@@ -330,8 +336,9 @@ Nazwy klas dokumentów określają przybliżoną długość stanu. Raport podaje
 rzeczywiste bajty payloadu i liczbę tokenów promptów obu porządków. Część
 requestów powtarza te same stany i pytania; `workloads.*.unique_payloads`
 pokazuje liczbę różnych payloadów. To profil obciążenia, a nie zestaw
-oceny jakości. Osadzony mixed wymaga funkcji basal-1.5. Dla danych własnej
-aplikacji należy użyć `--requests`.
+oceny jakości. Osadzony mixed wymaga modelu obsługującego `multi`, `act`
+i `evidence` (np. basal-1.5). Dla danych własnej aplikacji należy użyć
+`--requests`.
 
 Przed rozgrzewką benchmark waliduje pełne prompty dla wybranego modelu.
 Requesty przekraczające jego limit kontekstu (`context_length_exceeded`)
@@ -368,21 +375,22 @@ się w kontekście wybranego modelu.
 
 Teksty 900 pytań pochodzą z publicznych zbiorów o własnych licencjach,
 w tym niekomercyjnych lub badawczych (źródła w
-[build.py](../tools/decision-sets/build.py)). Profil v2 zawiera je w
+[build.py](../tools/decision-sets/build.py)). Profil v3 zawiera je w
 repozytorium i w binarce.
 
-### Osadzony profil v2
+### Osadzony profil v3
 
 Pliki `sequential.jsonl` (900 publicznych pytań w kolejności zestawu),
 `mixed.jsonl` (900 requestów, już w kolejności SHA-256 ID) i
 `manifest.json` leżą w
-[crates/basal-cli/benchmark-data/v2](../crates/basal-cli/benchmark-data/v2)
-i są niezmienne. [benchmark-v2.lock.json](../tools/decision-sets/benchmark-v2.lock.json)
+[crates/basal-cli/benchmark-data/v3](../crates/basal-cli/benchmark-data/v3)
+i są niezmienne. [benchmark-v3.lock.json](../tools/decision-sets/benchmark-v3.lock.json)
 przypina zestaw publiczny (SHA-256
 `5b701fe861d626b3983928d3e5e168e452bbf6ba4137d75c76597e71e7691291`),
-trzy fixture'y i trzy wynikowe pliki. Te same sumy są stałymi w
-`crates/basal-cli/src/benchmark/workload.rs`. Inne dane lub receptura to
-nowy profil w nowym katalogu, z nowym lockiem.
+trzy fixture'y i trzy wynikowe pliki. Stałe w
+`crates/basal-cli/src/benchmark/workload.rs` zawierają sumy zestawu
+publicznego i plików wynikowych. Zmiana danych lub receptury wymaga
+nowego profilu w osobnym katalogu i nowego locka.
 
 Pliki zawierają UTF-8, LF i nie zawierają nazwy modelu. Kolejność kluczy
 i literały liczb są takie jak w źródłach, więc kolejność pytań, opcji
@@ -406,15 +414,25 @@ sprawdzenia wystarcza odtworzony zestaw publiczny i nowy katalog:
 ```sh
 mkdir -p .cache/decision-sets
 python3 tools/decision-sets/build.py .cache/decision-sets/set.jsonl
-python3 tools/decision-sets/build_benchmark.py \
-  --set .cache/decision-sets/set.jsonl --out .cache/decision-sets/benchmark-v2-check
-cmp .cache/decision-sets/benchmark-v2-check/mixed.jsonl \
-  crates/basal-cli/benchmark-data/v2/mixed.jsonl
+python3 tools/decision-sets/build_benchmark.py --profile v3 \
+  --set .cache/decision-sets/set.jsonl --out .cache/decision-sets/benchmark-v3-check
+diff -r .cache/decision-sets/benchmark-v3-check crates/basal-cli/benchmark-data/v3
 ```
 
 Generator odmawia nadpisania katalogu, sprawdza wejścia i wyniki z lockiem
 oraz odrzuca powtórzone klucze i liczby, których literał zmieniłby się po
 ponownym zapisie.
+
+Domyślnie generator tworzy v3. Opcja `--profile v2` odtwarza
+[poprzedni profil](../crates/basal-cli/benchmark-data/v2) zgodnie z
+[benchmark-v2.lock.json](../tools/decision-sets/benchmark-v2.lock.json).
+Plik `sequential.jsonl` w v3 jest identyczny bajt w bajt z v2. W mixed
+zmieniły się tylko 22 żądania klasy `features`. W miejsce `m15-facts-dates`
+trafiło `m15-act-short`, również z jednym pytaniem. Kolejność ID, udziały
+klas i łączna liczba pytań (2068) pozostały takie same. Profile mixed v1 i v2
+zawierają wycofane pole `facts`. Służą do odtwarzania historycznych pomiarów
+na starszych wersjach serwera. Wyniki mixed należy porównywać w obrębie
+tej samej wersji profilu.
 
 `--profile v1` odtwarza historyczne pliki v1 bajt w bajt
 ([benchmark-v1.lock.json](../tools/decision-sets/benchmark-v1.lock.json)).
@@ -424,7 +442,7 @@ score listę, a noul odczytuje `true`/`false` po nazwie. W `mixed.jsonl` v1
 zmienia część requestów względem profilu v2: kolejność pytań w requestach
 wielopytaniowych, kolejność opcji podanych obiektem `criteria` (np. skala
 score `calm`, `annoyed`, `angry`) i tekst stanów będących obiektami
-(102 requesty `short-multi`). Wyników mixed v1 nie porównuje się z v2.
+(102 requesty `short-multi`).
 
 Uczciwe porównanie wymaga tych samych współbieżności, rozgrzewki,
 precyzji, ustawień schedulera i cache oraz podobnego obciążenia innych
