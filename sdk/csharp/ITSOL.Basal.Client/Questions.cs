@@ -90,6 +90,13 @@ public abstract class QuestionSpec
     {
         if (response.Answers is null || !response.Answers.TryGetValue(id, out var answer) || answer is null || answer.Type != type)
             throw new BasalException("Basal returned a missing or mismatched answer");
+        // Direct Read and Parse calls have no trusted alias or policy digest.
+        if (response.Cascade is { IsUpstream: false } || response.Usage?.CascadeCalls is not null ||
+            answer.Automated is not null || answer.RoutingReason is not null ||
+            response.Trace?.GetValueOrDefault(id)?.RoutingThreshold is not null ||
+            (answer.Abstain is not null && !wire.ContainsKey("max_error") &&
+                response.Model?.StartsWith("cascade-", StringComparison.Ordinal) == true))
+            throw new BasalException("Check the raw cascade response before using an answer");
         if (type != "rank" && (answer.Probabilities is not { Count: > 0 } ||
             answer.Probabilities.Values.Any(v => !double.IsFinite(v) || v < 0 || v > 1)))
             throw new BasalException("Basal returned invalid probabilities");

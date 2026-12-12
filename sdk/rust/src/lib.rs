@@ -18,6 +18,7 @@ mod outcomes;
 pub use outcomes::*;
 mod questions;
 pub use questions::*;
+mod routing;
 
 use std::{fmt, net::IpAddr, time::Duration};
 
@@ -117,7 +118,7 @@ pub struct DecisionRequest {
     pub state: Value,
     /// Question IDs mapped to native questions, in insertion order.
     pub questions: Map<String, Value>,
-    /// Exact model name advertised by `/v1/models`, or omitted for the server default.
+    /// Exact physical model name or cascade alias from `/v1/models`. Omit for the physical default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Explicit prompt language.
@@ -322,7 +323,7 @@ pub struct Usage {
 /// Native inference result keyed by question ID.
 #[derive(Clone, Debug, Deserialize)]
 pub struct DecisionResponse {
-    /// Model actually used.
+    /// Physical model name or the selected cascade alias.
     pub model: String,
     /// Answers in server order.
     pub answers: indexmap::IndexMap<String, AnswerOutcome>,
@@ -624,7 +625,7 @@ impl Client {
         self.decide_with_options(state, questions, DecisionOptions::default()).await
     }
 
-    /// Typed decision with explicit model and request options.
+    /// Typed decision with explicit model and request options. Use [`Self::decide_request`] for cascades.
     pub async fn decide_with_options<Q: QuestionSet>(
         &self,
         state: impl Into<Value>,
@@ -632,11 +633,24 @@ impl Client {
         options: DecisionOptions<'_>,
     ) -> Result<TypedDecisionResponse<Q::Schema>, Error> {
         let request = questions.as_questions().request(state.into(), options)?;
+        // Older servers can ignore the model. A physical model can also share the alias prefix.
+        let possible_alias = options.model.filter(|name| name.starts_with("cascade-"));
+        if let Some(name) = possible_alias {
+            if !self.models().await?.is_physical(name) {
+                return Err(Error::InvalidRequest(
+                    "typed calls require a physical model, use decide_request for cascades",
+                ));
+            }
+        }
         let response = self.decide_request_with_files(&request, options.files.unwrap_or_default()).await?;
+        if possible_alias.is_some_and(|name| name != response.model) {
+            return Err(Error::InvalidResponse("unexpected physical model"));
+        }
         questions.as_questions().clone().parse(response, questions.schema(), request.errors)
     }
 
     /// POST `/v1/basal`. Request fields and capability limits are validated by the server.
+    /// For an alias, verify the cascade identity and automation flags before using any value.
     pub async fn decide_request(&self, request: &DecisionRequest) -> Result<DecisionResponse, Error> {
         self.send(Method::POST, "v1/basal", Some(serde_json::to_vec(request).map_err(Error::Encode)?)).await
     }

@@ -825,6 +825,14 @@ impl<B: Backend> Engine<B> {
         self.with_planner(|p| p.plan_request_as(body, dialect)).map_err(PlanError::into_decide)
     }
 
+    /// Plan a native request under a shared option limit, preserving normal per-question error isolation.
+    /// The caller can only narrow the physical model's range.
+    pub fn plan_upstream_with_limit(&self, body: &Value, max_options: usize) -> Result<RequestPlan, DecideError> {
+        let limit = max_options.min(self.manifest.prompt_format.max_options());
+        self.with_planner(|p| p.plan_with_limit(body, crate::request::Dialect::Upstream, limit))
+            .map_err(PlanError::into_decide)
+    }
+
     /// Plan validated items (see [`Engine::plan_request`]).
     pub fn plan_items(&self, items: Vec<Item>) -> Result<RequestPlan> {
         self.with_planner(|p| p.plan_items(items)).map_err(|e| match e.into_decide() {

@@ -109,6 +109,20 @@ def _model_name(model: str) -> str:
     return model
 
 
+def _require_physical_model(model: str, inventory: ModelsResponse) -> None:
+    # Older servers can ignore model. Only an exact physical name permits a
+    # typed request in the cascade namespace, even on a server without routing.
+    models = inventory.get("models")
+    cascades = inventory.get("cascades", [])
+    if (
+        not isinstance(models, list)
+        or not any(isinstance(m, dict) and m.get("name") == model for m in models)
+        or not isinstance(cascades, list)
+        or any(not isinstance(c, dict) or c.get("name") == model for c in cascades)
+    ):
+        raise BasalProtocolError("Typed questions require a physical model. Use decide(request) for cascades")
+
+
 def _decision_request(state: DecisionRequest | JsonValue, questions: QuestionSet | None,
                       model: str | None, errors: ErrorMode | None, trace: bool | None, lang: Literal["pl", "en"] | None,
                       media: Sequence[MediaInput] | None, detail: Literal["default", "high"] | None,
@@ -164,6 +178,18 @@ def _prepare_questions(questions: QuestionSet | type[Questions] | None) -> tuple
     if isinstance(questions, type):
         return questions, schema_questions(questions)
     return None, None if questions is None else dict(questions)
+
+
+def _decision_response(
+    response: DecisionResponse, schema: type[Questions] | None, fields: QuestionSet | None, model: str | None
+) -> DecisionResponse | TypedDecisionResponse | SchemaDecisionResponse[Questions]:
+    if fields is None:
+        return response
+    if model is not None and model.startswith("cascade-") and response.get("model") != model:
+        raise BasalProtocolError("Basal did not return the requested physical model")
+    if schema is not None:
+        return SchemaDecisionResponse(response, schema, fields)
+    return TypedDecisionResponse(response, fields)
 
 
 class BasalClient:
@@ -247,11 +273,11 @@ class BasalClient:
         """POST a raw request, or decide(state, a question dictionary or Questions class)."""
         schema, fields = _prepare_questions(questions)
         request = _decision_request(state, fields, model, errors, trace, lang, media, detail, think, think_text, early_exit)
+        if model is not None and model.startswith("cascade-"):
+            _require_physical_model(model, self.models())
         parts = _multipart(request, files) if files else None
         response = cast(DecisionResponse, self._request("POST", "v1/basal", None if parts else request, files=parts))
-        if fields is None:
-            return response
-        return SchemaDecisionResponse(response, schema, fields) if schema is not None else TypedDecisionResponse(response, fields)
+        return _decision_response(response, schema, fields, model)
 
     def capabilities(self, model: str | None = None) -> CapabilitiesResponse:
         """GET /v1/capabilities for the default or a named model."""
@@ -386,11 +412,11 @@ class AsyncBasalClient:
         """POST a raw request, a question dictionary, or a declarative Questions class."""
         schema, fields = _prepare_questions(questions)
         request = _decision_request(state, fields, model, errors, trace, lang, media, detail, think, think_text, early_exit)
+        if model is not None and model.startswith("cascade-"):
+            _require_physical_model(model, await self.models())
         parts = await asyncio.to_thread(_multipart, request, files) if files else None
         response = cast(DecisionResponse, await self._request("POST", "v1/basal", None if parts else request, files=parts))
-        if fields is None:
-            return response
-        return SchemaDecisionResponse(response, schema, fields) if schema is not None else TypedDecisionResponse(response, fields)
+        return _decision_response(response, schema, fields, model)
 
     async def capabilities(self, model: str | None = None) -> CapabilitiesResponse:
         """GET /v1/capabilities for the default or a named model."""

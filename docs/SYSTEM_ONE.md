@@ -12,16 +12,18 @@ Serwer domyślnie udostępnia dwa kontrakty decyzji:
 `/v1/basal`: ten sam handler, natywne formaty danych, limity i koperta błędów.
 Oficjalny klient i most upstream mogą pominąć `model`; wybierany jest
 `default_model`, domyślnie pierwszy skonfigurowany model. Jawne `model`
-nadal wybiera jeden z wielu serwowanych modeli. Dialekt nie zależy od treści.
+wybiera model fizyczny lub skonfigurowaną [kaskadę](ROUTING.md).
+Dialekt nie zależy od treści.
 Flaga CLI ma pierwszeństwo nad YAML. Domyślne `typesafe` zachowuje kontrakt
 opisany poniżej, w tym dekodowanie kompresji i multipart.
-Natywny alias przyjmuje JSON oraz multipart z częściami `request` i `media`.
-Adapter kompresji i `assets` działa tylko w dialekcie TypeSafe. Limit natywny wynosi
-2 MiB, a gdy serwer udostępnia media: 256 MiB ze wspólnym admission dużych ciał.
+Modele fizyczne przyjmują natywny JSON oraz multipart z częściami `request`
+i `media`. Limit wynosi 2 MiB, a gdy serwer udostępnia media, wzrasta do
+256 MiB ze wspólnym limitem liczby dużych żądań. Kaskady przyjmują wyłącznie
+JSON do 2 MiB. Adapter kompresji i `assets` działa tylko w dialekcie TypeSafe.
 Metryki zachowują faktyczną ścieżkę endpointu oraz rozwiązany model.
 Wybór dotyczy online HTTP; zapisany kontrakt rekordów Batch API nie zmienia się.
-Tryb `upstream` jest dla klientów natywnych; HTTP `basal client` i SDK TypeSafe
-wymagają serwera w trybie `typesafe`.
+Tryb `upstream` jest dla klientów natywnych. Klienci używający kontraktu
+TypeSafe wymagają serwera w trybie `typesafe`.
 
 `POST /v1/decisions` przyjmuje kontrakt OpenAI Decisions API, tłumaczy go na
 `/v1/systemone` (TypeSafe) i zwraca odpowiedź w kształcie OpenAI. Endpoint działa
@@ -52,6 +54,11 @@ plany mają izolowane units/chunks, także w kolejnych rundach.
 polityk i `off`, a `early_exit_default` pokazuje default. `release_date` ustawia
 `basal serve --release-date`.
 
+Przy skonfigurowanym routingu opcjonalna tablica `cascades` obok `models`
+podaje `name`, `routes`, `available` i `signature_sha256` dla każdego aliasu.
+Tablica `models` nadal zawiera wyłącznie modele fizyczne, w tej samej kolejności.
+TypeSafe wybiera tylko modele fizyczne.
+
 Metadane zawierają również `prompt_format`, efektywne `orders`,
 `temperature_per_prim` (puste `{}` przy wyłączonej kalibracji), `layout` tylko
 gdy niekanoniczny oraz `calibration_warning`, gdy kalibracja jest niezgodna.
@@ -64,6 +71,9 @@ odmawia startu. Niezgodność layoutu/porządku usuwa certyfikaty i dopasowane
 fallbacki. Opcje i pierwszeństwo: [README](../README.md#serwer).
 
 ## /v1/systemone
+
+Ta sekcja dotyczy domyślnego dialektu `typesafe`. Po przełączeniu na
+`upstream` obowiązuje [kontrakt natywny](#v1basal).
 
 ### Wejście
 
@@ -296,7 +306,7 @@ Nie są częścią TypeSafe System One; odpowiedzi mają format upstream.
 
 `POST /v1/basal` przyjmuje `state` i niepustą mapę `questions`. Klucz pytania
 identyfikuje wynik w `answers`. Opcjonalne `model` wybiera dokładną nazwę z
-`GET /v1/models`. Bez niej basal-rs używa `default_model`. Oryginalny serwer
+`GET /v1/models`. Bez niej basal-rs używa fizycznego `default_model`. Oryginalny serwer
 upstream ignoruje `model`. Identycznego kontraktu używa `/v1/systemone` tylko
 przy `systemone_dialect: upstream`.
 
@@ -307,6 +317,21 @@ Aby sprawdzić inny model, podaj jego nazwę jako parametr zapytania, np.
 `request.media` i `request.media_upload`. `request.coverage` i
 `request.max_error` podają poziomy dostępne w kalibracji. Konkretny próg
 zależy też od typu pytania.
+
+### Kaskady w natywnym HTTP
+
+Podanie dokładnego aliasu z `cascades` wybiera [profil `review` v1](ROUTING.md).
+Sprawdź `GET /v1/capabilities?model=…` dla tego aliasu. Wymagaj
+`mode: "cascade"` oraz zgodnej wersji, polityki i skrótu w `router`.
+Profil przyjmuje od 1 do 64 niezależnych pytań tekstowych `choice`, `noul`
+i `score`. Poniższe rozszerzenia dla modeli fizycznych, m.in. warunki,
+ranking, media, `decision_rule`, `coverage` i `max_error`, są w nim niedostępne.
+
+**Przy aliasie HTTP 200 może zawierać propozycję do oceny przez człowieka.**
+Najpierw [sprawdź pełną odpowiedź](ROUTING.md#kiedy-wolno-użyć-wyniku),
+w tym alias w `model` i `cascade.signature_sha256`. Dla poprawnej odpowiedzi
+na pytanie automatyzacja wymaga jednocześnie `automated: true` i `abstain: false`.
+`review: true` oznacza wyłącznie wylosowanie do kontroli.
 
 ### Pytania i decyzje
 
@@ -446,7 +471,7 @@ Nie łącz `rank` z mediami. W samym pytaniu `rank` pomiń `ask_if`,
 
 ### Natywne media multipart
 
-Na obu natywnych trasach można wysłać `multipart/form-data`. Dodaj jedną
+Na obu natywnych trasach modele fizyczne przyjmują `multipart/form-data`. Dodaj jedną
 część `request` z JSON-em i części `media` z typami `image/*` lub `audio/*`.
 Pliki trafiają po elementach `media` z JSON-u, w kolejności wysłania.
 Obowiązują wspólne [limity mediów](OMNI.md), w tym osiem elementów łącznie
@@ -469,11 +494,13 @@ Dotyczy to `/v1/basal` oraz `/v1/systemone` w dialekcie upstream.
 | 422 | `INVALID_REQUEST` | Błąd walidacji, np. niepoprawny JSON lub nieznany model. Lista `detail` zawiera wpisy z `loc`, `msg` i `type`. |
 | 503 | `OVERLOADED` | Osiągnięto limit równoczesnych żądań. Przed ponowieniem odczekaj czas z nagłówka `Retry-After`. |
 | 503 | `OUT_OF_MEMORY` | Silnikowi zabrakło pamięci. |
+| 503 | `ROUTE_UNAVAILABLE` | Kaskada nie może przekazać pracy wymaganemu modelowi albo serwer kończy przyjmowanie kaskad. |
+| 504 | `ROUTE_TIMEOUT` | Minął termin poziomu lub całej kaskady. Brak częściowych decyzji. |
 | 500 | `INTERNAL_ERROR` | Inny błąd wewnętrzny silnika. |
 
 W dialekcie TypeSafe przeciążenie nadal zwraca 529 z `Retry-After`.
 
-[OpenAPI 0.5.0](../contracts/basal/openapi.json) · [Migracja starszych integracji](TASKS.md)
+[OpenAPI 0.6.0](../contracts/basal/openapi.json) · [Migracja starszych integracji](TASKS.md)
 
 ### Zakres wcześniejszych pomiarów
 

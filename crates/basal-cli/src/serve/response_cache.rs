@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -37,6 +38,27 @@ struct Pending {
     limits: Option<BodyLimits>,
     remaining: usize,
     lines: Vec<Bytes>,
+    skip: bool,
+    misses: Option<Arc<AtomicU64>>,
+}
+
+impl Pending {
+    // Lookup precedes model resolution. Count a physical miss once, even if ranking updates the limits.
+    fn count_miss(&mut self) {
+        if self.skip {
+            return;
+        }
+        if let Some(misses) = self.misses.take() {
+            misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // A request can fail validation or be cancelled before it sets body limits.
+        self.count_miss();
+    }
 }
 
 /// On a miss the handler takes over the same slot and job that covered the body read and cache lookup.
@@ -44,9 +66,19 @@ pub(super) fn take_admission() -> Option<(Inflight, OwnedSemaphorePermit)> {
     PENDING.try_with(|pending| pending.borrow_mut().as_mut()?.admission.take()).ok().flatten()
 }
 
+/// Called after taking admission. An explicit alias in the immutable routing table can never have a cached hit.
+pub(super) fn bypass() {
+    let _ = PENDING.try_with(|pending| {
+        if let Some(p) = pending.borrow_mut().as_mut() {
+            p.skip = true;
+        }
+    });
+}
+
 pub(super) fn remember_limits(limits: BodyLimits) {
     let _ = PENDING.try_with(|pending| {
         if let Some(p) = pending.borrow_mut().as_mut() {
+            p.count_miss();
             p.limits = Some(limits);
         }
     });
@@ -56,7 +88,7 @@ pub(super) fn remember_limits(limits: BodyLimits) {
 pub(super) fn remember(line: Bytes) {
     let _ = PENDING.try_with(|pending| {
         let mut pending = pending.borrow_mut();
-        if let Some(p) = pending.as_mut() {
+        if let Some(p) = pending.as_mut().filter(|p| !p.skip) {
             // Ranking can generate many subrequests. Discard all retained lines as soon as replay won't fit.
             if let Some(remaining) = p.remaining.checked_sub(line.len() + size_of::<Bytes>()) {
                 p.remaining = remaining;
@@ -91,7 +123,6 @@ struct StateData {
     sequence: u64,
     bytes: usize,
     hits: u64,
-    misses: u64,
     size_evictions: u64,
     ttl_evictions: u64,
 }
@@ -109,6 +140,7 @@ pub(super) struct ResponseCache {
     max_bytes: usize,
     ttl_s: f64,
     data: Mutex<StateData>,
+    misses: Arc<AtomicU64>,
 }
 
 impl ResponseCache {
@@ -121,7 +153,7 @@ impl ResponseCache {
         ensure!(bytes >= 1.0 && bytes < usize::MAX as f64, "--response-cache-mb must specify a positive byte budget");
         let ttl_s = ttl.unwrap_or(600.0);
         ensure!(ttl_s > 0.0 && ttl_s.is_finite(), "--response-cache-ttl must be positive and finite");
-        Ok(Some(Self { max_bytes: bytes as usize, ttl_s, data: Mutex::default() }))
+        Ok(Some(Self { max_bytes: bytes as usize, ttl_s, data: Mutex::default(), misses: Arc::default() }))
     }
 
     pub(super) fn metadata(&self) -> Value {
@@ -143,18 +175,17 @@ impl ResponseCache {
             data.remove(&key);
             data.ttl_evictions += 1;
         }
-        data.misses += 1;
         None
     }
 
-    async fn put(&self, key: Key, body: Bytes, pending: Pending, model: Option<Arc<str>>) {
+    async fn put(&self, key: Key, body: Bytes, mut pending: Pending, model: Option<Arc<str>>) {
         let Some(limits) = pending.limits else { return };
         let payload = body.len() + model.as_deref().map_or(0, str::len);
         if payload > pending.remaining {
             return;
         }
         let size = self.max_bytes - pending.remaining + payload;
-        let response = Cached { body, lines: pending.lines.into(), model, limits };
+        let response = Cached { body, lines: std::mem::take(&mut pending.lines).into(), model, limits };
         // A single large response may displace many small entries. Yield between short critical sections.
         loop {
             {
@@ -180,8 +211,9 @@ impl ResponseCache {
 
     pub(super) fn append_metrics(&self, out: &mut String) {
         let data = self.data.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (hits, misses, count, bytes, size, ttl) =
-            (data.hits, data.misses, data.entries.len(), data.bytes, data.size_evictions, data.ttl_evictions);
+        let misses = self.misses.load(Ordering::Relaxed);
+        let (hits, count, bytes, size, ttl) =
+            (data.hits, data.entries.len(), data.bytes, data.size_evictions, data.ttl_evictions);
         drop(data);
         out.push_str(&format!(
             "# TYPE basal_response_cache_hits_total counter\nbasal_response_cache_hits_total {hits}\n\
@@ -348,6 +380,8 @@ pub(super) async fn serve(State(app): State<Arc<App>>, request: Request, next: N
         limits: None,
         remaining: cache.max_bytes.saturating_sub(ENTRY_BYTES),
         lines: Vec::new(),
+        skip: false,
+        misses: key.map(|_| Arc::clone(&cache.misses)),
     };
     let (mut response, pending) = PENDING
         .scope(RefCell::new(Some(pending)), async {
@@ -356,7 +390,7 @@ pub(super) async fn serve(State(app): State<Arc<App>>, request: Request, next: N
         })
         .await;
     let Some(key) = key else { return response };
-    if response.status() != StatusCode::OK {
+    if response.status() != StatusCode::OK || pending.as_ref().is_some_and(|p| p.skip) {
         return response;
     }
     response.headers_mut().insert("x-basal-cache", HeaderValue::from_static("miss"));

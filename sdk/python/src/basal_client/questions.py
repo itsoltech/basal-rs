@@ -150,8 +150,22 @@ def _number(value: float, name: str, probability: bool = False) -> float:
     return value
 
 
+def _is_upstream_cascade(summary: object) -> bool:
+    # Router 3.0.5 sends exactly these fields. A single threshold is a scalar.
+    if not isinstance(summary, dict) or summary.keys() != {"below", "escalated"}:
+        return False
+    escalated = summary["escalated"]
+    if not isinstance(escalated, list) or not all(isinstance(key, str) for key in escalated):
+        return False
+    below = summary["below"]
+    if isinstance(below, list) and len(below) < 2:
+        return False
+    thresholds = below if isinstance(below, list) else [below]
+    return all(type(value) in (int, float) and 0 < value <= 1 for value in thresholds)
+
+
 class QuestionSpec(Generic[TAnswer]):
-    """Typed question. to_dict() returns a copy; read() checks its answer's required fields."""
+    """Typed question. to_dict() returns a copy. Native review cascades require raw access."""
 
     def __init__(self, kind: str, instructions: str, fields: dict[str, JsonValue]):
         self._payload: dict[str, JsonValue] = {"type": kind, "instructions": _text(instructions, "instructions"), **fields}
@@ -193,6 +207,22 @@ class QuestionSpec(Generic[TAnswer]):
             if "error" in data and "type" not in data:
                 return QuestionError(_text(data["error"], "error"), _text(data["code"], "code"),
                                      _optional_text(data, "decision_rules_code"), trace)
+            # read() also accepts an externally supplied response. It has no
+            # trusted alias or policy digest against which to check a candidate.
+            if (
+                ("cascade" in response and not _is_upstream_cascade(response["cascade"]))
+                or "cascade_calls" in response.get("usage", {})
+                or "automated" in data
+                or "routing_reason" in data
+                or (isinstance(trace, dict) and "routing_threshold" in trace)
+                or (
+                    "abstain" in data
+                    and "max_error" not in self._payload
+                    and isinstance(response.get("model"), str)
+                    and response["model"].startswith("cascade-")
+                )
+            ):
+                raise BasalProtocolError("Check the raw cascade response before using an answer")
             kind = data["type"]
             if kind != self._payload["type"]:
                 raise BasalProtocolError("Basal returned a mismatched answer")

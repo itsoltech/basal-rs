@@ -12,10 +12,11 @@ from .questions import (
     act, choice, multi, noul, rank, score, tool,
 )
 from .types import (
-    Answer, Calibration, CapabilitiesResponse, CapabilityLimits, ChoiceContext, ConditionValue, Decision,
+    Answer, Calibration, CapabilitiesResponse, CapabilityLimits, CascadeMetadata, CascadeStep, CascadeSummary,
+    ChoiceContext, ConditionValue, Decision,
     DecisionRequest, DecisionResponse, ErrorAnswer, ErrorMode, EvidenceSpan, JsonScalar, JsonValue, MediaInput, MediaUsage,
     ModelMetadata, ModelsResponse, MultiObjective, Question, QuestionType, RankCandidate, RankEntry, RankOrder,
-    RequestCapabilities, ToolRanking, Trace, Usage,
+    RequestCapabilities, RouterCapabilities, ToolRanking, Trace, Usage,
 )
 
 __all__ = [
@@ -25,10 +26,11 @@ __all__ = [
     "MultiQuestion", "NoulAnswer", "NoulQuestion", "QuestionError", "QuestionSet", "QuestionSpec", "Questions",
     "RankAnswer", "RankQuestion", "SchemaDecisionResponse", "ScoreAnswer", "ScoreQuestion", "ToolAnswer",
     "ToolQuestion", "TypedDecisionResponse", "act", "choice", "multi", "noul", "rank", "score", "tool",
-    "Answer", "Calibration", "CapabilitiesResponse", "CapabilityLimits", "ChoiceContext", "ConditionValue",
+    "Answer", "Calibration", "CapabilitiesResponse", "CapabilityLimits", "CascadeMetadata", "CascadeStep", "CascadeSummary",
+    "ChoiceContext", "ConditionValue",
     "Decision", "DecisionRequest", "DecisionResponse", "ErrorAnswer", "ErrorMode", "EvidenceSpan", "JsonScalar", "JsonValue",
     "MediaInput", "MediaUsage", "ModelMetadata", "ModelsResponse", "MultiObjective", "Question", "QuestionType",
-    "RankCandidate", "RankEntry", "RankOrder", "RequestCapabilities", "ToolRanking", "Trace", "Usage",
+    "RankCandidate", "RankEntry", "RankOrder", "RequestCapabilities", "RouterCapabilities", "ToolRanking", "Trace", "Usage",
 ]
 
 from .batches import (

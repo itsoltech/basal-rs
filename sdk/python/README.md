@@ -162,6 +162,90 @@ Runtime uses HTTPX with seven dependencies in the audited Python 3.11 graph. Bui
 hash-locked Flit Core backend; consumers of the wheel do not install the build backend.
 
 
+## Routing v1 and human review
+
+`client.models().get("cascades", [])` lists aliases separately from physical models.
+Each entry includes `name`, `routes`, `available` and `signature_sha256`. For an alias, use
+`client.decide(request)` with a raw dictionary. Both clients' typed question overloads
+check names starting with `cascade-` against the physical model list and reject aliases.
+The typed `read()` helper raises `BasalProtocolError` for native review results, including
+incomplete policy metadata. With older SDKs inspect the full JSON before enabling aliases.
+
+The Python 3.0.5 router returns only `below` and `escalated` in `cascade`. A single
+threshold is a number and multiple thresholds form a list. Typed questions still accept
+these responses and `answered_by: "fallback"` when the answer passes the usual checks.
+Use the raw response for fallback answers with null probabilities or confidence.
+
+This example uses one text question with two string keys. Supply the SHA-256 digest
+from the approved deployment configuration. Check discovery before sending the state
+and check every response, even on HTTP 200. Older servers can ignore `model`.
+
+```python
+from basal_client import BasalClient, BasalProtocolError, DecisionRequest
+
+
+def intent(client: BasalClient, text: str, expected_hash: str) -> str | None:
+    alias = "cascade-zgloszenia-v1"
+    caps = client.capabilities(alias)
+    router = caps.get("router")
+    if (caps.get("model") != alias or caps.get("mode") != "cascade" or not router
+            or "/v1/basal" not in caps.get("endpoints", []) or "choice" not in caps.get("question_types", [])
+            or type(router["version"]) is not int or router["version"] != 1
+            or router["policy"] != "review" or router["available"] is not True
+            or len(expected_hash) != 64 or router["signature_sha256"] != expected_hash
+            or type(router["levels"]) is not int or not 2 <= router["levels"] <= 4):
+        raise BasalProtocolError("Expected cascade unavailable")
+
+    request: DecisionRequest = {
+        "model": alias, "state": text,
+        "questions": {"intent": {"type": "choice", "instructions": "What is requested?",
+                                 "criteria": {"return": "A return", "other": "Other"}}},
+    }
+    result = client.decide(request)
+    run = result.get("cascade")
+    usage = result["usage"]
+    if not run:
+        raise BasalProtocolError("Missing cascade metadata")
+    version = run.get("version")
+    review_below = run.get("review_below")
+    if (result["model"] != alias or type(version) is not int or version != 1
+            or run.get("policy") != "review" or run.get("signature_sha256") != expected_hash
+            or not isinstance(run["below"], list) or len(run["below"]) != router["levels"] - 1
+            or any(type(n) not in (int, float) or not 0 < n <= 1 for n in run["below"])
+            or review_below is None or type(review_below) not in (int, float) or not 0 < review_below <= 1
+            or any(type(n) is not int or n < 0 for n in (usage["input_tokens"], usage["output_tokens"]))
+            or result["answers"].keys() != {"intent"} or usage.get("errors") or usage.get("skipped")):
+        raise BasalProtocolError("Unexpected cascade response")
+    answer = result["answers"]["intent"]
+    if answer is None or "error" in answer or answer["type"] != "choice":
+        raise BasalProtocolError("No successful choice")
+    level = answer.get("level")
+    model = answer.get("model")
+    calls = usage.get("cascade_calls")
+    if (type(level) is not int or not 1 <= level <= router["levels"]
+            or type(calls) is not int or calls != level
+            or not isinstance(model, str) or not model or model == alias
+            or answer.get("answered_by") != ("first" if level == 1 else "escalated")
+            or run["escalated"] != ([] if level == 1 else ["intent"])):
+        raise BasalProtocolError("Inconsistent answer origin")
+    if (answer.get("automated") is False and answer.get("abstain") is True
+            and run.get("human") == ["intent"] and level == router["levels"]):
+        return None  # The application must arrange human review.
+    choice = answer.get("choice")
+    if (answer.get("automated") is not True or answer.get("abstain") is not False
+            or run.get("human") != [] or "routing_reason" in answer or answer.get("deferred", False) is not False
+            or not isinstance(choice, str) or choice not in ("return", "other")):
+        raise BasalProtocolError("Unsafe cascade answer")
+    return choice
+```
+
+Stop automation on any exception or missing field. For multiple questions, check
+the full set of IDs and each answer's flags against `cascade.human` before acting.
+An answer with `review=True` was sampled for audit independently of abstention.
+The server does not enqueue a human review. Keep `choice: null` distinct from a
+skipped answer when working with nullable option keys.
+
+
 ## Conditional questions and traces
 
 ```python

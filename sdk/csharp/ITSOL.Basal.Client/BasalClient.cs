@@ -253,7 +253,20 @@ public sealed partial class BasalClient : IDisposable
             }
             request["media"] = JsonSerializer.SerializeToNode(media);
         }
+        // An older server may ignore the requested alias. Preserve physical
+        // models with the same prefix only when explicitly listed as such.
+        var target = options?.Model;
+        var checkTarget = target?.StartsWith("cascade-", StringComparison.Ordinal) == true;
+        if (checkTarget)
+        {
+            var inventory = await ModelsAsync(cancellationToken).ConfigureAwait(false);
+            if (inventory.Models?.Any(entry => entry?.Name == target) != true ||
+                inventory.Cascades?.Any(entry => entry?.Name == target) == true)
+                throw new BasalException("Typed questions require a physical model. Use DecideAsync(DecisionRequest) for cascades");
+        }
         var response = await DecideAsync(request, cancellationToken, options?.Files).ConfigureAwait(false);
+        if (checkTarget && response.Model != target)
+            throw new BasalException("Basal did not return the requested physical model");
         return new TypedDecisionResponse(response, snapshot);
     }
 

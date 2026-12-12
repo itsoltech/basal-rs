@@ -36,6 +36,9 @@ use serde_json::Value;
 
 use crate::serve::Schedule;
 
+mod routing;
+pub(crate) use routing::Routing;
+
 /// M classes of a batch-invariant GEMM table: the forward sizes for which the fastest algorithm of the chosen
 /// group of bitwise-identical algorithms is recorded.
 pub const INVARIANT_CLASSES: [usize; 25] = [
@@ -67,6 +70,9 @@ pub struct ServeConfig {
     /// Model of /v1/basal requests without a "model" field (default: the first model).
     #[serde(default)]
     pub default_model: Option<String>,
+    /// Named cascades selected explicitly in native requests. The default stays a physical model.
+    #[serde(default, deserialize_with = "routing::present")]
+    pub(crate) routing: Option<Routing>,
     /// Least time a long-request lane works between two hand-overs of the GPU to short batches (any model).
     #[serde(default = "default_long_slice_ms")]
     pub long_slice_ms: u64,
@@ -467,6 +473,9 @@ impl ServeConfig {
             crate::gemm_artifact::TableRequest::parse(&model.gemm_table)?;
         }
         crate::serve::check_admission_limits(c.max_inflight, c.max_large_inflight)?;
+        if let Some(routing) = &c.routing {
+            routing.validate(c.default_model.as_deref(), c.max_inflight)?;
+        }
         Ok(c)
     }
 
@@ -665,21 +674,23 @@ pub fn select(config: Option<PathBuf>, models: &[String]) -> Result<(Source, Ser
     Ok((Source::Builtin, ServeConfig::for_models(vec![model_ref(crate::models::default_model().short)?])))
 }
 
-/// Snapshot of `repo` at `revision` in the Hugging Face cache, without contacting the Hub.
-pub fn cached_model_dir(repo: &str, revision: Option<&str>) -> Option<PathBuf> {
+/// A local snapshot may have a usable `basal.json` before the checkpoint download is complete.
+pub(crate) fn cached_snapshot(repo: &str, revision: Option<&str>) -> Option<PathBuf> {
     let (owner, name) = repo.split_once('/')?;
     let client = hf_hub::HFClientSync::new().ok()?;
     let files: Vec<String> = MODEL_FILES.iter().chain(CORTEX_FILES).map(|f| f.to_string()).collect();
-    let dir = client
+    client
         .model(owner, name)
         .snapshot_download()
         .maybe_revision(revision.map(str::to_string))
         .allow_patterns(files)
         .local_files_only(true)
         .send()
-        .ok()?;
-    (MODEL_FILES[..5].iter().all(|f| dir.join(f).exists()) && basal_core::checkpoint::files(&dir).is_ok())
-        .then_some(dir)
+        .ok()
+}
+
+pub(crate) fn has_model_files(dir: &Path) -> bool {
+    MODEL_FILES[..5].iter().all(|f| dir.join(f).exists()) && basal_core::checkpoint::files(dir).is_ok()
 }
 
 /// Directory of a configured model: `path`, or the Hugging Face snapshot of `repo` at `revision` (downloaded when

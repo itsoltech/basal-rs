@@ -38,6 +38,13 @@ które odczytują archiwizowane wyniki, powinny przyjmować katalog przez
 To konwencja dla takich runnerów, np. `tools/perf/run-w4a16-cloud.py` i
 `tools/perf/run-layer-split-cloud.py`; CLI basal nie ma tej opcji.
 
+## Kaskady modeli i Cortex Edge
+
+[Raport z obu kart Ada](../reports/cascade-edge-2026-12-12/README.md)
+zawiera pomiary routingu Mini 2.0 → Mini 1.5 na RTX 4060, eksporty Cortex
+Edge i profile CUDA na RTX 6000 Ada. Podaje też URI archiwum, sumy kontrolne
+i sposób odtworzenia porównań z 52 plików w `reports/cascade-edge-2026-12-12/`.
+
 ## Basal 3.0.5 na CUDA
 
 [Raport](../reports/upstream-305-2026-12-12/README.md) obejmuje 13 modeli

@@ -245,6 +245,9 @@ pub(super) async fn capabilities(
     axum::extract::Query(q): axum::extract::Query<Query>,
 ) -> Response {
     let name = q.model.as_ref().unwrap_or(&app.default_model);
+    if let Some(policy) = app.routing.as_ref().and_then(|r| r.get(name)) {
+        return Json(policy.capabilities(&app)).into_response();
+    }
     match app.capabilities.get(name) {
         Some(caps) => Json(caps).into_response(),
         None => {

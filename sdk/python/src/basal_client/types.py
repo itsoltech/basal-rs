@@ -46,6 +46,7 @@ class Trace(TypedDict):
     probabilities: NotRequired[dict[str, float] | None]
     chosen: NotRequired[JsonScalar | list[JsonScalar]]
     threshold: NotRequired[float | None]
+    routing_threshold: NotRequired[float]
 
 
 class MediaInput(TypedDict):
@@ -131,8 +132,8 @@ class Answer(TypedDict):
     """Choice, multi and act preserve scalar option keys. JSON object keys are always strings."""
 
     type: QuestionType
-    probabilities: NotRequired[dict[str, float]]
-    confidence: NotRequired[float]
+    probabilities: NotRequired[dict[str, float] | None]
+    confidence: NotRequired[float | None]
     choice: NotRequired[JsonScalar]
     noul: NotRequired[float]
     score: NotRequired[float]
@@ -165,6 +166,12 @@ class Answer(TypedDict):
     coverage_note: NotRequired[str]
     answer_set: NotRequired[list[JsonScalar]]
     abstain: NotRequired[bool]
+    # A cascade may return a candidate for a human even with HTTP 200.
+    automated: NotRequired[bool]
+    answered_by: NotRequired[Literal["first", "escalated", "fallback"]]
+    level: NotRequired[int]
+    model: NotRequired[str]
+    routing_reason: NotRequired[str]
     decision: NotRequired[Decision]
     # Raw objects retain unknown nested fields; think calibration is a separate identifier.
     think: NotRequired[dict[str, JsonValue]]
@@ -191,8 +198,31 @@ class Usage(TypedDict):
     think_questions: NotRequired[int]
     reasoning_tokens: NotRequired[int]
     requests: NotRequired[int]
+    cascade_calls: NotRequired[int]
     errors: NotRequired[list[str]]
     skipped: NotRequired[list[str]]
+
+
+class CascadeStep(TypedDict):
+    level: int
+    model: str
+    questions: int
+    lane: str
+    queue_ms: float | None
+    compute_ms: float | None
+
+
+class CascadeSummary(TypedDict):
+    """Python router 3.0.5 sends only below and escalated. Native v1 always uses a list."""
+
+    below: float | list[float]
+    escalated: list[str]
+    version: NotRequired[int]
+    policy: NotRequired[str]
+    signature_sha256: NotRequired[str]
+    review_below: NotRequired[float]
+    human: NotRequired[list[str]]
+    steps: NotRequired[list[CascadeStep]]
 
 
 class DecisionResponse(TypedDict):
@@ -200,6 +230,7 @@ class DecisionResponse(TypedDict):
     answers: dict[str, Answer | ErrorAnswer | None]
     trace: NotRequired[dict[str, Trace]]
     usage: Usage
+    cascade: NotRequired[CascadeSummary]
 
 
 class ModelMetadata(TypedDict):
@@ -218,8 +249,16 @@ class ModelMetadata(TypedDict):
     media: NotRequired[list[Literal["image", "audio"]]]
 
 
+class CascadeMetadata(TypedDict):
+    name: str
+    routes: list[str]
+    available: bool
+    signature_sha256: str
+
+
 class ModelsResponse(TypedDict):
     models: list[ModelMetadata]
+    cascades: NotRequired[list[CascadeMetadata]]
 
 
 class RequestCapabilities(TypedDict, total=False):
@@ -239,6 +278,7 @@ class RequestCapabilities(TypedDict, total=False):
 class CapabilityLimits(TypedDict, total=False):
     max_branches: int
     max_body_bytes: int
+    max_response_bytes: int
     max_prompt_bytes: int
     max_requests: int
     request_timeout_s: float | None
@@ -249,10 +289,22 @@ class CapabilityLimits(TypedDict, total=False):
     response_cache: dict[str, JsonValue] | None
 
 
+class RouterCapabilities(TypedDict):
+    version: int
+    policy: str
+    levels: int
+    available: bool
+    signature_sha256: str
+    deadline_ms: int
+    max_questions: int
+
+
 class CapabilitiesResponse(TypedDict, total=False):
     version: str
+    engine_version: str
     model: str
     mode: str
+    router: RouterCapabilities
     endpoints: list[str]
     question_types: list[str]
     decisions_question_types: list[str]

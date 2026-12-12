@@ -241,6 +241,82 @@ have typed options. `Create` builds the question map without generic annotations
 `response.Raw` retains native DTOs/extensions. Add `new DecisionOptions(Model: model)`
 and a cancellation token to either the dictionary or object-factory overload; the raw DTO/JsonObject overloads remain.
 
+## Routing v1 and human review
+
+`(await client.ModelsAsync()).Cascades` lists aliases separately from physical models.
+Each entry includes `Name`, `Routes`, `Available` and `SignatureSha256`. For an alias, use
+the raw `DecideAsync(DecisionRequest)` or `DecideAsync(JsonObject)` overload. Typed
+questions check names starting with `cascade-` against the physical model list and
+reject aliases. The typed `Read` and `Parse` helpers throw `BasalException` for native review
+results, including incomplete policy metadata. With older SDKs inspect the full JSON
+before enabling aliases.
+
+The Python 3.0.5 router returns only `Below` and `Escalated` in `Cascade`. A single
+threshold is a number and multiple thresholds form an array. Typed questions still accept
+these responses and `AnsweredBy == "fallback"` when the answer passes the usual checks.
+Use the raw response for fallback answers with null probabilities or confidence.
+
+This example uses one text question with two string keys. Supply the SHA-256 digest
+from the approved deployment configuration. Check discovery before sending the state
+and check every response, even on HTTP 200. Older servers can ignore `model`.
+
+```csharp
+using ITSOL.Basal;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+static async Task<string?> IntentAsync(BasalClient client, string text, string expectedHash)
+{
+    const string alias = "cascade-zgloszenia-v1";
+    var caps = await client.CapabilitiesAsync(alias);
+    if (caps.Model != alias || caps.Mode != "cascade" || expectedHash is not { Length: 64 } ||
+        caps.Endpoints?.Contains("/v1/basal") != true || caps.QuestionTypes?.Contains("choice") != true ||
+        caps.Router is not { Version: 1, Policy: "review", Available: true, Levels: >= 2 and <= 4 } router ||
+        router.SignatureSha256 != expectedHash)
+        throw new BasalException("Expected cascade unavailable");
+
+    var result = await client.DecideAsync(new DecisionRequest
+    {
+        Model = alias, State = text,
+        Questions = new()
+        {
+            ["intent"] = new Question
+            {
+                Type = "choice", Instructions = "What is requested?",
+                Criteria = new JsonObject { ["return"] = "A return", ["other"] = "Other" }
+            }
+        }
+    });
+    if (result.Model != alias || result.Cascade is not { Version: 1, Policy: "review" } run ||
+        run.SignatureSha256 != expectedHash || run.Below.ValueKind != JsonValueKind.Array ||
+        run.Below.GetArrayLength() != router.Levels - 1 || run.ReviewBelow is not (> 0 and <= 1) ||
+        run.Below.EnumerateArray().Any(n => n.ValueKind != JsonValueKind.Number ||
+            !n.TryGetDouble(out var threshold) || threshold is not (> 0 and <= 1)) ||
+        result.Answers is not { Count: 1 } || !result.Answers.TryGetValue("intent", out var answer) ||
+        answer is not { Type: "choice", Error: null, Model: { Length: > 0 }, Level: >= 1 } ||
+        result.Usage is not { InputTokens: >= 0, OutputTokens: >= 0 } ||
+        result.Usage.Errors is { Count: > 0 } || result.Usage.Skipped is { Count: > 0 })
+        throw new BasalException("Unexpected cascade response");
+    bool first = answer.Level == 1;
+    if (answer.Model == alias || answer.Level > router.Levels || result.Usage.CascadeCalls != answer.Level ||
+        answer.AnsweredBy != (first ? "first" : "escalated") ||
+        !(first ? run.Escalated is [] : run.Escalated is ["intent"]))
+        throw new BasalException("Inconsistent answer origin");
+    if (answer is { Automated: false, Abstain: true } && run.Human is ["intent"] && answer.Level == router.Levels)
+        return null;  // The application must arrange human review.
+    if (answer is not { Automated: true, Abstain: false, Choice: "return" or "other" } ||
+        run.Human is not [] || answer.RoutingReason is not null || answer.Deferred == true)
+        throw new BasalException("Unsafe cascade answer");
+    return answer.Choice;
+}
+```
+
+Stop automation on any exception or missing field. For multiple questions, check
+the full set of IDs and each answer's flags against `Cascade.Human` before acting.
+An answer with `Review == true` was sampled for audit independently of abstention.
+The server does not enqueue a human review. For a nullable choice key, distinguish
+`RawChoice.ValueKind == JsonValueKind.Null` from a skipped answer.
+
 ## API keys
 
 Optional, SDK 0.7.0+. A server started with `auth.enabled: true` requires a key on every route

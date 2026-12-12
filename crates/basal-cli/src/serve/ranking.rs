@@ -98,6 +98,7 @@ pub(super) async fn execute(
             bytes += size;
             let child = JobPermits {
                 _job: job,
+                cascade: None,
                 large: permits.large.clone(),
                 media: if matches!(part, Part::Ordinary) { permits.media.take() } else { None },
             };

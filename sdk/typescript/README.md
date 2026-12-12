@@ -93,6 +93,79 @@ The typed helpers use string keys. For `noul`, either description can be omitted
 The server uses the language default for each missing side and keeps the probability
 keys `"true"` and `"false"`.
 
+## Native review cascades (v1)
+
+Use the raw `client.decide(request)` overload for a cascade alias. `(await client.models()).cascades`
+lists aliases separately from physical models. Typed calls check `/v1/models` for an
+explicit `cascade-` name and allow it only if it identifies a physical model.
+Typed calls and `QuestionSpec.read` reject native review results, including
+incomplete policies with native markers. The Python 3.0.5 router remains
+compatible with typed reads when the answer satisfies the usual field checks.
+Its `cascade` contains just `below` (a number or an array) and `escalated`.
+It can also set `answered_by`, `level` and `model`. An LLM fallback with
+`answered_by: "fallback"` can return null probabilities and confidence.
+Check those fields at runtime before using a raw fallback result.
+
+An older server can ignore `model`. Check capabilities before sending the state,
+then verify every response against the policy SHA-256 pinned in your deployment.
+This example expects one independent question and an illustrative Mini → Max
+policy with thresholds 0.92 and 0.90. It returns a probability only for an
+automatic decision. On `null` the application must arrange human review.
+
+```typescript
+import { BasalClient, BasalProtocolError, isCascadeRouter } from "@itsoltech/basal-client";
+
+async function refundProbability(client: BasalClient, state: string, pinned: string): Promise<number | null> {
+  const alias = "cascade-refunds-v1";
+  const invalid = () => new BasalProtocolError("Unexpected cascade policy or result");
+  const caps = await client.capabilities(alias);
+  const router = caps.router;
+  // isCascadeRouter verifies version 1, the review policy and the format of the digest.
+  if (caps.model !== alias || caps.mode !== "cascade" || !isCascadeRouter(router) || router.levels !== 2
+      || router.available !== true || router.signature_sha256 !== pinned) {
+    throw invalid();
+  }
+
+  const result = await client.decide({
+    model: alias, state,
+    questions: { refund: { type: "noul", instructions: "Is a refund requested?" } },
+  });
+  const c = result.cascade;
+  if (result.model !== alias || c?.version !== 1
+      || c.policy !== "review" || c.signature_sha256 !== pinned
+      || !Array.isArray(c.below) || c.below.length !== 1 || c.below[0] !== 0.92 || c.review_below !== 0.90
+      || !Array.isArray(c.escalated) || !Array.isArray(c.human)
+      || !result.answers || Object.keys(result.answers).length !== 1
+      || !result.usage || result.usage.errors?.length || result.usage.skipped?.length) {
+    throw invalid();
+  }
+  const a = result.answers.refund;
+  if (a?.type !== "noul" || "error" in a || !Number.isFinite(a.noul) || a.noul < 0 || a.noul > 1
+      || (a.level !== 1 && a.level !== 2) || result.usage.cascade_calls !== a.level) {
+    throw invalid(); // Missing, skipped, failed or malformed.
+  }
+  const first = a.level === 1;
+  if (a.model !== (first ? "basal-3.0-mini" : "basal-cortex-1.0-max")
+      || a.answered_by !== (first ? "first" : "escalated")
+      || (first ? c.escalated.length !== 0 : c.escalated.length !== 1 || c.escalated[0] !== "refund")) {
+    throw invalid();
+  }
+  if (a.automated === true && a.abstain === false && c.human.length === 0
+      && !("routing_reason" in a)) return a.noul;
+  if (a.automated === false && a.abstain === true && a.level === 2
+      && c.human.length === 1 && c.human[0] === "refund") return null;
+  throw invalid();
+}
+```
+
+For several questions, check every requested ID and its membership in `human`
+and `escalated`. `usage.cascade_calls` counts levels for the whole request.
+With tracing enabled, `result.trace?.refund?.routing_threshold` gives the
+threshold used at the answering level. The optional `routing_reason` explains
+abstention. `review: true` marks a sampled automatic answer. A proposal with
+`abstain: true` is for the reviewer only.
+HTTP 503 `ROUTE_UNAVAILABLE` and 504 `ROUTE_TIMEOUT` raise `BasalHTTPError`.
+
 ## Scalar keys in raw requests
 
 In list criteria for `choice`, `multi` and choice-based `act`, a `JsonScalar` key can be

@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{ready, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -20,11 +22,15 @@ use rmcp::model::{
 use rmcp::service::{NotificationContext, RequestContext, RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
-use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService, Transport};
+use rmcp::transport::{StdioReader, StreamableHttpServerConfig, StreamableHttpService, Transport};
 use rmcp::{ErrorData, RoleServer, ServerHandler, Service, ServiceExt};
 use serde_json::{json, Map, Value};
+use tokio::io::{AsyncBufRead, AsyncRead, BufReader, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+use crate::cascade_json;
+use crate::client::cascade::{Catalog, Policy};
 
 /// Matches the ordinary native HTTP body limit. Checked by the SDK before JSON parsing.
 const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -40,7 +46,7 @@ pub(crate) enum Switch {
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// Running basal server; /v1/basal and /v1/models are appended to its path. No query or fragment
+    /// Running basal server; API endpoints are appended to its path. No query or fragment
     #[arg(long, default_value = "http://127.0.0.1:8000")]
     url: String,
     /// Finite positive seconds per HTTP decision request
@@ -52,7 +58,7 @@ pub(crate) struct Args {
     /// Explicit API key (prefer the environment to keep it out of process arguments)
     #[arg(long)]
     api_key: Option<String>,
-    /// Model id to use on a server with several models
+    /// Model id or review cascade alias (cascades cannot be used with --tree)
     #[arg(long)]
     model: Option<String>,
     /// Expose navigate and read_page over this local basal navigate tree
@@ -78,7 +84,7 @@ fn positive_timeout(value: &str) -> std::result::Result<Duration, String> {
 #[derive(Clone)]
 enum Backend {
     Embedded(crate::serve::McpDispatch),
-    Remote { client: reqwest::Client, url: reqwest::Url },
+    Remote { client: reqwest::Client, url: reqwest::Url, policy: Option<Policy> },
 }
 
 #[derive(Clone)]
@@ -105,12 +111,16 @@ impl Decision<'_> {
         }
         match self.backend {
             Backend::Embedded(dispatch) => dispatch.decide(body, self.context).await,
-            Backend::Remote { client, url } => remote_decide(client, url, body).await,
+            Backend::Remote { client, url, policy } => remote_decide(client, url, body, policy.as_ref()).await,
         }
     }
 }
 
 impl Tools {
+    fn is_cascade(&self) -> bool {
+        matches!(&self.backend, Backend::Remote { policy: Some(_), .. })
+    }
+
     fn names(&self) -> impl Iterator<Item = &'static str> {
         ["decide", "decide_many"]
             .into_iter()
@@ -121,9 +131,17 @@ impl Tools {
 
 impl ServerHandler for Tools {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("basal", env!("CARGO_PKG_VERSION")))
-            .with_instructions(format!(
+        let config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("basal", env!("CARGO_PKG_VERSION")));
+        if self.is_cascade() {
+            return config.with_instructions(format!(
+                "basal ({}) is a review cascade for independent choice, noul and score questions. \
+                 Act only on successful answers with automated=true and abstain=false. \
+                 An abstention is a proposal for a human reviewer. No review task has been created.",
+                self.model_name
+            ));
+        }
+        config.with_instructions(format!(
                 "basal ({}) answers typed questions about a state, returning calibrated \
                  probabilities. With native thinking enabled it may generate bounded reasoning before a second \
                  decision readout; thinking is off by default. Use it for routing, yes/no checks, scores and label sets. \
@@ -194,7 +212,7 @@ impl ServerHandler for Tools {
                 &[],
                 multi,
             ),
-            _ => decision_tool(name == "decide_many", multi),
+            _ => decision_tool(name == "decide_many", multi, self.is_cascade()),
         })
     }
 
@@ -207,6 +225,7 @@ impl ServerHandler for Tools {
             return Err(ErrorData::invalid_params(format!("unknown tool: {}", request.name), None));
         };
         let result = async {
+            anyhow::ensure!(context.extensions.get::<DuplicateKeys>().is_none(), cascade_json::DUPLICATE_KEY);
             let mut args = request.arguments.unwrap_or_default();
             if name == "list_models" {
                 anyhow::ensure!(args.is_empty(), "list_models takes no arguments");
@@ -243,6 +262,11 @@ impl ServerHandler for Tools {
             };
             let mut result = Map::new();
             result.insert("model".into(), model);
+            if self.is_cascade() {
+                let physical = answer.remove("model").context("missing cascade answer model")?;
+                answer.insert("answered_model".into(), physical);
+                answer.insert("cascade".into(), response.remove("cascade").context("missing cascade summary")?);
+            }
             result.append(&mut answer);
             Ok::<_, anyhow::Error>(Value::Object(result))
         };
@@ -260,7 +284,7 @@ impl ServerHandler for Tools {
     }
 }
 
-fn decision_tool(many: bool, multi: bool) -> Tool {
+fn decision_tool(many: bool, multi: bool, cascade: bool) -> Tool {
     let mut properties = Map::new();
     properties.insert(
         "state".into(),
@@ -330,6 +354,25 @@ fn decision_tool(many: bool, multi: bool) -> Tool {
             "description": "Prompt language; default Polish if state/question has Polish diacritics, otherwise English."
         }),
     );
+    if cascade {
+        let description = if many {
+            properties.remove("media");
+            properties.remove("detail");
+            properties["questions"]["description"] =
+                "Independent choice, noul or score questions. No gates, evidence, decision rules or risk limits."
+                    .into();
+            properties["questions"]["maxProperties"] = 64.into();
+            "Return the full review cascade response. Check each answer's automated and abstain flags."
+        } else {
+            properties["type"]["enum"] = json!(["choice", "noul", "score"]);
+            properties["type"]["description"] = "One option, probability of yes, or ordered level.".into();
+            properties["options"]["description"] =
+                "Choice keys or descriptions, score levels in order, or optional true and false meanings for noul."
+                    .into();
+            "Return a decision with model (alias), answered_model, cascade, automated and abstain."
+        };
+        return tool(name, description, Value::Object(properties), &required, multi);
+    }
     properties.insert(
         "think".into(),
         json!({"enum":["off","auto","force"],
@@ -475,9 +518,14 @@ fn endpoint(base: &reqwest::Url, path: [&str; 2]) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-async fn remote_decide(client: &reqwest::Client, url: &reqwest::Url, body: Value) -> Result<Value> {
+async fn remote_decide(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    body: Value,
+    policy: Option<&Policy>,
+) -> Result<Value> {
     let bytes = serde_json::to_vec(&body)?;
-    drop(body);
+    let expected = policy.map(|p| p.expect_response(body));
     let response = client
         .post(url.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -503,20 +551,99 @@ async fn remote_decide(client: &reqwest::Client, url: &reqwest::Url, body: Value
             retry.map(|v| format!("; Retry-After: {v}")).unwrap_or_default()
         );
     }
-    serde_json::from_slice(&bytes).context("decoding basal response")
+    let response = cascade_json::response(&bytes, policy.is_some()).context("decoding basal response")?;
+    crate::client::cascade::verify_response(expected, &response)?;
+    Ok(response)
 }
 
-async fn model_name(client: &reqwest::Client, url: &reqwest::Url) -> Option<String> {
-    let response = client.get(url.clone()).timeout(Duration::from_secs(5)).send().await.ok()?;
-    let bytes = response_bytes(response.error_for_status().ok()?, 64 * 1024).await.ok()?;
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
-    value["models"][0]["name"].as_str().map(str::to_owned)
+async fn discovery(client: &reqwest::Client, url: reqwest::Url, cascade: bool) -> Result<Value> {
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("basal model discovery")?;
+    anyhow::ensure!(response.status().is_success(), "basal model discovery returned {}", response.status());
+    let bytes = response_bytes(response, 64 * 1024).await?;
+    cascade_json::response(&bytes, cascade).context("decoding basal model discovery")
+}
+
+async fn remote_target(
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    model: Option<&str>,
+) -> Result<(String, Option<Policy>)> {
+    let Some(name) = model else {
+        // The name is only a hint for MCP instructions. The server still selects its default.
+        let name = discovery(client, endpoint(base, ["v1", "models"])?, false)
+            .await
+            .ok()
+            .and_then(|v| v["models"][0]["name"].as_str().map(str::to_owned));
+        return Ok((name.unwrap_or_else(|| "basal".into()), None));
+    };
+    if !name.starts_with("cascade-") {
+        return Ok((name.to_owned(), None));
+    }
+    let models = discovery(client, endpoint(base, ["v1", "models"])?, true).await?;
+    let catalog: Catalog = serde_json::from_value(models).context("invalid /v1/models response")?;
+    let Some(declaration) = catalog.lookup(name)? else {
+        return Ok((name.to_owned(), None));
+    };
+    let mut url = endpoint(base, ["v1", "capabilities"])?;
+    url.query_pairs_mut().append_pair("model", name);
+    let policy = declaration.verify(&discovery(client, url, true).await?, "/v1/basal")?;
+    Ok((name.to_owned(), Some(policy)))
+}
+
+#[derive(Clone)]
+struct DuplicateKeys;
+
+/// rmcp hands us already decoded maps, including decide_many.questions and decide.options.
+/// Pass through at most one line per read. AsyncRwTransport consumes it before reading another,
+/// so even skipped messages and cancelled reads leave the flag paired with the right call.
+/// Returning an I/O error here would close the entire session.
+enum StdioInput {
+    Plain(StdioReader),
+    Cascade { reader: BufReader<StdioReader>, line: Vec<u8>, duplicate: Arc<AtomicBool> },
+}
+
+impl AsyncRead for StdioInput {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let (reader, line, duplicate) = match self.get_mut() {
+            Self::Plain(reader) => return Pin::new(reader).poll_read(cx, buf),
+            Self::Cascade { reader, line, duplicate } => (reader, line, duplicate),
+        };
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let available = ready!(Pin::new(&mut *reader).poll_fill_buf(cx))?;
+        let chunk = &available[..available.len().min(buf.remaining())];
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let payload = newline.unwrap_or(chunk.len());
+        // Keep only payload bytes. The SDK handles oversized lines and owns the final EOF decision.
+        line.extend_from_slice(&chunk[..payload.min(MAX_BODY - line.len())]);
+        if newline.is_some() || chunk.is_empty() {
+            let json = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+            duplicate.store(basal_core::manifest::validate_unique_keys(json).is_err(), Ordering::Relaxed);
+            line.clear();
+        }
+        let n = payload + usize::from(newline.is_some());
+        buf.put_slice(&chunk[..n]);
+        Pin::new(reader).consume(n);
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// Bound SDK stdio parsing and outstanding requests, including responses blocked on stdout. This adapter uses
 /// SDK messages/codecs unchanged; the small ID map transfers admission permits to terminal write futures.
 struct BoundedStdio {
-    inner: AsyncRwTransport<RoleServer, rmcp::transport::StdioReader, rmcp::transport::StdioWriter>,
+    inner: AsyncRwTransport<RoleServer, StdioInput, rmcp::transport::StdioWriter>,
+    duplicate: Arc<AtomicBool>,
     slots: Arc<Semaphore>,
     pending: PendingStdio,
     decoding: Arc<Semaphore>,
@@ -675,6 +802,9 @@ impl Transport<RoleServer> for BoundedStdio {
                         return None;
                     }
                     request.request.extensions_mut().insert(slot.clone());
+                    if self.duplicate.load(Ordering::Relaxed) {
+                        request.request.extensions_mut().insert(DuplicateKeys);
+                    }
                     pending.insert(request.id.clone(), PendingRequest { _permit: slot, cancellation: None });
                 }
                 JsonRpcMessage::Notification(notification) => {
@@ -710,7 +840,6 @@ pub(crate) fn run(args: Args) -> Result<()> {
     }
     let navigation = NavigationArgs { mcp_tree: args.tree, mcp_navigate: args.navigate }.load()?;
     let decide = endpoint(&url, ["v1", "basal"])?;
-    let models = endpoint(&url, ["v1", "models"])?;
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let result = runtime.block_on(async move {
         let stop = CancellationToken::new();
@@ -732,18 +861,15 @@ pub(crate) fn run(args: Args) -> Result<()> {
             .timeout(args.timeout)
             .build()
             .context("basal HTTP client")?;
-        let name = if let Some(model) = &args.model {
-            model.clone()
-        } else {
-            tokio::select! {
-                name = model_name(&client, &models) => name.unwrap_or_else(|| "basal".into()),
-                _ = crate::serve::shutdown_signal() => return Ok(()),
-            }
+        let (name, policy) = tokio::select! {
+            result = remote_target(&client, &url, args.model.as_deref()) => result?,
+            _ = crate::serve::shutdown_signal() => return Ok(()),
         };
+        anyhow::ensure!(policy.is_none() || navigation.is_none(), "a review cascade cannot be used with --tree");
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let tools = StdioTools {
             tools: Tools {
-                backend: Backend::Remote { client, url: decide },
+                backend: Backend::Remote { client, url: decide, policy },
                 model_name: name,
                 models: Arc::from([]),
                 fixed_model: args.model,
@@ -752,8 +878,15 @@ pub(crate) fn run(args: Args) -> Result<()> {
             pending: pending.clone(),
         };
         let (read, write) = rmcp::transport::stdio_pipes();
+        let duplicate = Arc::new(AtomicBool::new(false));
+        let read = if tools.tools.is_cascade() {
+            StdioInput::Cascade { reader: BufReader::new(read), line: Vec::new(), duplicate: duplicate.clone() }
+        } else {
+            StdioInput::Plain(read)
+        };
         let transport = BoundedStdio {
             inner: AsyncRwTransport::new(read, write).with_max_line_length(MAX_BODY),
+            duplicate,
             slots: Arc::new(Semaphore::new(STDIO_INFLIGHT)),
             pending,
             decoding: Arc::new(Semaphore::new(1)),

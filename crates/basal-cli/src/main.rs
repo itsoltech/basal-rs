@@ -18,6 +18,8 @@
 mod batches;
 mod bench;
 mod benchmark;
+mod cascade_answer;
+mod cascade_json;
 mod choice_set;
 mod client;
 mod compare;
@@ -1522,6 +1524,14 @@ fn run() -> Result<()> {
                 .zip(&c.models)
                 .map(|(d, m)| m.model_options.load_manifest(d, m.orders.as_deref(), &m.source_name()))
                 .collect::<Result<_>>()?;
+            if let Some(routing) = &c.routing {
+                anyhow::ensure!(!g.media && api.reread.is_none(), "routing does not support global media or reread");
+                let names = manifests.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+                routing.validate_models(&names, c.default_model.as_deref(), c.max_inflight)?;
+                for (mc, manifest) in c.models.iter().zip(&manifests) {
+                    routing.validate_model_options(&manifest.name, mc)?;
+                }
+            }
             // Validate every second checkpoint and calibration before any model's GEMM search or GPU load.
             let thinking: Vec<_> = c
                 .models
@@ -1668,6 +1678,7 @@ fn run() -> Result<()> {
                 Vec::new()
             };
             let opts = serve::ServeOptions {
+                routing: c.routing,
                 mcp,
                 api,
                 systemone_dialect: c.systemone_dialect,

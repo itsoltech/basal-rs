@@ -6,7 +6,7 @@ modelu po stronie aplikacji. Serwer uruchamiasz osobno przez `basal serve`.
 
 Wersje źródłowe dla API upstream 3.0.5 to Python, npm i C# **0.8.0** oraz
 Rust **0.9.0**. [Natywny kontrakt OpenAPI](../contracts/basal/openapi.json)
-ma wersję **0.5.0**. Wersje w repozytorium mogą wyprzedzać publikację paczek.
+ma wersję **0.6.0**. Wersje w repozytorium mogą wyprzedzać publikację paczek.
 Przed aktualizacją sprawdź [zmiany w odpowiedziach](#api-305) i
 [przewodnik migracji](TASKS.md).
 
@@ -328,6 +328,10 @@ Dla modelu z `multipart` w `request.media_upload` dołącz pliki przez
 `files`. SDK wyśle JSON w części `request` i powtarzane części `media`.
 Elementy `media` z JSON-u poprzedzają pliki. Łącznie obowiązuje limit
 ośmiu elementów. Wysyłaj media osobno od `rank` i `decision_rule`.
+Dla [kaskad z polityką review](ROUTING.md) użyj surowej odpowiedzi. Przed automatyzacją
+sprawdź nazwę usługi, wersję, sygnaturę polityki oraz pola `automated` i `abstain` każdego pytania.
+Przykłady znajdziesz w README poszczególnych SDK.
+
 Szczegóły oraz przykłady HTTP zawiera [opis API](SYSTEM_ONE.md#v1basal).
 
 Przy migracji C# sprawdź argumenty pozycyjne i dekonstrukcję `DecisionOptions`.
