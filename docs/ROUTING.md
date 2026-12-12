@@ -125,6 +125,11 @@ rezerwuje zasobów.
 
 ## Żądanie
 
+Używaj unikalnych kluczy w każdym obiekcie JSON. Kaskada odrzuca m.in.
+dwa pytania z tym samym identyfikatorem, również przy `errors: "per_question"`.
+Jeśli biblioteka klienta nadpisze klucz przed wysłaniem, serwer zobaczy
+wyłącznie ostatnią wartość.
+
 Po rozpoznaniu aliasu użyj schematów `CascadeRequest` i `CascadeResponse`
 z [OpenAPI](../contracts/basal/openapi.json). Ogólne schematy decyzji
 dopuszczają również odpowiedź pojedynczego modelu bez pola `cascade`.
@@ -244,6 +249,10 @@ dla `wymiana` wymaga oceny przez człowieka.
 4. **Automatyzuj tylko przy `automated == true` i `abstain == false`.**
    Przy `automated: false` i `abstain: true` przekaż propozycję recenzentowi.
    `review: true` oznacza losową kontrolę decyzji automatycznej.
+   Odrzuć odpowiedź ze skróconym wejściem (`usage.truncated`), sprzecznym
+   odroczeniem (`deferred: true` przy `automated: true`) lub legendą oceny
+   niezgodną z żądaniem. Przy odczycie surowego JSON wykrywaj powtórzone
+   klucze przed zamianą obiektów na mapy.
    Brak wymaganego pola, niezgodny skrót lub sprzeczne dane w odpowiedzi
    zatrzymują automatyzację. Zachowaj pełny wynik do końca tych kontroli.
 
