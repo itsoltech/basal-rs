@@ -287,6 +287,10 @@ impl Rank {
         Ok(())
     }
 
+    pub(crate) fn needs_choice(&self) -> bool {
+        self.top > 0
+    }
+
     fn split_scores(&self) -> Result<(&[Score], &[Score]), String> {
         if self.scores.len() != self.len() {
             return Err("rank screening is incomplete".into());

@@ -333,7 +333,7 @@ impl AutoOrderSettings {
 
 pub struct Engine<B: Backend> {
     pub manifest: ModelManifest,
-    pub tok: BasalTokenizer,
+    pub tok: Arc<BasalTokenizer>,
     pub backend: B,
     /// How the questions of one request are run by `decide` (default: shared-prefix tree).
     pub request_batching: Batching,
@@ -364,7 +364,7 @@ impl<B: Backend> Engine<B> {
         }
         Ok(Self {
             manifest,
-            tok,
+            tok: Arc::new(tok),
             backend,
             request_batching: Batching::Tree,
             mark_state: false,
@@ -1403,6 +1403,10 @@ impl<B: Backend> Engine<B> {
                 out.think_questions += 1;
                 *probabilities = p2;
                 recalibrate_item(item, &thinking.manifest);
+                if let Some(mut policy) = plan.options.as_ref().and_then(|o| o.policy(&item.name)).cloned() {
+                    policy.recalibrate(&thinking.manifest);
+                    out.thought_policies.insert(item.name.clone(), policy);
+                }
                 out.thoughts[i] = Some(thought.details);
             }
         }
@@ -1414,8 +1418,35 @@ impl<B: Backend> Engine<B> {
         self.decide_as(body, crate::request::Dialect::TypeSafe)
     }
 
+    /// Lightweight rank planner using this engine's existing tokenizer and limits.
+    pub fn rank_settings(&self) -> crate::ranking::Settings {
+        crate::ranking::Settings {
+            model: self.manifest.name.clone(),
+            max_options: self.manifest.prompt_format.max_options(),
+            context: self.manifest.config.max_positions(),
+            tokenizer: self.tok.clone(),
+            thinking: self.thinking.is_some(),
+            early_exit: self
+                .backend
+                .early_exit_caps()
+                .map(|caps| caps.available().into_iter().map(str::to_owned).collect())
+                .unwrap_or_default(),
+        }
+    }
+
     /// [`Engine::decide`] with the conventions of an endpoint dialect.
     pub fn decide_as(&mut self, body: &Value, dialect: crate::request::Dialect) -> Result<Value, DecideError> {
+        if dialect == crate::request::Dialect::Upstream && crate::ranking::contains_rank(body) {
+            let mut session = self.rank_settings().start(body.clone(), crate::rank::MAX_CANDIDATES)?;
+            while let Some((part, sub)) = session.work()? {
+                session.accept(part, self.decide_ordinary(&sub, dialect))?;
+            }
+            return session.finish();
+        }
+        self.decide_ordinary(body, dialect)
+    }
+
+    fn decide_ordinary(&mut self, body: &Value, dialect: crate::request::Dialect) -> Result<Value, DecideError> {
         let plan = self.plan_request_as(body, dialect)?;
         let finals = self.run_plan(&plan)?;
         plan_response(&self.manifest.name, &plan, &finals)
@@ -1636,6 +1667,7 @@ struct Large {
 /// first of grouped large choices (counted in `usage.input_tokens`).
 #[derive(Default)]
 pub struct PlanOutput {
+    thought_policies: std::collections::HashMap<String, crate::risk::Policy>,
     thoughts: Vec<Option<Value>>,
     think_tokens: usize,
     think_questions: usize,
@@ -1674,6 +1706,7 @@ pub enum QuestionPlan {
 
 #[derive(Clone, Debug)]
 pub struct RequestPlan {
+    pub(crate) options: Option<Box<crate::options::Options>>,
     /// A two-way model charges and executes each option order separately even when the record falls back.
     pub(crate) isolated_prompts: bool,
     /// Effective trained-exit policy frozen at planning, None for a plain backend.
@@ -1702,6 +1735,15 @@ fn set_think_meta(answer: &mut Value, tokens: Option<u64>) {
     answer["meta"]["think"] = json!({"used": tokens.is_some(), "tokens": tokens.unwrap_or(0)});
 }
 
+impl PlanOutput {
+    pub(crate) fn policy<'a>(
+        &'a self,
+        options: &'a crate::options::Options,
+        name: &str,
+    ) -> Option<&'a crate::risk::Policy> {
+        self.thought_policies.get(name).or_else(|| options.policy(name))
+    }
+}
 pub fn plan_response(model: &str, plan: &RequestPlan, out: &PlanOutput) -> Result<Value, DecideError> {
     if !out.context_errors.is_empty() {
         return Err(DecideError::Unsupported(out.context_errors.clone()));
@@ -1733,6 +1775,9 @@ pub fn plan_response(model: &str, plan: &RequestPlan, out: &PlanOutput) -> Resul
         if plan.thinking.enabled {
             set_think_meta(&mut a, thought_tokens);
         }
+        if let Some(policy) = plan.options.as_ref().and_then(|o| out.policy(o, &it.name)) {
+            policy.apply(&mut a);
+        }
         answers.insert(it.name.clone(), a);
     }
     let branches: usize = plan
@@ -1746,8 +1791,9 @@ pub fn plan_response(model: &str, plan: &RequestPlan, out: &PlanOutput) -> Resul
         .sum();
     let input_tokens: usize =
         plan.prepared.iter().flat_map(|p| &p.orders).map(|o| o.input_ids.len()).sum::<usize>() + out.final_round_tokens;
-    let mut response = json!({"model": model, "answers": answers, "usage": {"input_tokens": input_tokens, "output_tokens": 0,
+    let mut response = json!({"model": model, "usage": {"input_tokens": input_tokens, "output_tokens": 0,
                                                              "questions": plan.questions.len(), "branches": branches}});
+    response["answers"] = Value::Object(answers);
     response["usage"]["longest_prompt_tokens"] = out.longest_prompt_tokens.into();
     if plan.thinking.enabled {
         response["usage"]["think_questions"] = out.think_questions.into();
@@ -1765,6 +1811,9 @@ pub fn plan_response(model: &str, plan: &RequestPlan, out: &PlanOutput) -> Resul
         }
         let prompts = plan.prepared.iter().map(|p| p.orders.len()).sum::<usize>() + out.extra_prompts;
         response["usage"]["media"] = json!({"images":media.image_count(),"audio":media.audio_count(),"media_tokens":out.asset_media_tokens.unwrap_or_else(|| media.items.iter().map(crate::media::Input::soft_tokens).sum::<usize>()*prompts),"detail":if media.high_detail {"high"} else {"default"}});
+    }
+    if let Some(options) = &plan.options {
+        options.complete(&mut response, out);
     }
     Ok(response)
 }

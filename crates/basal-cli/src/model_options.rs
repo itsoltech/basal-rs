@@ -302,16 +302,7 @@ impl ModelOptions {
                 "missing".into()
             }
         };
-        let manifest = ModelManifest::load_with_options(
-            &dir,
-            ModelLoadOptions {
-                orders: Some("1"),
-                layout: Some(PromptLayout::Canonical),
-                calibration: source,
-                strict_calibration: false,
-                served_identity: None,
-            },
-        )?;
+        let manifest = ModelManifest::load_thinking(&dir, source)?;
         ensure!(manifest.calibration_unvalidated.is_none(), "thinking calibration must fit canonical/order1");
         let settings = self.think_settings()?;
         basal_core::thinking::ThinkSettings::new(
@@ -445,7 +436,7 @@ impl ModelOptions {
             crate::warn!("{}: {warning}", manifest.name);
         }
         if let Some(identity) = &provenance.identity_warning {
-            crate::warn!("{}: explicit calibration {identity}; calibration retained", manifest.name);
+            crate::warn!("{}: explicit calibration {identity}; only temperatures retained", manifest.name);
         }
         if !provenance.explicit && !provenance.off && provenance.content_sha256.is_none() {
             crate::warn!("{}: no calibration file; probabilities are uncalibrated", manifest.name);
@@ -516,7 +507,7 @@ pub(crate) fn calibration_warning(manifest: &ModelManifest) -> Option<String> {
         warnings.push(warning.as_str());
     }
     if manifest.calibration_provenance.identity_warning.is_some() {
-        warnings.push("explicit calibration was fitted on another model or revision; calibration retained");
+        warnings.push("explicit calibration was fitted on another model or revision; only temperatures retained");
     }
     (!warnings.is_empty()).then(|| warnings.join("; "))
 }

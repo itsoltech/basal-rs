@@ -231,6 +231,7 @@ checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
  "bytes",
+ "form_urlencoded",
  "futures-util",
  "http",
  "http-body",
@@ -247,6 +248,7 @@ dependencies = [
  "serde_core",
  "serde_json",
  "serde_path_to_error",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tower",
@@ -296,6 +298,7 @@ dependencies = [
  "mongodb",
  "object_store",
  "prometheus",
+ "regex",
  "reqwest",
  "rmcp",
  "rustls",
@@ -315,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "basal-client"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -364,9 +367,11 @@ dependencies = [
  "naga",
  "objc2-metal",
  "pollster",
+ "rustix",
  "safetensors 0.8.0",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "wgpu",
 ]

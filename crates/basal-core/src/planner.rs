@@ -625,7 +625,41 @@ impl<'a> PlanContext<'a> {
         if dialect == crate::request::Dialect::TypeSafe {
             crate::systemone::check_features(body)?;
         }
-        let plan = self.plan_decision_request_as(body, dialect)?;
+        let native = dialect == crate::request::Dialect::Upstream;
+        let per_question = native && crate::options::validate(body)?;
+        let mut errors = serde_json::Map::new();
+        // Keep any trace copy, failed questions and dependencies inside the background slot.
+        let bound = if native
+            && self.budget.is_bounded()
+            && (per_question
+                || body["trace"] == true
+                || body["questions"].as_object().is_some_and(|qs| {
+                    qs.values().any(|q| {
+                        ["ask_if", "depends_on", "coverage", "max_error", "decision_rule"]
+                            .iter()
+                            .any(|key| q.get(*key).is_some())
+                    })
+                })) {
+            let bytes = json_bound(&body["questions"]);
+            json_value_bound(bytes / 2 + 1, bytes).saturating_mul(2)
+        } else {
+            0
+        };
+        let extras = self.budget.reserve(PlanStage::Items, bound)?;
+        let mut plan = loop {
+            let before = self.budget.retained();
+            match self.plan_decision_request_as(body, dialect, &mut errors, per_question) {
+                Ok(plan) => break plan,
+                Err(PlanError::Decide(err)) if per_question && crate::options::isolate(body, &err, &mut errors) => {
+                    self.budget.release_attempt(before);
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        if let Some(options) = &mut plan.options {
+            options.finish(errors, bound);
+            extras.retain();
+        }
         items.retain();
         Ok(plan)
     }
@@ -653,10 +687,12 @@ impl<'a> PlanContext<'a> {
         )]))
     }
 
-    pub(crate) fn plan_decision_request_as(
+    fn plan_decision_request_as(
         &self,
         body: &Value,
         dialect: crate::request::Dialect,
+        errors: &mut serde_json::Map<String, Value>,
+        per_question: bool,
     ) -> Result<RequestPlan, PlanError> {
         let thinking = crate::thinking::ThinkRequest::parse(body, self.caps.thinking())?;
         let early_exit = crate::early_exit::request_policy(body, self.caps.early_exit(), dialect)?;
@@ -728,7 +764,7 @@ impl<'a> PlanContext<'a> {
             None
         };
         self.check_stop()?;
-        let mut req = crate::request::parse_request_for_format(body, dialect, self.manifest.prompt_format)?;
+        let mut req = crate::request::parse_selected(body, dialect, self.manifest.prompt_format, errors, per_question)?;
         if let Some(assets) = &assets {
             assets.apply(body, &mut req.items, self.manifest.prompt_format)?;
             if let Some(media) = &media {
@@ -751,10 +787,22 @@ impl<'a> PlanContext<'a> {
             self.options.large_choice,
             true,
         )?;
+        let options = if dialect == crate::request::Dialect::Upstream {
+            crate::options::Options::bind(
+                body,
+                &mut req.items,
+                self.manifest,
+                thinking.mode != crate::thinking::ThinkMode::Off,
+                errors,
+                per_question,
+            )?
+        } else {
+            None
+        };
         let ev: Vec<&Item> = req.items.iter().filter(|it| it.evidence).collect();
         if media.is_some() && !ev.is_empty() {
             return Err(DecideError::Unsupported(vec![crate::request::FieldError::new(
-                vec!["body".into(), "evidence".into()],
+                vec!["body".into(), "questions".into(), ev[0].name.clone().into(), "evidence".into()],
                 "evidence is not available with media",
                 "unsupported_feature",
             )])
@@ -834,6 +882,7 @@ impl<'a> PlanContext<'a> {
             }
             plan.auto_reverse = lengths.reverse;
         }
+        plan.options = options;
         plan.dialect = dialect;
         plan.thinking = thinking;
         plan.early_exit = early_exit;
@@ -1082,6 +1131,7 @@ impl<'a> PlanContext<'a> {
         media: Option<Arc<crate::media::ProcessedMedia>>,
     ) -> Result<RequestPlan, PlanError> {
         let mut plan = RequestPlan {
+            options: None,
             isolated_prompts: self.manifest.two_way.is_some(),
             early_exit: self.caps.early_exit().map(|c| c.default_policy().to_owned()),
             thinking: crate::thinking::ThinkRequest::default(),
@@ -1099,12 +1149,21 @@ impl<'a> PlanContext<'a> {
             self.check_stop()?;
             it.prompt_format = self.manifest.prompt_format;
             if let crate::request::Ext::Act(a) = &mut it.ext {
-                a.calibrated = self.manifest.has_calibration() && self.manifest.calibration_unvalidated.is_none();
-                a.threshold = a.max_error.as_ref().and_then(|k| self.manifest.certified(k, a.base));
+                a.calibrated = plan.media.is_none()
+                    && self.manifest.has_calibration()
+                    && self.manifest.calibration_unvalidated.is_none();
+                a.threshold = a
+                    .max_error
+                    .as_ref()
+                    .filter(|_| plan.media.is_none())
+                    .and_then(|k| self.manifest.certified(k, a.base));
             }
             if let crate::request::Ext::Tool(t) = &mut it.ext {
-                t.threshold =
-                    t.max_error.as_deref().and_then(|k| self.manifest.certified(k, crate::request::QType::Choice));
+                t.threshold = t
+                    .max_error
+                    .as_deref()
+                    .filter(|_| plan.media.is_none())
+                    .and_then(|k| self.manifest.certified(k, crate::request::QType::Choice));
             }
             let keys = it.keys.clone();
             if let Some(m) = it.multi_spec_mut() {
@@ -1303,6 +1362,9 @@ const NUMBER: u64 = 32;
 /// `act`, `tool` and evidence answers have no verified estimate and get [`MAX_RESULT_BYTES`]. The record envelope of
 /// a batch line (custom_id, ids, status) is added by the caller.
 pub fn result_bound(model: &str, plan: &RequestPlan) -> u64 {
+    if plan.options.is_some() {
+        return MAX_RESULT_BYTES;
+    }
     let mut bytes = 512u64.saturating_add(escaped(model));
     if let Some(caps) = crate::thinking::active_caps(plan) {
         // p1 distribution/confidence, metadata and optional JSON-escaped decoded notes, retained beside p2.
@@ -1423,6 +1485,7 @@ pub fn retained_bound(plan: &RequestPlan) -> u64 {
         .sum();
     prepared
         .saturating_add(questions)
+        .saturating_add(plan.options.as_ref().map_or(0, |o| o.retained))
         .saturating_add(plan.media.as_deref().map_or(0, media_bytes))
         .saturating_add(std::mem::size_of::<RequestPlan>() as u64)
 }

@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use crate::prompt::{lang_of, Lang, PromptFormat, MAX_OPTIONS};
 use crate::pyjson::text;
 
+pub(crate) const FACTS_REMOVED: &str = r#"the "facts" option was removed in basal 3.0.5; compute derived values in your application and include them in state"#;
+
 /// System One documents up to 255 choice options.
 pub const MAX_CHOICE_OPTIONS: usize = 255;
 
@@ -175,6 +177,11 @@ impl DecideError {
             DecideError::Usage(d) => d.get("message").and_then(Value::as_str).unwrap_or_default().to_string(),
             DecideError::Internal(e) => format!("{e:#}"),
         };
+        if let DecideError::Validation(fields) = self {
+            if let Some(code) = fields.iter().find_map(|e| e.ctx.as_ref()?.get("decision_rules_code")) {
+                return json!({"error":msg,"decision_rules_code":code});
+            }
+        }
         json!({"error": msg})
     }
 
@@ -372,6 +379,16 @@ pub fn parse_request_for_format(
     dialect: Dialect,
     fmt: PromptFormat,
 ) -> Result<ParsedRequest, DecideError> {
+    parse_selected(body, dialect, fmt, &mut serde_json::Map::new(), false)
+}
+
+pub(crate) fn parse_selected(
+    body: &Value,
+    dialect: Dialect,
+    fmt: PromptFormat,
+    errors: &mut serde_json::Map<String, Value>,
+    per_question: bool,
+) -> Result<ParsedRequest, DecideError> {
     prepared_input_bytes(body)?;
     let mut errs = Vec::new();
     let Some(obj) = body.as_object() else {
@@ -396,6 +413,7 @@ pub fn parse_request_for_format(
         }
     };
     let state = match obj.get("state") {
+        Some(Value::Null) if dialect == Dialect::Upstream => Some("null".into()),
         Some(v) if is_description(v, false) || (dialect == Dialect::Upstream && !v.is_null()) => Some(text(v)),
         // a null state is a missing one for the TypeSafe API
         None | Some(Value::Null) => {
@@ -432,26 +450,31 @@ pub fn parse_request_for_format(
         }
     };
     if obj.contains_key("facts") {
-        errs.push(err(&["facts"], r#"the "facts" option was removed in basal 3.0.5; compute derived values in your application and include them in state"#, "value_error"));
-    }
-    if let Some(questions) = questions {
-        for (name, q) in questions {
-            if truthy(q.get("evidence")) && q.get("type").and_then(Value::as_str) == Some("multi") {
-                errs.push(qerr(name, &["evidence"], "evidence is not supported for multi", "value_error"));
-            }
-        }
+        errs.push(err(&["facts"], FACTS_REMOVED, "value_error"));
     }
     // TypeSafe: questions are checked also without a valid state, so that all schema errors are reported together
     let mut items = Vec::new();
     let state = if dialect == Dialect::TypeSafe { Some(state.unwrap_or_default()) } else { state };
     if let (Some(state), Some(questions)) = (state, questions) {
+        // Detect the state's language once for a whole list of questions.
+        let force_lang =
+            force_lang.or_else(|| (dialect == Dialect::Upstream && lang_of(&state) == Lang::Pl).then_some(Lang::Pl));
         for (name, q) in questions {
+            if !errors.is_empty() && errors.contains_key(name) {
+                continue;
+            }
             let built = match q.get("type").and_then(Value::as_str) {
-              Some(t @ ("classify"|"verify"|"compress"|"extract")) => Err(vec![qerr(name,&["type"],format!("question '{name}': experimental task type '{t}' was removed in basal 3.0.5; use choice, noul, score, act, multi, tool, or rank directly"),"value_error")]),
-              _ => match dialect {
-                Dialect::TypeSafe => question(name,q,&state,fmt.max_options(),force_lang),
-                Dialect::Upstream => question_upstream(name,q,&state,fmt.max_options(),force_lang),
-              },
+                Some(t @ ("classify" | "verify" | "compress" | "extract")) => {
+                    let msg = format!("question '{name}': experimental task type '{t}' was removed in basal 3.0.5; use choice, noul, score, act, multi, tool, or rank directly");
+                    Err(vec![qerr(name, &["type"], msg, "value_error")])
+                }
+                Some("multi") if truthy(q.get("evidence")) => {
+                    Err(vec![qerr(name, &["evidence"], "evidence is not supported for multi", "value_error")])
+                }
+                _ => match dialect {
+                    Dialect::TypeSafe => question(name, q, &state, fmt.max_options(), force_lang),
+                    Dialect::Upstream => question_upstream(name, q, &state, fmt.max_options(), force_lang),
+                },
             };
             match built {
                 Ok(mut it) => {
@@ -462,6 +485,10 @@ pub fn parse_request_for_format(
                         }
                     }
                     items.push(it);
+                }
+                Err(e) if per_question => {
+                    let message = e.first().map_or("invalid question", |field| field.msg.as_str());
+                    errors.insert(name.clone(), crate::options::question_error(message));
                 }
                 Err(mut e) => errs.append(&mut e),
             }
@@ -631,7 +658,7 @@ fn question_upstream(
     let kind = QType::parse(t)
         .ok_or_else(|| vec![qerr(name, &["type"], format!("question '{name}': unknown type '{t}'"), "value_error")])?;
     let instructions = q.get("instructions").map(text).unwrap_or_default();
-    let lang = force_lang.unwrap_or_else(|| lang_of(&format!("{state}{instructions}")));
+    let lang = force_lang.unwrap_or_else(|| lang_of(&instructions));
     let hide = match q.get("option_keys") {
         None => false,
         Some(Value::String(s)) if s == "show" => false,

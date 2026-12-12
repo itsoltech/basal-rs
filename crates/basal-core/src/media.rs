@@ -239,7 +239,7 @@ impl Processor {
                 .with_context(|| format!("media {i}: data must be non-empty base64"))?;
             let data =
                 if data.starts_with("data:") { data.split_once(',').context("invalid data URL")?.1 } else { data };
-            ensure!(data.len().saturating_mul(3) / 4 <= MAX_BYTES, "media {i}: more than 20 MiB");
+            ensure!(data.len() <= MAX_BYTES.div_ceil(3) * 4, "media {i}: more than 20 MiB");
             let _raw = reserve(budget, PlanStage::Base64, || (data.len() as u64).saturating_mul(3) / 4 + 3)?;
             let raw = base64::engine::general_purpose::STANDARD
                 .decode(data)

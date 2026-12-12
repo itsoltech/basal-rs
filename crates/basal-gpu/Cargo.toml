@@ -40,3 +40,7 @@ objc2-metal = "0.3"
 
 [build-dependencies]
 naga = { version = "=30.0.1", default-features = false, features = ["wgsl-in"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+sha2 = "0.10"
+rustix = { version = "1", features = ["fs", "process"] }

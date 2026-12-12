@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::request::{DecideError, FieldError};
 
 pub(crate) const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
-const MAX_BRANCHES: usize = 4096;
+pub(crate) const MAX_BRANCHES: usize = 4096;
 
 /// Conservative rendered text budget for both potential option orders. JSON media bytes are admitted separately.
 pub(crate) fn prepared_input_bytes(body: &Value) -> Result<usize, DecideError> {

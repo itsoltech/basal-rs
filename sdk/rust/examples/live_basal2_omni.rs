@@ -184,7 +184,7 @@ fn project(answer: AnswerResult<'_>) -> Value {
 fn raw_metadata(response: &DecisionResponse) -> Value {
     let u = &response.usage;
     let media=u.media.as_ref().map(|m|json!({"images":m.images,"audio":m.audio,"media_tokens":m.media_tokens,"detail":match m.detail {MediaDetail::Default=>"default",MediaDetail::High=>"high"}}));
-    let mut usage = json!({"input_tokens":u.input_tokens,"output_tokens":u.output_tokens,"questions":u.questions,"branches":u.branches,"longest_prompt_tokens":u.longest_prompt_tokens,"second_order_branches":u.second_order_branches,"media":media});
+    let mut usage = json!({"input_tokens":u.input_tokens,"output_tokens":u.output_tokens,"questions":u.questions,"branches":u.branches,"requests":u.requests,"longest_prompt_tokens":u.longest_prompt_tokens,"second_order_branches":u.second_order_branches,"media":media});
     if let Some(lane) = &u.lane {
         usage["lane"] = json!(lane);
     }
