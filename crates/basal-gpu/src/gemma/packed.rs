@@ -19,6 +19,8 @@ mod cuda;
 pub(super) enum Matrix {
     Dense(Tensor),
     #[cfg(feature = "cuda")]
+    Fp8(Box<super::fp8::Weight>),
+    #[cfg(feature = "cuda")]
     U1 {
         shape: (usize, usize),
         weights: Box<cuda::Packed>,
@@ -36,14 +38,18 @@ impl Matrix {
         match self {
             Self::Dense(weight) => weight.dims2().ok(),
             Self::U1 { shape, fused: None, .. } => Some(*shape),
-            Self::U1 { .. } => None,
+            Self::Fp8(_) | Self::U1 { .. } => None,
         }
     }
 
-    pub(super) fn u1_gemm(&self, x: &Tensor) -> Result<Option<Tensor>> {
+    pub(super) fn quantized_gemm(&self, x: &Tensor) -> Result<Option<Tensor>> {
         #[cfg(feature = "cuda")]
         if let Self::U1 { shape, weights, fused: Some(mode) } = self {
             return weights.gemm(*shape, x, *mode).map(Some);
+        }
+        #[cfg(feature = "cuda")]
+        if let Self::Fp8(weight) = self {
+            return weight.project(x).map(Some);
         }
         #[cfg(not(feature = "cuda"))]
         let _ = x;
@@ -56,6 +62,8 @@ impl Matrix {
             Self::Dense(weight) => Ok(weight.clone()),
             #[cfg(feature = "cuda")]
             Self::U1 { shape, weights, .. } => weights.unpack(*shape),
+            #[cfg(feature = "cuda")]
+            Self::Fp8(_) => bail!("row FP8 weights require native FP8 projection"),
         }
     }
 }
@@ -138,6 +146,12 @@ enum Part {
 }
 
 impl PackedWeights {
+    /// U1 reserves every decoder projection in the layer before dense FP8 selection.
+    #[cfg(feature = "cuda")]
+    pub(super) fn is_u1_layer(&self, layer: usize) -> bool {
+        self.gauge.u1_layers.contains(&layer)
+    }
+
     pub(super) fn open(dir: &Path, cfg: &GemmaConfig) -> Result<Option<Self>> {
         let path = dir.join("u1a16_gauge_meta.json");
         let file = match File::open(&path) {

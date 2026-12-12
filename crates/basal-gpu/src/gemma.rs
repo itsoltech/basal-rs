@@ -18,6 +18,8 @@ use serde_json::{json, Value};
 
 use crate::{GateOwners, Lineage, OnStage, Precision, Readout, StageGates};
 
+#[cfg(feature = "cuda")]
+mod fp8;
 mod moe;
 mod packed;
 mod varloop;
@@ -218,6 +220,8 @@ impl GemmaBackend {
             "host layers require a two-way Gemma model and cannot exceed its layer count"
         );
         let packed = packed::PackedWeights::open(dir, cfg)?;
+        #[cfg(feature = "cuda")]
+        let fp8_layers = fp8::layers(cfg, &dev, two_way.is_some(), precision, host_layers, packed.as_ref())?;
         let varloop = if cfg.text_only {
             Some(varloop::VarLoop::load(dir, cfg, precision.compute(), &dev)?)
         } else {
@@ -311,7 +315,13 @@ impl GemmaBackend {
                         return Ok(matrix);
                     }
                 }
-                Ok(packed::Matrix::dense(get(name, shape)?))
+                let weight = get(name, shape)?;
+                #[cfg(feature = "cuda")]
+                if fp8_layers.contains(&i) {
+                    let weight = fp8::Weight::new(&weight).with_context(|| format!("quantizing {prefix}.{name}"))?;
+                    return Ok(packed::Matrix::Fp8(Box::new(weight)));
+                }
+                Ok(packed::Matrix::dense(weight))
             };
             let qd = c.heads.checked_mul(c.head_dim).context("query dimension overflow")?;
             let kvd = c.kv_heads.checked_mul(c.head_dim).context("KV dimension overflow")?;
@@ -420,6 +430,11 @@ impl GemmaBackend {
             },
         };
         drop(buffer);
+        #[cfg(feature = "cuda")]
+        if !fp8_layers.is_empty() {
+            // Publish the immutable FP8 buffers only after all quantization kernels have completed.
+            dev.synchronize()?;
+        }
         Ok(Self {
             weights: Arc::new(OnStage::new(&dev, true, &lineage.health, weights)),
             following: Vec::new(),
@@ -616,7 +631,7 @@ impl GemmaBackend {
     }
 
     fn project(&self, x: &Tensor, weight: &packed::Matrix, adapter: Option<&varloop::Lora>) -> Result<Tensor> {
-        let base = if let Some(output) = weight.u1_gemm(x)? {
+        let base = if let Some(output) = weight.quantized_gemm(x)? {
             output
         } else {
             let w = weight.materialize()?;
@@ -1885,6 +1900,11 @@ impl Backend for GemmaBackend {
         }
         if self.optimized && self.two_way.is_some() && !self.cfg.text_only {
             description["gemm"] = json!("invariant table when covered, otherwise batched cuBLAS");
+        }
+        #[cfg(feature = "cuda")]
+        if self.weights.get().layers.iter().any(|l| matches!(l.q, packed::Matrix::Fp8(_))) {
+            description["gemma_fp8"] = json!("row");
+            description["gemm"] = json!("native E4M3 MMA for dense row FP8 projections");
         }
         if let Some(vl) = &self.weights.get().varloop {
             description["architecture"] = json!(if self.cfg.unified { "gemma4_unified_text" } else { "gemma4_text" });
