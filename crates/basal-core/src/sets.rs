@@ -1,7 +1,9 @@
 //! Port of upstream `basal/sets.py`: independent label sets and their constraints.
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Map, Value};
+
+use crate::request::{Item, MultiSpec};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -208,7 +210,7 @@ pub(crate) struct Selection {
 }
 
 /// Select labels under upstream objectives, keeping input order on probability ties.
-pub(crate) fn select(keys: &[String], p: &[f64], spec: &crate::request::MultiSpec) -> Selection {
+pub(crate) fn select(item: &Item, p: &[f64], spec: &MultiSpec) -> Selection {
     let rules = &spec.rules;
     let mut excluded = rules.exclusive.clone();
     if let Some(i) = rules.fallback {
@@ -216,7 +218,6 @@ pub(crate) fn select(keys: &[String], p: &[f64], spec: &crate::request::MultiSpe
             excluded.push(i);
         }
     }
-    let alone: Vec<usize> = excluded.iter().copied().filter(|i| Some(*i) != rules.fallback).collect();
     let mut order: Vec<usize> = (0..p.len()).filter(|i| !excluded.contains(i)).collect();
     // Signed zeros compare equal in Python. Keep their input order even when min forces a zero.
     order.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap_or_else(|| p[b].total_cmp(&p[a])));
@@ -256,6 +257,12 @@ pub(crate) fn select(keys: &[String], p: &[f64], spec: &crate::request::MultiSpe
             (order[..best].to_vec(), Some(scores[best]))
         }
     };
+    let mut alone = excluded;
+    if let Some(i) = rules.fallback {
+        alone.retain(|&j| j != i);
+    }
+    let fallback_threshold =
+        rules.fallback_threshold.or((rules.objective == Objective::Threshold).then_some(spec.threshold));
     let solo_score = |i| {
         if rules.objective == Objective::Exact {
             return exact_log_score(p.iter().enumerate().map(|(j, &p)| (p, j == i)));
@@ -289,14 +296,11 @@ pub(crate) fn select(keys: &[String], p: &[f64], spec: &crate::request::MultiSpe
                 }
             }
         }
-        if let Some(i) = rules.fallback.filter(|_| indices.is_empty()) {
+        // With a threshold, only the winning fallback needs a score. Otherwise it must beat the empty set.
+        let fallback = rules.fallback.filter(|&i| indices.is_empty() && fallback_threshold.is_none_or(|t| p[i] >= t));
+        if let Some(i) = fallback {
             let candidate = score.map(|_| solo_score(i));
-            let take = match (rules.fallback_threshold, candidate.zip(score)) {
-                (Some(t), _) => p[i] >= t,
-                (None, Some((s, best))) => s > best,
-                (None, None) => p[i] >= spec.threshold,
-            };
-            if take {
+            if fallback_threshold.is_some() || candidate.zip(score).is_some_and(|(s, best)| s > best) {
                 indices.push(i);
                 score = candidate;
                 chosen = "fallback";
@@ -307,13 +311,19 @@ pub(crate) fn select(keys: &[String], p: &[f64], spec: &crate::request::MultiSpe
     if rules.objective == Objective::Exact {
         score = score.map(f64::exp);
     }
-    let constraints = (!excluded.is_empty()).then(|| {
-        let mut value = json!({"exclusive": alone.iter().map(|&i| &keys[i]).collect::<Vec<_>>(), "fallback": rules.fallback.map(|i| &keys[i]), "chosen": if indices.is_empty() { "empty" } else { chosen }});
+    let constraints = (!alone.is_empty() || rules.fallback.is_some()).then(|| {
+        let mut value = Map::with_capacity(if rules.fallback.is_some() { 5 } else { 3 });
+        value.insert("exclusive".into(), Value::Array(alone.into_iter().map(|i| item.answer_key(i)).collect()));
+        value.insert("fallback".into(), rules.fallback.map_or(Value::Null, |i| item.answer_key(i)));
+        value.insert("chosen".into(), if indices.is_empty() { "empty" } else { chosen }.into());
         if rules.fallback.is_some() {
-            value["fallback_threshold"] = rules.fallback_threshold.or_else(|| (rules.objective == Objective::Threshold).then_some(spec.threshold)).map_or(Value::Null, crate::decision::num);
-            value["fallback_threshold_source"] = rules.fallback_threshold_source.unwrap_or("default").into();
+            value.insert("fallback_threshold".into(), fallback_threshold.map_or(Value::Null, crate::decision::num));
+            value.insert(
+                "fallback_threshold_source".into(),
+                rules.fallback_threshold_source.unwrap_or("default").into(),
+            );
         }
-        value
+        Value::Object(value)
     });
     Selection { indices, score, constraints }
 }

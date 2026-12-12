@@ -108,7 +108,7 @@ pub fn num(v: f64) -> Value {
 
 /// Select the requested set, retaining the original scalar types outside JSON object keys.
 pub(crate) fn multi_answer(item: &Item, m: &MultiSpec, p_yes: &[f64]) -> Value {
-    let selection = crate::sets::select(&item.keys, p_yes, m);
+    let selection = crate::sets::select(item, p_yes, m);
     let mut included = vec![false; p_yes.len()];
     let selected = selection
         .indices
@@ -131,27 +131,28 @@ pub(crate) fn multi_answer(item: &Item, m: &MultiSpec, p_yes: &[f64]) -> Value {
         a.insert("expected_score".into(), selection.score.map_or(Value::Null, num));
     }
     a.insert("set_confidence".into(), num(confidence));
-    if let Some(mut constraints) = selection.constraints {
-        if item.scalar_keys.is_some() {
-            constraints["exclusive"] = Value::Array(
-                m.rules
-                    .exclusive
-                    .iter()
-                    .filter(|&&i| Some(i) != m.rules.fallback)
-                    .map(|&i| item.answer_key(i))
-                    .collect(),
-            );
-            if let Some(i) = m.rules.fallback {
-                constraints["fallback"] = item.answer_key(i);
-            }
-        }
+    if let Some(constraints) = selection.constraints {
         a.insert("constraints_applied".into(), constraints);
     }
     Value::Object(a)
 }
 
+/// Match CPython 3.12's `sum` of float products (Neumaier compensation) for near-tied actions.
+fn cost_sum(terms: impl Iterator<Item = f64>) -> f64 {
+    let (mut sum, mut correction) = (0.0_f64, 0.0_f64);
+    for term in terms {
+        let next = sum + term;
+        correction += if sum.abs() >= term.abs() { (sum - next) + term } else { (term - next) + sum };
+        sum = next;
+    }
+    if correction != 0.0 && correction.is_finite() {
+        sum += correction;
+    }
+    sum
+}
+
 /// Compare unrounded expected costs in action order. Reproduce the implicit matrix term for term
-/// so rounding and ties are independent of whether the caller supplied the full rows.
+/// so the short form matches full rows in the same outcome order.
 fn expected_costs(item: &Item, costs: &ActCosts, p: &[f64]) -> Result<(Value, Value), String> {
     let mut expected = serde_json::Map::new();
     let mut best = None;
@@ -165,11 +166,11 @@ fn expected_costs(item: &Item, costs: &ActCosts, p: &[f64]) -> Result<(Value, Va
     match costs {
         ActCosts::Short { wrong, defer } => {
             for (i, outcome) in item.keys.iter().enumerate() {
-                let cost = p.iter().enumerate().map(|(j, &q)| q * if i == j { 0.0 } else { *wrong }).sum();
-                record(outcome, cost);
+                let terms = p.iter().enumerate().map(|(j, &q)| q * if i == j { 0.0 } else { *wrong });
+                record(outcome, cost_sum(terms));
             }
             if let Some(d) = defer {
-                record("defer", p.iter().map(|q| q * d).sum());
+                record("defer", cost_sum(p.iter().map(|q| q * d)));
             }
         }
         ActCosts::Full(rows) => {
@@ -178,8 +179,7 @@ fn expected_costs(item: &Item, costs: &ActCosts, p: &[f64]) -> Result<(Value, Va
                 if row.costs.len() != p.len() {
                     return Err("act costs do not match the readout".into());
                 }
-                let cost = row.costs.iter().map(|&(i, c)| p[i] * c).sum();
-                record(&row.action, cost);
+                record(&row.action, cost_sum(row.costs.iter().map(|&(i, c)| p[i] * c)));
             }
         }
     }

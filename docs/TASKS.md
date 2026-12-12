@@ -40,6 +40,32 @@ przenoszą się na nowe pytania. Zweryfikuj jakość na danych swojej aplikacji.
 
 Zobacz [natywne API](SYSTEM_ONE.md#v1basal) i [migrację SDK](SDK.md#api-305).
 
+## Etykieta zastępcza w `multi`
+
+Gdy wybrany zbiór jest pusty, a limity `min` i `max` pozwalają zwrócić jedną
+etykietę, serwer rozważa `fallback`. Wybiera tę etykietę, jeśli jej
+prawdopodobieństwo osiąga próg `fallback_threshold` z żądania lub kalibracji.
+W razie braku tego progu dla `objective: "threshold"` obowiązuje `threshold`,
+a dla `exact`, `iou` i `f1` etykieta zastępcza musi uzyskać wynik wyższy
+od wyniku pustego zbioru.
+
+W `constraints_applied` etykiety zachowują typy kluczy z `criteria`.
+Lista `exclusive` zachowuje kolejność pierwszych wystąpień i pomija etykietę
+podaną w `fallback`.
+
+## Remisy kosztów w `act`
+
+Basal-rs sumuje iloczyny prawdopodobieństw i kosztów z kompensacją jak
+`sum` w CPythonie 3.12. W pełnej macierzy zachowuje kolejność kluczy każdego
+wiersza, a w zapisie skróconym z `wrong` i opcjonalnym `defer` sumuje składniki
+w kolejności wyników. Starsze wersje Pythona mogą inaczej rozstrzygać
+bardzo małe różnice kosztów.
+
+Serwer wybiera pierwszą z najtańszych akcji przed zaokrągleniem
+`expected_costs` do sześciu miejsc po przecinku. Liczy się kolejność wierszy
+macierzy, a w zapisie skróconym kolejność odpowiedzi z akcją `defer` na końcu.
+Reguła `max_error` może następnie zastąpić wybraną akcję odroczeniem.
+
 ## Modele
 
 Aliasy `omni-1.1-max` i `omni-ultra` nadal oznaczają modele Omni. Obsługę
