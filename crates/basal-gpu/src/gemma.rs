@@ -23,6 +23,7 @@ mod fp8;
 mod moe;
 mod packed;
 mod varloop;
+use varloop::{LayerUpdate, Projection};
 
 struct Layer {
     moe: Option<moe::Moe>,
@@ -642,7 +643,8 @@ impl GemmaBackend {
         &self,
         x: &Tensor,
         weight: &packed::Matrix,
-        adapter: Option<&varloop::Lora>,
+        update: &LayerUpdate<'_>,
+        projection: Projection,
         shared: Option<&mut packed::SharedInput>,
     ) -> Result<Tensor> {
         let base = if let Some(output) = weight.quantized_gemm(x, shared)? {
@@ -655,10 +657,7 @@ impl GemmaBackend {
                 self.linear(x, &w)?
             }
         };
-        match adapter {
-            Some(lora) => lora.apply(x, base),
-            None => Ok(base),
-        }
+        update.apply(projection, x, base)
     }
 
     fn gelu(&self, x: &Tensor) -> Result<Tensor> {
@@ -669,16 +668,16 @@ impl GemmaBackend {
         Ok(x.gelu()?)
     }
 
-    fn mlp(&self, input: &Tensor, layer: &Layer, adapters: Option<&varloop::Adapters>) -> Result<Tensor> {
+    fn mlp(&self, input: &Tensor, layer: &Layer, update: &LayerUpdate<'_>) -> Result<Tensor> {
         let (gate, up) = {
             let mut shared = packed::SharedInput::default();
-            let gate = self.project(input, &layer.gate, adapters.map(|a| &a.gate), Some(&mut shared))?;
-            let up = self.project(input, &layer.up, adapters.map(|a| &a.up), Some(&mut shared))?;
+            let gate = self.project(input, &layer.gate, update, Projection::Gate, Some(&mut shared))?;
+            let up = self.project(input, &layer.up, update, Projection::Up, Some(&mut shared))?;
             (gate, up)
         };
         let hidden = self.gelu_mul(&gate, &up)?;
         drop((gate, up));
-        self.project(&hidden, &layer.down, adapters.map(|a| &a.down), None)
+        self.project(&hidden, &layer.down, update, Projection::Down, None)
     }
 
     fn gelu_mul(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
@@ -1221,7 +1220,9 @@ impl GemmaBackend {
         // forward. Only an actual continuation chunk needs the cache after step returns.
         let discard_kv = self.discard_unused_kv();
         let mut active: Vec<Option<Kv>> = vec![None; self.cfg.layers.len()];
+        let vl = self.weights.get().varloop.as_ref();
         let mut run = |i: usize,
+                       pass: usize,
                        mut x: Tensor,
                        feedback: Option<&varloop::Feedback<'_>>,
                        workset: Option<&mut varloop::Workset>|
@@ -1229,7 +1230,7 @@ impl GemmaBackend {
             let c = &self.cfg.layers[self.range.start + i];
             let l = &self.weights.get().layers[i];
             let (batch, n, _) = x.dims3()?;
-            let adapters = feedback.map(|f| f.adapters());
+            let update = LayerUpdate::new(vl, i, pass, feedback);
             let positions = feedback.and_then(|f| f.positions());
             if feedback.is_some_and(varloop::Feedback::starts_workset) {
                 // Reselection changes positions without changing the sparse length. The full prompt is
@@ -1250,7 +1251,7 @@ impl GemmaBackend {
             // VarLoop feedback mixes Q, K and V independently. Only the plain pass has a common input.
             let mut shared = (feedback.is_none() && !c.shared_kv).then(packed::SharedInput::default);
             let query = self
-                .project(&q, &l.q, adapters.map(|a| &a.q), shared.as_mut())?
+                .project(&q, &l.q, &update, Projection::Q, shared.as_mut())?
                 .reshape((batch, n, c.heads, c.head_dim))?;
             let query = self.rotate(
                 &self.decoder_norm(&query, Some(&l.q_norm), self.cfg.rms_eps)?,
@@ -1263,12 +1264,10 @@ impl GemmaBackend {
                 active[c.kv_source].as_ref().context("Gemma KV producer not run")?.clone()
             } else {
                 let key = self
-                    .project(&k, l.k.as_ref().context("Gemma key weight")?, adapters.map(|a| &a.k), shared.as_mut())?
+                    .project(&k, l.k.as_ref().context("Gemma key weight")?, &update, Projection::K, shared.as_mut())?
                     .reshape((batch, n, c.kv_heads, c.head_dim))?;
                 let value = match &l.v {
-                    Some(w) => self
-                        .project(&v, w, adapters.and_then(|a| a.v.as_ref()), shared.as_mut())?
-                        .reshape(key.shape())?,
+                    Some(w) => self.project(&v, w, &update, Projection::V, shared.as_mut())?.reshape(key.shape())?,
                     None => key.clone(),
                 };
                 #[cfg(feature = "cuda")]
@@ -1296,14 +1295,14 @@ impl GemmaBackend {
             };
             let mask = AttentionMask { positions, ..mask };
             let attended = self.attention(&query, &kv, c, offset, &mask, &l.head_map)?;
-            let attn = self.project(&attended, &l.o, adapters.map(|a| &a.o), None)?;
+            let attn = self.project(&attended, &l.o, &update, Projection::O, None)?;
             x = (x + self.decoder_norm(&attn, Some(&l.post_attn_norm), self.cfg.rms_eps)?)?;
             let ff = match feedback {
                 Some(f) => f.feedforward(&x)?,
                 None => x.clone(),
             };
             let input = self.decoder_norm(&ff, Some(&l.pre_mlp_norm), self.cfg.rms_eps)?;
-            let mut mlp = self.mlp(&input, l, adapters)?;
+            let mut mlp = self.mlp(&input, l, &update)?;
             if let Some(moe) = &l.moe {
                 mlp = moe.forward(&ff, &mlp, self.cfg.rms_eps)?;
             }
@@ -1334,9 +1333,9 @@ impl GemmaBackend {
             gates.checkpoint()?;
             Ok(x)
         };
-        match &self.weights.get().varloop {
+        match vl {
             Some(vl) => vl.forward(self, x, prompt.codes, run),
-            None => (0..self.range.len()).try_fold(x, |h, i| run(i, h, None, None)),
+            None => (0..self.range.len()).try_fold(x, |h, i| run(i, 0, h, None, None)),
         }
     }
 

@@ -141,6 +141,13 @@ pub(crate) fn read_json(path: &Path) -> Result<Value> {
     serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))
 }
 
+/// VarLoop settings are shared between the execution path and calibration.
+pub(crate) fn read_varloop_json(path: &Path) -> Result<Value> {
+    let len = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?.len();
+    ensure!(len <= 1 << 20, "{} exceeds 1 MiB", path.display());
+    read_distinct(&std::fs::read(path)?).with_context(|| format!("parsing {}", path.display()))
+}
+
 /// serde_json::Value overwrites repeated object keys. Check them before interpreting calibration and rules
 /// files, including arbitrary metadata nested in arrays. Leave decoding of arbitrary-precision numbers to Value.
 pub(crate) fn read_distinct(bytes: &[u8]) -> Result<Value> {
@@ -448,11 +455,16 @@ impl ModelManifest {
                 two_way.is_some() && dir.join("varloop.json").is_file(),
                 "Cortex requires two_way and varloop.json"
             );
+        } else {
+            ensure!(
+                crate::calibration::VarLoopController::detect(dir)?.is_none(),
+                "VarLoop controllers require a Cortex checkpoint"
+            );
         }
         let required = cortex && (name.ends_with("-edge") || name.ends_with("-compact"));
         let gauge_path = dir.join("u1a16_gauge_meta.json");
         let gauge = if required || (two_way.is_some() && gauge_path.try_exists()?) {
-            let value = read_json(&gauge_path)?;
+            let value = read_varloop_json(&gauge_path)?;
             ensure!(!required || value["name"] == name, "U1 metadata does not match the Cortex checkpoint");
             Some(value)
         } else {
@@ -483,15 +495,13 @@ impl ModelManifest {
                 }
                 _ => Vec::new(),
             };
-            crate::calibration::Profile::new(
-                dir,
-                model,
-                llama_graph,
-                options,
-                gauge.as_ref(),
-                &u1_host_mlp_layers,
-                settings,
-            )?
+            let moe = matches!(&config, crate::architecture::Architecture::Gemma4(cfg) if cfg.moe.is_some());
+            let point = if dir.join("varloop.json").try_exists()? {
+                Some(settings.resolve(dir, gauge.as_ref(), moe)?)
+            } else {
+                None
+            };
+            crate::calibration::Profile::new(model, llama_graph, options, gauge.as_ref(), &u1_host_mlp_layers, point)
         };
         let (mut calibration, calibration_provenance, calibration_unvalidated) =
             crate::calibration::load(dir, options, layout, orders, &profile)?;

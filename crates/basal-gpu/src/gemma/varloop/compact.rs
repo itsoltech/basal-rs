@@ -1,60 +1,40 @@
-//! Ultra Compact runtime options from varloop_graph_compact.py and WorkSet v2 from v6v7_ext.py.
+//! WorkSet v2 and post-coda contrast for Compact and V6/V7 checkpoints.
 
-use std::{ops::Range, path::Path};
+use std::ops::Range;
 
 use anyhow::{ensure, Context, Result};
 use basal_core::architecture::GemmaConfig;
+use basal_core::calibration::VarLoopRuntime;
 use candle_core::{DType, Tensor};
-use serde::Deserialize;
 
-use super::{metadata, Feedback, Kv};
-
-// Upstream defaults for models without a V6/V7 controller.
-const SUFFIX: usize = 192;
-const TOP_K: usize = 128;
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-pub(super) struct Runtime {
-    pub(super) workset: bool,
-    pub(super) workset_min_len: usize,
-    pub(super) p1_conf_guard: f32,
-    pub(super) postcoda_clean_cd: f64,
-}
-
-impl Runtime {
-    pub(super) fn load(dir: &Path, cfg: &GemmaConfig) -> Result<Self> {
-        let name = "u1a16_gauge_meta.json";
-        if !dir.join(name).try_exists()? {
-            return Ok(Self::default());
-        }
-        let rt: Self = metadata(dir, name)?;
-        ensure!(!rt.workset || cfg.moe.is_none(), "VarLoop workset requires a dense model");
-        ensure!(
-            (0.0..=1.0).contains(&rt.p1_conf_guard) && rt.postcoda_clean_cd.is_finite() && rt.postcoda_clean_cd >= 0.0,
-            "invalid VarLoop guard or post-coda contrast"
-        );
-        Ok(rt)
-    }
-
-    pub(super) fn workset(&self, cfg: &GemmaConfig, core: Range<usize>, n: usize) -> Option<Workset> {
-        if !self.workset || n <= SUFFIX + TOP_K || n < self.workset_min_len {
-            return None;
-        }
-        let last = core.clone().rfind(|&i| !cfg.layers[i].sliding).unwrap_or(core.end - 1);
-        Some(Workset { last, kv: Vec::with_capacity(core.len()), scores: None, first_scores: None })
-    }
-}
+use super::{Feedback, Kv};
 
 /// One full K/V pair per core layer. Tokens outside the current selection keep their last updates.
 pub(in crate::gemma) struct Workset {
     last: usize,
+    suffix: usize,
+    top_k: usize,
     kv: Vec<Kv>,
     scores: Option<Tensor>,
     first_scores: Option<Tensor>,
 }
 
 impl Workset {
+    pub(super) fn new(rt: VarLoopRuntime, cfg: &GemmaConfig, core: Range<usize>, n: usize) -> Option<Self> {
+        if !rt.workset || n <= rt.suffix + rt.top_k || n < rt.workset_min_len {
+            return None;
+        }
+        let last = core.clone().rfind(|&i| !cfg.layers[i].sliding).unwrap_or(core.end - 1);
+        Some(Self {
+            last,
+            suffix: rt.suffix,
+            top_k: rt.top_k,
+            kv: Vec::with_capacity(core.len()),
+            scores: None,
+            first_scores: None,
+        })
+    }
+
     pub(in crate::gemma) fn update(
         &mut self,
         layer: usize,
@@ -99,8 +79,8 @@ impl Workset {
         };
         let sal = scores.to_vec1::<f32>()?;
         let n = sal.len();
-        ensure!(n > SUFFIX + TOP_K && sal.iter().all(|s| s.is_finite()), "invalid workset salience");
-        let suffix = n - SUFFIX;
+        ensure!(n > self.suffix + self.top_k && sal.iter().all(|s| s.is_finite()), "invalid workset salience");
+        let suffix = n - self.suffix;
         let mut positions = (0..suffix as u32).collect::<Vec<_>>();
         let score = |i: u32| {
             let i = i as usize;
@@ -111,8 +91,8 @@ impl Workset {
             }
         };
         // Equal scores prefer the lower original token index.
-        positions.select_nth_unstable_by(TOP_K, |&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
-        positions.truncate(TOP_K);
+        positions.select_nth_unstable_by(self.top_k, |&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
+        positions.truncate(self.top_k);
         positions.sort_unstable();
         positions.extend(suffix as u32..n as u32);
         let mut restore = (0..n as u32).collect::<Vec<_>>();

@@ -33,7 +33,8 @@ from basal import server
 from basal.engine import EagerBackend, two_way_rows
 from basal.prompt import RequestError, lang_of, model_two_way
 from basal.request import text_of
-from basal.varloop import VarLoopForward
+from basal.varloop import VarLoopForward, needs_deep
+from basal.v6v7_ext import V6_CTRL_FILE, V7_CTRL_FILE, has_v6v7_controller
 from export_reference import bench_items, sha256, softmax, system_one_cases, versions
 from export_reference_v2 import pack_meta
 
@@ -260,16 +261,33 @@ def capture_logits(backend):
         # also supplies the column selection for each prompt, including padding.
         rows = readout.rows
         selection = None
+        graph = getattr(backend, "varloop_graph", None)
+        lens = (graph is not None and graph.num_passes > 1 and graph.exit_tau is not None
+                and getattr(graph, "core_gate", None) is None)
+        first = None
 
         def select(lids):
-            nonlocal selection
+            nonlocal selection, first
             weights, cols, pad = rows(lids)
-            selection = lids, cols
+            selection = lids, cols, pad
+            first = None
             return weights, cols, pad
 
         def capture(h, weights):
+            nonlocal first
             z = logits(h, weights)
-            lids, cols = selection
+            lids, cols, pad = selection
+            # Coda Lens reuses the full code matrix for just the rows that need a
+            # deeper pass. Reproduce the upstream row selection before gathering.
+            if lens and first is None:
+                first = z
+            elif lens and len(z) != len(lids):
+                confidence = readout.probs_of(first, cols, pad).max(dim=-1).values
+                idx = needs_deep(confidence, graph.exit_tau).nonzero(as_tuple=True)[0]
+                lids = [lids[i] for i in idx.tolist()]
+                cols = cols[idx]
+            if len(z) != len(lids):
+                raise RuntimeError("unexpected upstream readout row count")
             for codes, row in zip(lids, z.gather(1, cols).tolist(), strict=True):
                 codes.logits = row[:len(codes)]
             return z
@@ -409,10 +427,13 @@ def build_server(args):
         value = getattr(args, flag.replace("-", "_"), None)
         if value is not None:
             varloop.append(f"--{flag}={value}")
-    if varloop or args.cortex_stream_fp32:
+    controller = has_v6v7_controller(md)
+    if controller and args.mode == "eager":
+        raise SystemExit("V6/V7 controllers require an upstream CUDA graph mode")
+    if controller or varloop or args.cortex_stream_fp32:
         if (model_type not in ("gemma4_text", "gemma4_unified_text") or not (md / "varloop.json").is_file()
                 or not meta["name"].startswith("basal-cortex-1.0-") or meta.get("option_isolation") or args.media):
-            raise SystemExit("--varloop-* and --cortex-stream-fp32 require Cortex 1.0 Gemma 4 text inputs without media")
+            raise SystemExit("VarLoop requires Cortex 1.0 Gemma 4 text inputs without media")
         argv += varloop
     if args.media:
         argv += ["--media", "on"]
@@ -516,7 +537,7 @@ def main():
                     files={p.name: sha256(p) for p in a.model.iterdir() if p.name in (
                         "config.json", "basal.json", "varloop.json", "tokenizer.json", "tokenizer_config.json",
                         "chat_template.jinja", "processor_config.json", "u1a16_gauge_meta.json",
-                        "core_gate_head.json", "pass2_lora.json") or p == srv.cal_file})
+                        "core_gate_head.json", "pass2_lora.json", V6_CTRL_FILE, V7_CTRL_FILE) or p == srv.cal_file})
     (a.out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
 
 

@@ -174,7 +174,8 @@ basal serve-upstream --model ./models/isolated --mode eager --eager-forward basa
 ### Cortex i LoopCD
 
 Natywny [`basal serve`](UPSTREAM_3.0.md#sterowanie-varloop) obsługuje liczbę
-przebiegów, próg wyjścia i podstawowy LoopCD. Poniższe przykłady dotyczą
+przebiegów, próg wyjścia i podstawowy LoopCD. Rozpoznaje też opcjonalne
+[kontrolery V6 i V7](UPSTREAM_3.0.md#kontrolery-v6-i-v7). Poniższe przykłady dotyczą
 serwera Python uruchamianego przez `serve-upstream`.
 
 [Basal Cortex 1.0](https://github.com/rkinas/basal/blob/v3.0.5/docs/RELEASE_NOTES_3_0_5.md)

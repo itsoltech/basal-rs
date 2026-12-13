@@ -7,8 +7,11 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::manifest::{read_json, ModelLoadOptions};
+use crate::manifest::ModelLoadOptions;
 use crate::prompt::{OptionOrders, PromptLayout};
+
+mod varloop;
+pub use varloop::{VarLoopController, VarLoopExit, VarLoopPoint, VarLoopRuntime, VarLoopSettings};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub enum CalibrationSource<'a> {
@@ -408,135 +411,26 @@ fn model_content_sha256(dir: &Path) -> Result<Option<String>> {
     Ok(Some(format!("{:x}", digest.finalize())))
 }
 
-/// Explicit override of the pre-coda gate. An omitted setting inherits the checkpoint threshold.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum VarLoopExit {
-    Off,
-    Threshold(f64),
-}
-
-impl std::str::FromStr for VarLoopExit {
-    type Err = &'static str;
-
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        let s = s.trim();
-        if s.eq_ignore_ascii_case("off") {
-            return Ok(Self::Off);
-        }
-        s.parse::<f64>()
-            .ok()
-            .filter(|v| (0.0..=1.0).contains(v))
-            .map(Self::Threshold)
-            .ok_or("expected off or a finite VarLoop threshold in [0, 1]")
-    }
-}
-
-/// Optional Cortex operating parameters. Resolve them before selecting calibration, even for an uncalibrated fit.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct VarLoopSettings {
-    pub passes: Option<u64>,
-    pub exit_tau: Option<VarLoopExit>,
-    pub contrast_omega: Option<f64>,
-}
-
-impl VarLoopSettings {
-    /// Check the requested values independently of the checkpoint.
-    pub fn validate(self) -> Result<()> {
-        if let Some(n) = self.passes {
-            ensure!((1..=4).contains(&n), "varloop_passes must be in 1..=4");
-        }
-        if let Some(VarLoopExit::Threshold(tau)) = self.exit_tau {
-            ensure!((0.0..=1.0).contains(&tau), "varloop_exit_tau must be in [0, 1] or off");
-        }
-        if let Some(omega) = self.contrast_omega {
-            ensure!(omega.is_finite() && omega >= 0.0, "varloop_contrast_omega must be finite and nonnegative");
-        }
-        Ok(())
-    }
-
-    /// Check the model-specific limits without opening tensors or hashing the checkpoint.
-    pub fn check_checkpoint(self, dir: &Path) -> Result<()> {
-        let basal = read_json(&dir.join("basal.json"))?;
-        ensure!(
-            basal["name"].as_str().is_some_and(|name| name.starts_with("basal-cortex-")),
-            "VarLoop options require a Cortex checkpoint"
-        );
-        self.resolve(dir).map(|_| ())
-    }
-
-    fn resolve(self, dir: &Path) -> Result<(VarLoopPoint, bool)> {
-        self.validate()?;
-        for name in ["v6_controller.safetensors", "v7_controller.safetensors"] {
-            ensure!(!dir.join(name).try_exists()?, "unsupported VarLoop controller {name}");
-        }
-        let config = read_json(&dir.join("varloop.json"))?;
-        let default = config["default_passes"].as_u64().context("varloop.json: missing default_passes")?;
-        let max = config["max_passes"].as_u64().context("varloop.json: missing max_passes")?;
-        let tau = config["default_exit_tau"].as_f64().context("varloop.json: missing default_exit_tau")?;
-        ensure!(default == 2 && max >= default && (0.0..=1.0).contains(&tau), "invalid Cortex VarLoop defaults");
-        let passes = self.passes.unwrap_or(default);
-        ensure!(passes <= max, "varloop_passes exceeds the checkpoint's max_passes ({max})");
-        let exit_tau = match self.exit_tau {
-            Some(VarLoopExit::Off) => None,
-            Some(VarLoopExit::Threshold(t)) => Some(t),
-            None => (passes > 1).then_some(tau),
-        };
-        let contrast_omega = self.contrast_omega.unwrap_or_default();
-        let changed = passes != default || exit_tau != Some(tau) || contrast_omega != 0.0;
-        Ok((VarLoopPoint { passes, exit_tau, contrast_omega, options: Value::Null }, changed))
-    }
-}
-
-/// The operating point recorded in fitted_on and advertised by /v1/models, including during an uncalibrated fit.
-#[derive(Clone, Debug)]
-pub struct VarLoopPoint {
-    pub passes: u64,
-    /// None disables the probe. Compact's separate first-pass confidence guard can still apply.
-    pub exit_tau: Option<f64>,
-    pub contrast_omega: f64,
-    pub options: Value,
-}
-
-impl VarLoopPoint {
-    fn matches_tau(&self, value: Option<&Value>) -> bool {
-        match self.exit_tau {
-            Some(tau) => value.and_then(Value::as_f64) == Some(tau),
-            None => value.is_some_and(Value::is_null),
-        }
-    }
-
-    /// A separately loaded backend must use the operating point advertised to clients.
-    pub(crate) fn matches_execution(&self, actual: &Value) -> bool {
-        actual["passes"].as_u64() == Some(self.passes)
-            && self.matches_tau(actual.get("exit_tau"))
-            && actual
-                .get("contrast_omega")
-                .map_or(self.contrast_omega == 0.0, |v| v.as_f64() == Some(self.contrast_omega))
-    }
-}
-
 /// Published calibration defaults for native checkpoints. Runtime precision is selected by the backend.
 pub(crate) struct Profile<'a> {
     model: &'a str,
     engine: &'static str,
     pub(crate) varloop: Option<VarLoopPoint>,
-    custom_varloop: bool,
 }
 
 impl<'a> Profile<'a> {
     pub(crate) fn thinking(model: &'a str) -> Self {
-        Self { model, engine: "think", varloop: None, custom_varloop: false }
+        Self { model, engine: "think", varloop: None }
     }
 
     pub(crate) fn new(
-        dir: &Path,
         model: &'a str,
         llama_graph: bool,
         options: ModelLoadOptions<'_>,
         gauge: Option<&Value>,
         u1_host_mlp_layers: &[usize],
-        settings: VarLoopSettings,
-    ) -> Result<Self> {
+        mut varloop: Option<VarLoopPoint>,
+    ) -> Self {
         let engine = if llama_graph {
             "llamagraph"
         } else if options.row_fp8 || gauge.is_some_and(|g| g["physical_compact"] != true) {
@@ -544,10 +438,8 @@ impl<'a> Profile<'a> {
         } else {
             "bf16"
         };
-        let path = dir.join("varloop.json");
-        let (varloop, custom_varloop) = if path.try_exists()? {
-            let (mut point, changed) = settings.resolve(dir)?;
-            let mut varloop_options = Self::varloop_options(gauge, point.passes > 1);
+        if let Some(point) = &mut varloop {
+            let varloop_options = &mut point.options;
             // Edge's published FP8 profile is distinct even from our default dequantized projections.
             if engine == "fp8" || options.fused_u1 || !u1_host_mlp_layers.is_empty() {
                 varloop_options["basal_rs"] =
@@ -557,38 +449,11 @@ impl<'a> Profile<'a> {
                     varloop_options["basal_rs"]["u1_host_mlp_layers"] = serde_json::json!(u1_host_mlp_layers);
                 }
             }
-            point.options = varloop_options;
-            (Some(point), changed)
-        } else {
-            ensure!(settings == VarLoopSettings::default(), "VarLoop options require a Cortex checkpoint");
-            (None, false)
-        };
-        Ok(Self { model, engine, varloop, custom_varloop })
-    }
-
-    /// The VarLoop options recorded by the released Edge and Compact checkpoints.
-    fn varloop_options(gauge: Option<&Value>, deep: bool) -> Value {
-        let Some(gauge) = gauge else {
-            return Value::Null;
-        };
-        let workset = deep && gauge["workset"] == true;
-        let mut options = serde_json::json!({
-            "workset": workset,
-            "postcoda_clean_cd": if deep { gauge["postcoda_clean_cd"].as_f64().unwrap_or(0.0) } else { 0.0 },
-            "p1_conf_guard": if deep { gauge["p1_conf_guard"].as_f64().unwrap_or(0.0) } else { 0.0 },
-            "u1_a16_layers": gauge["spec"],
-            "u1_a16_embed": gauge["u1_embed"] == true,
-            "fp8_experts": gauge["fp8_experts"] == true,
-            "fast_kernels": gauge["fast_kernels"] == true,
-            "skip_pad": false,
-        });
-        if workset {
-            options["workset_v2"] = true.into();
-            options["workset_suffix"] = 192.into();
-            options["workset_topk"] = 128.into();
-            options["workset_coda"] = false.into();
+            if let Some(controller) = point.controller {
+                varloop_options["basal_rs"]["controller"] = controller.name().into();
+            }
         }
-        options
+        Self { model, engine, varloop }
     }
 
     /// A copied calibration can have the right file name but belong to another checkpoint or operating point.
@@ -616,9 +481,7 @@ impl<'a> Profile<'a> {
         // Only a fit bound to the checkpoint and this native projection mode can certify its thresholds.
         if let Some(native) = self.varloop.as_ref().and_then(|v| v.options.get("basal_rs")) {
             if fitted["model_content"].is_null() || fitted["varloop_options"].get("basal_rs") != Some(native) {
-                return Ok(Some(
-                    "native FP8/U1 projections require a calibration fitted on this execution mode".into(),
-                ));
+                return Ok(Some("native execution options require a calibration fitted on this execution mode".into()));
             }
         }
         if bindings.iter().any(Option::is_some) {
@@ -652,8 +515,9 @@ impl<'a> Profile<'a> {
             .any(|k| fitted.get(k).is_some())
         {
             // Legacy unmarked calibrations may describe the released defaults only.
-            return Ok((provenance.strict || self.custom_varloop)
-                .then(|| "calibration records no VarLoop operating point".into()));
+            return Ok(
+                (provenance.strict || varloop.custom).then(|| "calibration records no VarLoop operating point".into())
+            );
         }
         let omega = &fitted["varloop_contrast_omega"];
         let omega_matches = if omega.is_null() {
@@ -666,7 +530,7 @@ impl<'a> Profile<'a> {
             || !omega_matches
             || fitted
                 .get("varloop_options")
-                .map_or(self.custom_varloop && !varloop.options.is_null(), |opts| *opts != varloop.options);
+                .map_or(varloop.custom && !varloop.options.is_null(), |opts| *opts != varloop.options);
         Ok(mismatch.then(|| "calibration was fitted at another VarLoop operating point".into()))
     }
 }
