@@ -11,7 +11,7 @@ candle-core = { path = "vendor/candle-core" }
 object_store = { path = "vendor/object_store" }
 
 [workspace.package]
-version = "0.1.17"
+version = "0.1.18"
 edition = "2021"
 rust-version = "1.95"
 license = "Apache-2.0"

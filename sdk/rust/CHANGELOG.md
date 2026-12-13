@@ -1,8 +1,6 @@
 # Changelog
 
-## Unreleased
-
-### 0.9.0 (local, unpublished)
+## 0.9.0 — 2026-12-14
 
 - **Breaking change** for Basal 3.0.5. Remove the experimental `classify`, `verify`,
   `compress` and `extract` question types and their answers, plus `FactsMode` and
@@ -30,7 +28,7 @@
   `EvidenceOptions` now borrows the rule ID. Named wire fields such as `max_error`,
   `review`, `trace`, `errors` and `skipped` move out of their respective `extra` maps.
 
-### 0.8.0 (local, unpublished)
+### API keys, thinking and early exit
 
 - Restore optional `ClientOptions::api_key`. When set, every inference and Batch/Files request
   sends `Authorization: Bearer <key>` (a sensitive header value); the key is opaque, explicit-only

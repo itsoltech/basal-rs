@@ -1,8 +1,6 @@
 # Changelog
 
-## Unreleased
-
-### 0.8.0 (local, unpublished)
+## 0.8.0 — 2026-12-14
 
 - **Breaking change** for Basal 3.0.5. Remove the experimental `classify`, `verify`,
   `compress` and `extract` APIs and the `facts` option. Use the supported question types directly.
@@ -15,7 +13,7 @@
 - Add `capabilities(model=None)` and multipart `files` to the sync and async clients.
   No new dependencies.
 
-### 0.7.0 (local, unpublished)
+### API keys, thinking and early exit
 
 - Restore optional `api_key` on `BasalClient` and `AsyncBasalClient`. When set, every inference
   and Batch/Files request sends `Authorization: Bearer <key>`; the key is opaque, explicit-only

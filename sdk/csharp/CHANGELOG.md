@@ -1,8 +1,6 @@
 # Changelog
 
-## Unreleased
-
-### 0.8.0 (local, unpublished)
+## 0.8.0 — 2026-12-14
 
 - **Breaking change.** Remove the `classify`, `verify`, `compress` and `extract` helpers,
   results and DTO fields retired upstream in 3.0.5. Remove `facts` and `FactsMode`.
@@ -26,7 +24,7 @@
   files. Batch/Files, thinking and early-exit options remain available.
   No new package dependencies.
 
-### 0.7.0 (local, unpublished)
+### API keys, thinking and early exit
 
 - Restore optional `apiKey` on both `BasalClient` constructors. When set, every inference and
   Batch/Files request sends `Authorization: Bearer <key>`; the key is opaque, explicit-only (no
