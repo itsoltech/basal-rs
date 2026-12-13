@@ -361,12 +361,19 @@ pub struct Engine<B: Backend> {
 impl<B: Backend> Engine<B> {
     pub fn new(mut manifest: ModelManifest, backend: B) -> Result<Self> {
         // A library caller can load a generic manifest before choosing a CUDA implementation.
-        if manifest.two_way.is_some()
-            && manifest.calibration_provenance.content_sha256.is_some()
-            && manifest.calibration_unvalidated.is_none()
-        {
+        if manifest.two_way.is_some() {
             let execution = backend.describe();
-            if !manifest.matches_projection_mode(&execution) {
+            if let Some(point) = &manifest.varloop {
+                // Prompt-only commands have no model backend and cannot execute inference.
+                ensure!(
+                    execution["backend"] == "none" || point.matches_execution(&execution["varloop"]),
+                    "VarLoop settings differ from the loaded backend"
+                );
+            }
+            if manifest.calibration_provenance.content_sha256.is_some()
+                && manifest.calibration_unvalidated.is_none()
+                && !manifest.matches_projection_mode(&execution)
+            {
                 ensure!(
                     !manifest.calibration_provenance.strict,
                     "native FP8/U1 is not certified by the supplied calibration"

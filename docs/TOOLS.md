@@ -173,6 +173,10 @@ basal serve-upstream --model ./models/isolated --mode eager --eager-forward basa
 
 ### Cortex i LoopCD
 
+Natywny [`basal serve`](UPSTREAM_3.0.md#sterowanie-varloop) obsługuje liczbę
+przebiegów, próg wyjścia i podstawowy LoopCD. Poniższe przykłady dotyczą
+serwera Python uruchamianego przez `serve-upstream`.
+
 [Basal Cortex 1.0](https://github.com/rkinas/basal/blob/v3.0.5/docs/RELEASE_NOTES_3_0_5.md)
 wymaga GPU NVIDIA i przyjmuje tekst. Dla Max, Expert, Ultra i Ultra Compact użyj
 `--mode fast`, dla wariantów Edge użyj `--mode fp8`. Domyślnie silnik czyta
@@ -190,7 +194,8 @@ VARLOOP_CD_OUTLIER_THRESH=8.0 VARLOOP_CD_RMS_MATCH=1 \
 ```
 
 `--varloop-passes 1` ogranicza odczyt do jednego przebiegu. `--varloop-exit-tau`
-przyjmuje próg od 0 do 1 lub `off` dla wszystkich zadanych przebiegów.
+przyjmuje próg od 0 do 1 lub `off` do wyłączenia sondy. Osobny próg pewności
+P1 w Ultra Compact może wciąż zakończyć obliczenia wcześniej.
 Dodatnia wartość `--varloop-contrast-omega` włącza LoopCD. Silnik wzmacnia
 różnicę między stanem końcowym a pierwszym bez kolejnego przebiegu.
 W przykładzie zmienne środowiskowe wyłączają z tej korekty wartości

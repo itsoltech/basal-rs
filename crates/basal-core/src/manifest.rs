@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{Map, Value};
 
-use crate::calibration::{CalibrationProvenance, CalibrationSource, ServedIdentity, VarLoopPoint};
+use crate::calibration::{CalibrationProvenance, CalibrationSource, ServedIdentity, VarLoopPoint, VarLoopSettings};
 use crate::prompt::{ChatStyle, Lang, OptionOrders, PromptFormat, PromptLayout, CHAT_TEMPLATE, LETTERS, PREFILL};
 use crate::request::QType;
 
@@ -285,7 +285,13 @@ impl ModelManifest {
     }
 
     pub fn load_with_options(dir: &Path, options: ModelLoadOptions<'_>) -> Result<Self> {
-        Self::load_readout(dir, options, false)
+        Self::load_with_varloop(dir, options, VarLoopSettings::default())
+    }
+
+    /// Resolve Cortex execution settings and calibration together. Pass the resulting
+    /// `manifest.varloop` to the backend loading the same checkpoint.
+    pub fn load_with_varloop(dir: &Path, options: ModelLoadOptions<'_>, settings: VarLoopSettings) -> Result<Self> {
+        Self::load_readout(dir, options, false, settings)
     }
 
     /// The separately pinned thinking checkpoint uses a dedicated calibration and canonical order-one readout.
@@ -304,10 +310,15 @@ impl ModelManifest {
             calibration,
             ..Default::default()
         };
-        Self::load_readout(dir, options, true)
+        Self::load_readout(dir, options, true, VarLoopSettings::default())
     }
 
-    fn load_readout(dir: &Path, options: ModelLoadOptions<'_>, thinking: bool) -> Result<Self> {
+    fn load_readout(
+        dir: &Path,
+        options: ModelLoadOptions<'_>,
+        thinking: bool,
+        settings: VarLoopSettings,
+    ) -> Result<Self> {
         let cfg = read_json(&dir.join("config.json"))?;
         let config = crate::architecture::Architecture::parse(&cfg)?;
         let mut chat_style = match &config {
@@ -431,6 +442,7 @@ impl ModelManifest {
         }
         let name = basal.get("name").and_then(Value::as_str).context("basal.json: name")?;
         let cortex = name.starts_with("basal-cortex-");
+        ensure!(settings == VarLoopSettings::default() || cortex, "VarLoop options require a Cortex checkpoint");
         if cortex {
             ensure!(
                 two_way.is_some() && dir.join("varloop.json").is_file(),
@@ -471,7 +483,15 @@ impl ModelManifest {
                 }
                 _ => Vec::new(),
             };
-            crate::calibration::Profile::new(dir, model, llama_graph, options, gauge.as_ref(), &u1_host_mlp_layers)?
+            crate::calibration::Profile::new(
+                dir,
+                model,
+                llama_graph,
+                options,
+                gauge.as_ref(),
+                &u1_host_mlp_layers,
+                settings,
+            )?
         };
         let (mut calibration, calibration_provenance, calibration_unvalidated) =
             crate::calibration::load(dir, options, layout, orders, &profile)?;

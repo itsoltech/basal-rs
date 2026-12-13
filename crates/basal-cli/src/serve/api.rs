@@ -174,7 +174,7 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
         );
         entry["varloop_passes"] = point.passes.into();
         entry["varloop_exit_tau"] = point.exit_tau.into();
-        entry["varloop_contrast_omega"] = Value::Null;
+        entry["varloop_contrast_omega"] = (point.contrast_omega > 0.0).then_some(point.contrast_omega).into();
         entry["varloop_options"] = point.options.clone();
     }
     if config["gemma_fp8"] == "row" {

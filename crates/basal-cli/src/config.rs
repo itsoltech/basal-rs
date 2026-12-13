@@ -639,6 +639,9 @@ const MODEL_FILES: &[&str] = &[
     "CALIBRATION.*.json",
     "model.safetensors.index.json",
     "model-*.safetensors",
+    // The presence of a controller changes VarLoop. Never filter it out and silently run without it.
+    "v6_controller.safetensors",
+    "v7_controller.safetensors",
     "processor_config.json",
     "preprocessor_config.json",
     "audio_preprocessor_config.json",

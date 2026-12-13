@@ -7,6 +7,10 @@ required for eager Cortex Edge. It decodes the shipped U1 cache into FP32
 weights and does not simulate FP8 serving. Eager Bielik uses Hugging Face Llama
 with an explicit two-way mask. Use --mode fast or fast-nocompile on CUDA for
 the upstream LlamaGraph forward and compact Cortex.
+For Cortex, omitted --varloop-* options keep the upstream checkpoint defaults.
+At one pass, early exit and LoopCD have no effect. The manifest records the
+resolved settings and upstream calibration warnings. A calibration without a
+recorded VarLoop operating point cannot establish a match for these settings.
 The captured logits require host copies, so these runs cannot measure latency.
 """
 import argparse
@@ -124,10 +128,11 @@ def load_edge_cache(model_dir, name, layers):
 class StreamedVarLoop(VarLoopForward):
     """The eager forward calls _run_layer directly, bypassing decoder module hooks."""
 
-    def __init__(self, model, model_dir, name):
+    def __init__(self, model, model_dir, name, **kwargs):
         from basal.llama_graph import bidir_layers_of
 
-        super().__init__(model, model_dir, two_way=model_two_way(model_dir), bidir_layers=bidir_layers_of(model_dir))
+        super().__init__(model, model_dir, two_way=model_two_way(model_dir),
+                         bidir_layers=bidir_layers_of(model_dir), **kwargs)
         # state_dict retains the BF16 CPU storage. The module keeps only
         # shapes between calls. This also covers MoE parameters and layer_scalar.
         self.host = [layer.state_dict() for layer in self.layers]
@@ -200,7 +205,11 @@ class StreamedCortexBackend(EagerBackend):
         self.head = self.model.get_output_embeddings()
         self.head.weight = lm.embed_tokens.weight
         name = json.loads((model_dir / "basal.json").read_text())["name"]
-        self.varloop = StreamedVarLoop(self.model, model_dir, name)
+        # Match EagerBackend before Server checks the resolved point against calibration.
+        self.varloop = StreamedVarLoop(self.model, model_dir, name,
+                                      num_passes=kwargs.get("varloop_passes"),
+                                      exit_tau=kwargs.get("varloop_exit_tau"),
+                                      contrast_omega=kwargs.get("varloop_contrast_omega"))
         if self.varloop.u1:
             self.resolved_quant = f"u1a16:{self.varloop.u1['spec']}"
 
@@ -393,6 +402,18 @@ def build_server(args):
     llama = model_type == "llama"
     argv = ["--model", str(md), "--name", meta["name"], "--mode", args.mode, "--device", args.device,
             "--dtype", args.dtype, "--orders", args.orders, "--stall-s", "off"]
+    # Let the 3.0.5 server parser validate tau and omega. Both zero and "off"
+    # are explicit overrides, distinct from an omitted option.
+    varloop = []
+    for flag in ("varloop-passes", "varloop-exit-tau", "varloop-contrast-omega"):
+        value = getattr(args, flag.replace("-", "_"), None)
+        if value is not None:
+            varloop.append(f"--{flag}={value}")
+    if varloop or args.cortex_stream_fp32:
+        if (model_type not in ("gemma4_text", "gemma4_unified_text") or not (md / "varloop.json").is_file()
+                or not meta["name"].startswith("basal-cortex-1.0-") or meta.get("option_isolation") or args.media):
+            raise SystemExit("--varloop-* and --cortex-stream-fp32 require Cortex 1.0 Gemma 4 text inputs without media")
+        argv += varloop
     if args.media:
         argv += ["--media", "on"]
     if args.mode != "eager":
@@ -405,9 +426,6 @@ def build_server(args):
     if edge and not args.cortex_stream_fp32:
         raise SystemExit("upstream eager ignores the Edge U1 cache; use --cortex-stream-fp32 or a CUDA graph mode")
     if args.cortex_stream_fp32:
-        if (model_type not in ("gemma4_text", "gemma4_unified_text") or not (md / "varloop.json").is_file()
-                or not meta["name"].startswith("basal-cortex-1.0-") or meta.get("option_isolation")):
-            raise SystemExit("--cortex-stream-fp32 requires a Cortex 1.0 Gemma 4 text checkpoint")
         # An explicit file makes upstream retain temperatures but reject
         # thresholds certified only for the FP8 engine.
         if edge:
@@ -440,6 +458,9 @@ def main():
     ap.add_argument("--dtype", choices=["float32", "bfloat16"])
     ap.add_argument("--cortex-stream-fp32", action="store_true",
                     help="eager Cortex FP32 on CPU or CUDA, one layer at a time; decode the shipped Edge U1 cache")
+    ap.add_argument("--varloop-passes", type=int, choices=range(1, 5), help="Cortex Core passes")
+    ap.add_argument("--varloop-exit-tau", metavar="TAU", help="Cortex early exit threshold in [0, 1] or off")
+    ap.add_argument("--varloop-contrast-omega", metavar="OMEGA", help="finite nonnegative Cortex LoopCD strength")
     ap.add_argument("--orders", choices=["1", "2"], default="1")
     ap.add_argument("--media", action="store_true", help="enable upstream eager Omni media requests")
     ap.add_argument("--questions", type=Path)

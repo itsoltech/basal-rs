@@ -7,7 +7,7 @@ use basal_core::architecture::GemmaConfig;
 use candle_core::{DType, Tensor};
 use serde::Deserialize;
 
-use super::{metadata, Kv};
+use super::{metadata, Feedback, Kv};
 
 // Upstream defaults for models without a V6/V7 controller.
 const SUFFIX: usize = 192;
@@ -42,44 +42,76 @@ impl Runtime {
             return None;
         }
         let last = core.clone().rfind(|&i| !cfg.layers[i].sliding).unwrap_or(core.end - 1);
-        Some(Workset { last, kv: Vec::with_capacity(core.len()), scores: None })
+        Some(Workset { last, kv: Vec::with_capacity(core.len()), scores: None, first_scores: None })
     }
 }
 
-/// Each core layer starts its second pass with its own first-pass keys and values.
+/// One full K/V pair per core layer. Tokens outside the current selection keep their last updates.
 pub(in crate::gemma) struct Workset {
     last: usize,
     kv: Vec<Kv>,
     scores: Option<Tensor>,
+    first_scores: Option<Tensor>,
 }
 
 impl Workset {
-    pub(in crate::gemma) fn record(&mut self, layer: usize, query: &Tensor, kv: &Kv) -> Result<()> {
-        self.kv.push(kv.clone());
+    pub(in crate::gemma) fn update(
+        &mut self,
+        layer: usize,
+        query: &Tensor,
+        mut kv: Kv,
+        feedback: Option<&Feedback<'_>>,
+    ) -> Result<Kv> {
+        if let Some((s, j)) = feedback.and_then(|f| f.selection) {
+            let old = self.kv.get_mut(j).context("workset layer KV missing")?;
+            kv = Kv { k: s.merge(&old.k, &kv.k)?, v: s.merge(&old.v, &kv.v)?, start: 0 };
+            if !s.reselect {
+                return Ok(kv);
+            }
+            *old = kv.clone();
+        } else {
+            self.kv.push(kv.clone());
+        }
         if layer == self.last {
-            let (_, n, heads, d) = query.dims4()?;
-            let kv_heads = kv.k.dim(2)?;
-            let q = query.narrow(1, n - 1, 1)?.reshape((kv_heads, heads / kv_heads, d))?.to_dtype(DType::F32)?;
+            // The readout is last even in a sparse query. Score it against all keys after the update.
+            let (_, queries, heads, d) = query.dims4()?;
+            let (_, n, kv_heads, _) = kv.k.dims4()?;
+            let q = query.narrow(1, queries - 1, 1)?.reshape((kv_heads, heads / kv_heads, d))?.to_dtype(DType::F32)?;
             let k = kv.k.squeeze(0)?.transpose(0, 1)?.contiguous()?.to_dtype(DType::F32)?;
             let scores = q.matmul(&k.transpose(1, 2)?)?.reshape((heads, n))?;
             self.scores = Some(scores.max(0)?);
         }
-        Ok(())
+        Ok(kv)
     }
 
-    pub(super) fn select(self) -> Result<Selection> {
-        let scores = self.scores.context("workset salience missing")?;
+    pub(super) fn select(&mut self, reselect: bool) -> Result<Selection> {
+        let scores = self.scores.take().context("workset salience missing")?;
+        // Pass 2 ranks raw pass-1 salience. For passes 3 and 4, mix independently pooled
+        // and normalized rows, always keeping pass 1 as the reference.
+        let blended = self.first_scores.is_some();
+        let scores = if let Some(first) = &self.first_scores {
+            ((first * 0.45)? + (normalized_salience(&scores)? * 0.55)?)?
+        } else {
+            if reselect {
+                self.first_scores = Some(normalized_salience(&scores)?);
+            }
+            scores
+        };
         let sal = scores.to_vec1::<f32>()?;
         let n = sal.len();
         ensure!(n > SUFFIX + TOP_K && sal.iter().all(|s| s.is_finite()), "invalid workset salience");
         let suffix = n - SUFFIX;
         let mut positions = (0..suffix as u32).collect::<Vec<_>>();
-        let pooled = |i: u32| {
+        let score = |i: u32| {
             let i = i as usize;
-            sal[i.saturating_sub(1)].max(sal[i]).max(sal[i + 1])
+            if blended {
+                sal[i]
+            } else {
+                sal[i.saturating_sub(1)].max(sal[i]).max(sal[i + 1])
+            }
         };
-        // Three-position max-pool before top-k. Equal scores prefer the lower original token index.
-        positions.select_nth_unstable_by(TOP_K, |&i, &j| pooled(j).total_cmp(&pooled(i)).then(i.cmp(&j)));
+        // Equal scores prefer the lower original token index.
+        positions.select_nth_unstable_by(TOP_K, |&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
         positions.truncate(TOP_K);
         positions.sort_unstable();
         positions.extend(suffix as u32..n as u32);
@@ -91,16 +123,27 @@ impl Workset {
             gather: Tensor::from_slice(&positions, positions.len(), scores.device())?,
             restore: Tensor::from_vec(restore, n, scores.device())?,
             positions,
-            kv: self.kv,
+            reselect,
         })
     }
+}
+
+// v6v7_ext.score_salience_v2 and zscore_rows. Include the mandatory suffix in the
+// three-position max pool and sample standard deviation of this unpadded FP32 row.
+fn normalized_salience(scores: &Tensor) -> Result<Tensor> {
+    let n = scores.dim(0)?;
+    let padded = scores.pad_with_same(0, 1, 1)?;
+    let pooled = padded.narrow(0, 0, n)?.maximum(scores)?.maximum(&padded.narrow(0, 2, n)?)?;
+    let centered = pooled.broadcast_sub(&pooled.mean(0)?)?;
+    let std = (centered.sqr()?.sum_all()? / (n - 1) as f64)?.sqrt()?.maximum(1e-5f32)?;
+    Ok(centered.broadcast_div(&std)?)
 }
 
 pub(super) struct Selection {
     pub(super) positions: Vec<u32>,
     gather: Tensor,
     restore: Tensor,
-    kv: Vec<Kv>,
+    reselect: bool,
 }
 
 impl Selection {
@@ -109,13 +152,8 @@ impl Selection {
     }
 
     // K/V and the core output are [1, tokens, ...]. Replace only selected positions.
-    pub(super) fn merge(&self, first: &Tensor, changed: &Tensor) -> Result<Tensor> {
-        Ok(Tensor::cat(&[first, changed], 1)?.index_select(&self.restore, 1)?)
-    }
-
-    pub(super) fn update_kv(&self, index: usize, kv: Kv) -> Result<Kv> {
-        let old = self.kv.get(index).context("workset layer KV missing")?;
-        Ok(Kv { k: self.merge(&old.k, &kv.k)?, v: self.merge(&old.v, &kv.v)?, start: 0 })
+    pub(super) fn merge(&self, previous: &Tensor, changed: &Tensor) -> Result<Tensor> {
+        Ok(Tensor::cat(&[previous, changed], 1)?.index_select(&self.restore, 1)?)
     }
 }
 

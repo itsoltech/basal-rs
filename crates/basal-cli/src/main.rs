@@ -138,13 +138,6 @@ struct ModelArgs {
     model: String,
 }
 
-impl ModelArgs {
-    /// The model directory (a repository is downloaded into the Hugging Face cache when missing).
-    fn dir(&self) -> Result<PathBuf> {
-        config::model_dir(&config::model_ref(&self.model)?)
-    }
-}
-
 const INFERENCE_MODES: [&str; 3] = ["auto", "accurate", "balanced"];
 
 #[derive(Args, Clone)]
@@ -987,7 +980,14 @@ fn planned_engine_from_manifest(
         .transpose()?;
     let loaded = match &exits {
         Some(exits) => GpuBackend::load_planned_with_exits(dir, &manifest.config, &plan, placement, g.media, exits),
-        None => GpuBackend::load_planned(dir, &manifest.config, &plan, placement, g.media),
+        None => GpuBackend::load_planned_with_varloop(
+            dir,
+            &manifest.config,
+            &plan,
+            placement,
+            g.media,
+            manifest.varloop.as_ref(),
+        ),
     };
     let (mut backend, gemm_classes) = loaded.with_context(|| match &g.layer_split {
         None => format!("loading {}", manifest.name),
@@ -1709,7 +1709,8 @@ fn run() -> Result<()> {
                 } else {
                     (16..=512).step_by(16).chain((640..=max_m).step_by(128)).collect()
                 };
-                let shapes = gemm_artifact::projection_shapes(&ModelManifest::load(&m.dir()?)?)?;
+                let dir = config::model_dir(&config::model_ref(&m.model)?)?;
+                let shapes = gemm_artifact::projection_shapes(&ModelManifest::load(&dir)?)?;
                 let t = basal_gpu::gemm_search(&classes, &shapes, &dtype, invariant, device)?;
                 write_json(&out, &t)?;
             }

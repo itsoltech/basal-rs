@@ -35,7 +35,7 @@ uruchamia się oddzielnie. Wymagają ustawienia `BASAL_PYTHON` i zainstalowania
 | Kalibracja i reguły | Rust stosuje `coverage`, `max_error`, zbiory odpowiedzi, abstencję i reguły decyzji. [Log i dobór próby](REVIEW.md) obsługuje serwer. `calibrate`, `fit-decisions` i `feedback` wykonuje Python. |
 | HTTP i media | Rust udostępnia `/v1/capabilities`, multipart, cache odpowiedzi z TTL i [klasyfikację czatu](CHAT.md). Może też przekazywać czat do osobnego serwera. Zarządzanie procesem vLLM zapewnia `serve-upstream`. |
 | Ponowny odczyt i routing | Rust wykonuje warunkowy drugi odczyt tekstu i obrazów. `basal router` uruchamia w Pythonie kaskady, eskalację, łączenie odpowiedzi i model zapasowy. |
-| Obliczenia i pamięć | Rust udostępnia [FP8 row](FP8.md), [U1 W4A16](U1.md) i [cache stanu Llama](STATE_CACHE.md). Wybór dodatkowych trybów VarLoop, LoopCD, V6/V7, `dual`, `prefix_bidir` i izolacji opcji wymaga zgodnego modelu oraz `serve-upstream`. |
+| Obliczenia i pamięć | Rust udostępnia [VarLoop i podstawowy LoopCD dla Cortex](#sterowanie-varloop), [FP8 row](FP8.md), [U1 W4A16](U1.md) i [cache stanu Llama](STATE_CACHE.md). Kontrolery V6/V7, `dual`, `prefix_bidir` i izolacja opcji wymagają zgodnego modelu oraz `serve-upstream`. |
 | Nawigacja | [MCP w Rust](MCP.md) obsługuje `navigate` i `read_page` przez HTTP i stdio. Budowanie drzewa i czytanie PDF przez `basal navigate` wymaga Pythona. |
 | Trening i narzędzia | Trening LoRA, adaptery, interpolację, eksport GGUF, `selfcheck`, `agree` i `viz` wykonują oryginalne narzędzia Pythona. Natywny czytnik wag Rust nie przyjmuje dystrybucji GGUF, MLX ani ModelOpt FP8. |
 
@@ -90,14 +90,71 @@ kandydatów niż u serwera Python. Zasady pracy w tle opisuje [Batch](BATCHES.md
 
 ## Cortex i pamięć
 
-Cortex używa ustawień adaptacyjnych checkpointu. Bramka po pierwszym przejściu
-rdzenia może zakończyć pętlę wcześniej. Drugi przebieg stosuje wyuczone sprzężenie
-zwrotne i adaptery LoRA. Expert i Expert Edge dodatkowo wybierają ekspertów
-dla poszczególnych tokenów. Ultra Compact obsługuje WorkSet v2 od 384 tokenów,
-próg pewności 0,95 i kontrast po końcowych warstwach 0,10. W Rust próg długości
-dotyczy jednego promptu. Graf upstreamu bierze maksimum paczki, więc w paczce
-z wierszami po obu stronach progu wynik krótszego wiersza może się różnić.
+### Sterowanie VarLoop
 
+Domyślnie siedem modeli Cortex 1.0 dopuszcza dwa przebiegi rdzenia z progiem
+wczesnego wyjścia z `varloop.json`. Aby zachować dotychczasowe ustawienia, pomiń
+wszystkie trzy opcje. Zmiana liczby przebiegów, progu lub siły kontrastu może
+zmienić decyzję modelu.
+
+```sh
+basal serve --model cortex-1.0-max --varloop-passes 1
+basal serve --model cortex-1.0-max --varloop-passes 3 --varloop-exit-tau off --varloop-contrast-omega 0.1
+```
+
+W drugim przykładzie Max wykonuje trzy przebiegi rdzenia. Ten sam wybór w YAML
+dotyczy tylko wskazanego modelu. Flagi CLI nadpisują odpowiednie opcje wszystkich
+modeli serwera. W konfiguracji mieszanej ustawiaj je wyłącznie przy modelach Cortex.
+
+```yaml
+models:
+  - path: ./models/basal-cortex-1.0-max
+    varloop_passes: 3
+    varloop_exit_tau: "off"
+    varloop_contrast_omega: 0.1
+```
+
+- `--varloop-passes` przyjmuje od 1 do 4, do wartości `max_passes` w checkpoincie.
+  Przy jednym przebiegu (P1) silnik pomija sondę, WorkSet i kontrast. Nie ładuje
+  na GPU wag sprzężenia zwrotnego ani adapterów LoRA. Od P2 każdy przebieg
+  używa własnego osadzenia, wyników poprzedniego przebiegu i tych samych adapterów.
+- `--varloop-exit-tau` przyjmuje próg od 0 do 1 włącznie albo `off`.
+  Sonda ocenia wynik tylko po P1. Osiągnięcie progu wystarcza do wyjścia,
+  również przy równości. Wartość `off` wyłącza sondę. W Ultra Compact nadal
+  działa osobny próg pewności odpowiedzi P1 równy 0,95.
+- `--varloop-contrast-omega` przyjmuje skończoną liczbę nieujemną. Domyślne
+  zero wyłącza LoopCD. Po pogłębieniu dodatnia wartość wzmacnia różnicę między
+  końcowym stanem rdzenia a P1 przed warstwami końcowymi. Przy aktywnej sondzie
+  silnik mnoży tę wartość przez `1 − p_gate`. Przy `off` stosuje ją bez skalowania.
+
+Ultra Compact przy co najmniej 384 tokenach używa WorkSet v2. Aktualizuje
+192 ostatnie pozycje i 128 wybranych z wcześniejszej części promptu. Przed P3
+i P4 ponawia wybór na podstawie ocen z P1 i poprzedniego przebiegu. Pozostałe
+pozycje zachowują ostatni stan i KV. Po warstwach końcowych model stosuje
+osobny kontrast 0,10. Rust sprawdza długość każdego promptu osobno. Graf Pythona
+używa maksimum w paczce, więc przy długościach 383 i 384 wynik krótszego
+promptu może się różnić.
+
+### Kalibracja i porównanie
+
+`/v1/models` zwraca `varloop_passes`, `varloop_exit_tau`, `varloop_contrast_omega`
+i `varloop_options`. Ustawienia wchodzą do sygnatury reguł. Przy P1 pominięty
+próg ma wartość `null`. Jawny próg i dodatnia siła kontrastu pozostają w metadanych
+także przy P1. Po zmianie ustawień Rust odrzuca progi ze starszej kalibracji
+bez informacji o VarLoop. Przy niezgodności zachowuje temperatury, a z opcją
+`--strict-calibration` odmawia załadowania niedopasowanej kalibracji.
+
+Do porównania użyj tych samych trzech opcji w
+[`export_reference_v3.py`](../tools/reference/export_reference_v3.py) i `basal export`.
+Porównaj decyzje i wartości liczbowe przez [`basal compare`](BENCHMARKS.md).
+Zgodność tokenów z `basal check-prompts` potwierdza przygotowanie wejść.
+Nowe ustawienia przebiegów i kontrastu wymagają osobnego pomiaru na pełnych wagach.
+Kontrolery V6/V7, `--varloop-auto off` i warianty LoopCD sterowane przez
+`VARLOOP_CD_*` pozostają dostępne przez [`serve-upstream`](TOOLS.md#cortex-i-loopcd).
+
+### Wagi i pamięć
+
+Expert i Expert Edge wybierają ekspertów dla poszczególnych tokenów.
 Edge wymaga dostarczonego cache `u1_a16_cache_*.safetensors` oraz metadanych
 `u1a16_gauge_meta.json`. Czytnik kontroluje układ i opublikowany identyfikator
 cache. Nie regeneruje cache ani nie wylicza ponownie identyfikatora ze zmienionych

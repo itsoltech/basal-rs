@@ -241,6 +241,7 @@ impl PoolTelemetry {
 
 pub(crate) fn run(model: &ModelArgs, gpu_options: &GpuArgs, options: &Options) -> Result<()> {
     options.validate()?;
+    gpu_options.model_options.validate()?;
     // an unsupported weight format or layer split fails before any GPU check or download
     let quantization = gpu_options.quantization(&model.model)?;
     gpu_options.check_layer_split(&model.model)?;
@@ -294,15 +295,11 @@ pub(crate) fn run(model: &ModelArgs, gpu_options: &GpuArgs, options: &Options) -
 fn model_files(model: &ModelArgs, g: &GpuArgs, report: &mut Value) -> Result<(PathBuf, u64, ModelManifest)> {
     let mut configured = crate::config::model_ref(&model.model)?;
     configured.model_options = g.model_options.clone();
-    let dir = if g.model_options.thinking_enabled()? || g.model_options.exits_enabled() {
-        crate::config::model_dir(&configured)?
-    } else {
-        model.dir()?
-    };
+    let dir = crate::config::model_dir(&configured)?;
     g.state_store.check_location(&dir)?;
     let checkpoint_bytes = basal_core::checkpoint::bytes(&dir).context("checkpoint size")?;
     report["model"]["checkpoint_bytes"] = json!(checkpoint_bytes);
-    let source = crate::config::model_ref(&model.model)?.source_name();
+    let source = configured.source_name();
     let manifest = g.model_options.load_manifest(&dir, g.orders.as_deref(), &source)?;
     Ok((dir, checkpoint_bytes, manifest))
 }

@@ -172,6 +172,10 @@ fn rounded(value: f64, dtype: DType) -> f64 {
 }
 
 impl GemmaBackend {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Gemma placement, precision and the validated Cortex operating point"
+    )]
     pub fn load(
         dir: &std::path::Path,
         cfg: &GemmaConfig,
@@ -180,6 +184,7 @@ impl GemmaBackend {
         device: usize,
         media: bool,
         host_layers: usize,
+        point: Option<&basal_core::calibration::VarLoopPoint>,
     ) -> Result<Self> {
         cfg.validate()?;
         ensure!(cfg!(feature = "cuda"), "Gemma 4 currently requires the CUDA backend");
@@ -194,6 +199,7 @@ impl GemmaBackend {
             device,
             media,
             host_layers,
+            point,
             0..cfg.layers.len(),
             Lineage::default(),
         )
@@ -209,6 +215,7 @@ impl GemmaBackend {
         device: usize,
         media: bool,
         host_layers: usize,
+        point: Option<&basal_core::calibration::VarLoopPoint>,
         range: Range<usize>,
         lineage: Lineage,
     ) -> Result<Self> {
@@ -223,7 +230,7 @@ impl GemmaBackend {
         #[cfg(feature = "cuda")]
         let fp8_layers = fp8::layers(cfg, &dev, two_way.is_some(), precision, host_layers, packed.as_ref())?;
         let varloop = if cfg.text_only {
-            Some(varloop::VarLoop::load(dir, cfg, precision.compute(), &dev)?)
+            Some(varloop::VarLoop::load(dir, cfg, precision.compute(), &dev, point)?)
         } else {
             ensure!(
                 !dir.join("varloop.json").try_exists()? && cfg.moe.is_none() && packed.is_none(),
@@ -539,6 +546,7 @@ impl GemmaBackend {
                 stage.device,
                 media && range.start == 0,
                 0,
+                None,
                 range,
                 lineage.clone(),
             )?);
@@ -784,7 +792,7 @@ impl GemmaBackend {
         anyhow::bail!("Gemma GEMM tables require CUDA half precision ({name})")
     }
 
-    // Rotations within a step share offset and dtype. A compact second pass has one shorter set of positions.
+    // Rotations within a step share offset and dtype. Sparse tables are scoped to one workset pass in layers().
     fn rotate(
         &self,
         x: &Tensor,
@@ -1216,13 +1224,18 @@ impl GemmaBackend {
         let mut run = |i: usize,
                        mut x: Tensor,
                        feedback: Option<&varloop::Feedback<'_>>,
-                       capture: Option<&mut varloop::Workset>|
+                       workset: Option<&mut varloop::Workset>|
          -> Result<Tensor> {
             let c = &self.cfg.layers[self.range.start + i];
             let l = &self.weights.get().layers[i];
             let (batch, n, _) = x.dims3()?;
             let adapters = feedback.map(|f| f.adapters());
             let positions = feedback.and_then(|f| f.positions());
+            if feedback.is_some_and(varloop::Feedback::starts_workset) {
+                // Reselection changes positions without changing the sparse length. The full prompt is
+                // strictly longer, so its tables survive for the coda and no old sparse tables accumulate.
+                rotations.retain(|r: &Rotary| r.cos.dims()[1] != n);
+            }
             let normalize = |v| self.decoder_norm(v, Some(&l.input_norm), self.cfg.rms_eps);
             let [q, k, v] = match feedback {
                 Some(f) => {
@@ -1277,11 +1290,8 @@ impl GemmaBackend {
                     None => Kv { k: key, v: value, start: offset },
                 }
             };
-            if let Some(workset) = capture {
-                workset.record(i, &query, &kv)?;
-            }
-            let kv = match feedback {
-                Some(f) => f.update_kv(kv)?,
+            let kv = match workset {
+                Some(w) => w.update(i, &query, kv, feedback)?,
                 None => kv,
             };
             let mask = AttentionMask { positions, ..mask };

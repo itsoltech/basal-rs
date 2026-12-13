@@ -594,6 +594,26 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             (None, Some(repo)) => config::cached_snapshot(repo, m.revision.as_deref()),
             _ => None,
         };
+        let settings = m.model_options.varloop();
+        if settings != basal_core::calibration::VarLoopSettings::default() {
+            // The Hub can return a partial snapshot. A user-supplied local path must already be complete.
+            let cached =
+                snapshot.as_deref().filter(|d| d.join("basal.json").is_file() && d.join("varloop.json").is_file());
+            if let Some(dir) = m.path.as_deref().or(cached) {
+                if let Err(e) = settings.check_checkpoint(dir) {
+                    r.fail(
+                        "models",
+                        format!("{}: {e:#}", config::describe(m)),
+                        "use a supported Cortex checkpoint and check varloop_passes against varloop.json",
+                    );
+                }
+            } else {
+                r.info(
+                    "models",
+                    format!("{}: VarLoop metadata unavailable, checked at load time", config::describe(m)),
+                );
+            }
+        }
         if let Some(routing) = &c.routing {
             if let Some(name) = routing_model(r, routing, m, snapshot.as_deref()) {
                 manifest_names.push(name);
