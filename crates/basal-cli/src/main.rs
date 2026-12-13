@@ -980,14 +980,9 @@ fn planned_engine_from_manifest(
         .transpose()?;
     let loaded = match &exits {
         Some(exits) => GpuBackend::load_planned_with_exits(dir, &manifest.config, &plan, placement, g.media, exits),
-        None => GpuBackend::load_planned_with_varloop(
-            dir,
-            &manifest.config,
-            &plan,
-            placement,
-            g.media,
-            manifest.varloop.as_ref(),
-        ),
+        None => {
+            GpuBackend::load_planned_with_varloop(dir, &manifest.config, &plan, placement, g.media, manifest.varloop())
+        }
     };
     let (mut backend, gemm_classes) = loaded.with_context(|| match &g.layer_split {
         None => format!("loading {}", manifest.name),

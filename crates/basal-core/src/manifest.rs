@@ -100,7 +100,7 @@ pub struct ModelManifest {
     pub prompt_format: PromptFormat,
     pub layout: PromptLayout,
     pub calibration_provenance: CalibrationProvenance,
-    pub varloop: Option<VarLoopPoint>,
+    varloop: Option<VarLoopPoint>,
     /// Identity of the resolved numerical plan, set by the application when loading a backend.
     pub execution_plan_sha256: Option<String>,
     pub orders: OptionOrders,
@@ -145,7 +145,8 @@ pub(crate) fn read_json(path: &Path) -> Result<Value> {
 pub(crate) fn read_varloop_json(path: &Path) -> Result<Value> {
     let len = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?.len();
     ensure!(len <= 1 << 20, "{} exceeds 1 MiB", path.display());
-    read_distinct(&std::fs::read(path)?).with_context(|| format!("parsing {}", path.display()))
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    read_distinct(&bytes).with_context(|| format!("parsing {}", path.display()))
 }
 
 /// serde_json::Value overwrites repeated object keys. Check them before interpreting calibration and rules
@@ -296,7 +297,7 @@ impl ModelManifest {
     }
 
     /// Resolve Cortex execution settings and calibration together. Pass the resulting
-    /// `manifest.varloop` to the backend loading the same checkpoint.
+    /// [operating point](Self::varloop) to the backend loading the same checkpoint.
     pub fn load_with_varloop(dir: &Path, options: ModelLoadOptions<'_>, settings: VarLoopSettings) -> Result<Self> {
         Self::load_readout(dir, options, false, settings)
     }
@@ -574,6 +575,23 @@ impl ModelManifest {
             calibration_unvalidated,
             calibration_prompt,
         })
+    }
+
+    /// The operating point used to validate calibration. Reload the manifest to change it.
+    pub fn varloop(&self) -> Option<&VarLoopPoint> {
+        self.varloop.as_ref()
+    }
+
+    /// The same fields bind decision rules and describe the model in `/v1/models`.
+    pub fn varloop_signature(&self) -> [(&'static str, Value); 4] {
+        let point = self.varloop();
+        let omega = point.map(|p| p.contrast_omega).filter(|&w| w > 0.0);
+        [
+            ("varloop_passes", point.map(|p| p.passes).into()),
+            ("varloop_exit_tau", point.and_then(|p| p.exit_tau).into()),
+            ("varloop_contrast_omega", omega.into()),
+            ("varloop_options", point.map(|p| p.options.clone()).unwrap_or_default()),
+        ]
     }
 
     /// Compare the projection mode used to validate thresholds with the backend's effective mode.

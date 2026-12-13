@@ -174,8 +174,16 @@ bez informacji o VarLoop. Przy niezgodności zachowuje temperatury, a z opcją
 Model z kontrolerem wymaga do użycia progów zgodnego `fitted_on.model_content`
 oraz oznaczenia `v6` lub `v7` w `fitted_on.varloop_options.basal_rs.controller`.
 
+W kodzie korzystającym z `basal-core` użyj `manifest.varloop()` zamiast
+bezpośredniego odczytu pola `manifest.varloop`. Aby zmienić ustawienia,
+wczytaj manifest ponownie przez `ModelManifest::load_with_varloop`.
+`load_decision_rules` sprawdza wszystkie cztery pola VarLoop względem manifestu,
+również gdy plik reguł i przekazana sygnatura są ze sobą zgodne.
+
 Do porównania użyj tych samych trzech opcji w
-[`export_reference_v3.py`](../tools/reference/export_reference_v3.py) i `basal export`.
+[`export_reference_v3.py`](../tools/reference/export_reference_v3.py) i `basal export --upstream`.
+Flaga `--upstream` wybiera parser żądań Pythona. Domyślny eksport i
+`basal check-prompts` używają dialektu TypeSafe.
 Porównaj decyzje i wartości liczbowe przez [`basal compare`](BENCHMARKS.md).
 Zgodność tokenów z `basal check-prompts` potwierdza przygotowanie wejść.
 Nowe ustawienia przebiegów i kontrastu wymagają osobnego pomiaru na pełnych wagach.

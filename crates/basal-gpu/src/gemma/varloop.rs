@@ -64,12 +64,12 @@ struct Sidecar<'a> {
 
 impl<'a> Sidecar<'a> {
     fn open(dir: &Path, file: &'static str, device: &'a Device, count: usize) -> Result<Self> {
-        let sidecar = Self::open_controller(dir, file, device)?;
+        let sidecar = Self::map(dir, file, device)?;
         ensure!(sidecar.tensors.tensors().len() == count, "{file}: expected {count} tensors");
         Ok(sidecar)
     }
 
-    fn open_controller(dir: &Path, file: &'static str, device: &'a Device) -> Result<Self> {
+    fn map(dir: &Path, file: &'static str, device: &'a Device) -> Result<Self> {
         // SAFETY: like the decoder shards these files remain immutable while mapped. The mapping is owned
         // locally during synchronous loading and no borrowed views escape into the model or its forks.
         let tensors = unsafe { MmapedSafetensors::new(dir.join(file)) }.with_context(|| format!("mapping {file}"))?;

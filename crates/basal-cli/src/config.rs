@@ -29,6 +29,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
+use basal_core::calibration::VarLoopController;
 use basal_core::ModelManifest;
 use basal_gpu::{Kernels, LayerSplit, Precision, Quantization};
 use serde::Deserialize;
@@ -640,8 +641,8 @@ const MODEL_FILES: &[&str] = &[
     "model.safetensors.index.json",
     "model-*.safetensors",
     // The presence of a controller changes VarLoop. Never filter it out and silently run without it.
-    "v6_controller.safetensors",
-    "v7_controller.safetensors",
+    VarLoopController::V6.file(),
+    VarLoopController::V7.file(),
     "processor_config.json",
     "preprocessor_config.json",
     "audio_preprocessor_config.json",

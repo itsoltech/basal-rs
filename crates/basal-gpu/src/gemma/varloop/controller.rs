@@ -22,7 +22,8 @@ pub(in crate::gemma) enum Projection {
     Down,
 }
 
-pub(in crate::gemma) struct Controller {
+/// VarLoop invokes the controller only for recurrent passes (zero-based indices 1..=3).
+pub(super) struct Controller {
     eps: f64,
     phi: Tensor,
     tau_anchor: Tensor,
@@ -106,7 +107,7 @@ impl Controller {
         ensure!(!core.is_empty() && core.end < cfg.layers.len(), "invalid controller core range");
         ensure!(eps.is_finite() && eps > 0.0, "invalid controller RMS epsilon");
         let v7 = matches!(kind, VarLoopController::V7);
-        let file = Sidecar::open_controller(dir, kind.file(), dev)?;
+        let file = Sidecar::map(dir, kind.file(), dev)?;
         let h = cfg.hidden;
         let tau_anchor = file.fp32("tau_anchor", &[4, h])?;
         let skip = Skip::load(&file, h)?;
@@ -195,14 +196,11 @@ impl Controller {
     }
 
     pub(super) fn mod_anchor(&self, x: &Tensor, pass: usize) -> Result<Tensor> {
-        if pass == 0 {
-            return Ok(x.clone());
-        }
         let shift = self.phi(pass)?.matmul(&self.tau_anchor)?.to_dtype(x.dtype())?;
         Ok(x.broadcast_add(&shift)?)
     }
 
-    pub(in crate::gemma) fn apply(
+    pub(super) fn apply(
         &self,
         layer: usize,
         projection: Projection,
@@ -210,9 +208,6 @@ impl Controller {
         x: &Tensor,
         mut y: Tensor,
     ) -> Result<Tensor> {
-        if pass == 0 {
-            return Ok(y);
-        }
         let Some(overlay) = self.overlays.get(&(layer, projection)) else { return Ok(y) };
         // CodaEntry starts at P2, DeepCore at P3. Round each update separately before adding MoLE.
         let lora = overlay.lora.as_ref().filter(|_| layer >= self.coda_start || pass >= 2);
@@ -235,9 +230,6 @@ impl Controller {
     }
 
     pub(super) fn format_for_coda(&self, mut x: Tensor, history: Vec<Tensor>, pass: usize) -> Result<Tensor> {
-        if pass == 0 {
-            return Ok(x);
-        }
         if let Some(w) = &self.wrapup {
             let f = x.to_dtype(DType::F32)?;
             let input = norm(&f, Some(&w.norm), self.eps)?;

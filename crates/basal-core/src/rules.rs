@@ -114,6 +114,9 @@ fn check_backend(manifest: &ModelManifest, served: &Value) -> Result<()> {
         ensure!(served[key].is_null() || digest(&served[key], 16), "{key} needs a content digest");
     }
     ensure!(served["dual_reading"].is_null(), "dual reading is not available on this runtime");
+    for (field, expected) in manifest.varloop_signature() {
+        ensure!(dumps_sorted(&served[field]) == dumps_sorted(&expected), "{field} differs from the loaded model");
+    }
     ensure!(
         served["layout"] == manifest.layout.as_str()
             || (served["layout"].is_null() && manifest.layout == crate::prompt::PromptLayout::Canonical),

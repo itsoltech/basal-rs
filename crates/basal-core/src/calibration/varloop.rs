@@ -15,7 +15,7 @@ pub enum VarLoopController {
 }
 
 impl VarLoopController {
-    pub fn file(self) -> &'static str {
+    pub const fn file(self) -> &'static str {
         match self {
             Self::V6 => "v6_controller.safetensors",
             Self::V7 => "v7_controller.safetensors",

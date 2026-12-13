@@ -167,15 +167,14 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
         entry["quant"] = json!({"weights":entry["quant"],"fp8":config["gemma_fp8"],"u1_gemm":config["u1_gemm"]});
     }
     if config["varloop"].is_object() {
-        let point = manifest.varloop.as_ref().context("missing VarLoop operating point")?;
+        ensure!(manifest.varloop().is_some(), "missing VarLoop operating point");
         ensure!(
             manifest.matches_projection_mode(&config),
             "VarLoop projection mode or U1 host MLP layers differ from the loaded backend"
         );
-        entry["varloop_passes"] = point.passes.into();
-        entry["varloop_exit_tau"] = point.exit_tau.into();
-        entry["varloop_contrast_omega"] = (point.contrast_omega > 0.0).then_some(point.contrast_omega).into();
-        entry["varloop_options"] = point.options.clone();
+        for (field, value) in manifest.varloop_signature() {
+            entry[field] = value;
+        }
     }
     if config["gemma_fp8"] == "row" {
         entry["fp8_scaling"] = "row".into();

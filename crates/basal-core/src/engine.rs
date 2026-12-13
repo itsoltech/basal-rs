@@ -363,7 +363,7 @@ impl<B: Backend> Engine<B> {
         // A library caller can load a generic manifest before choosing a CUDA implementation.
         if manifest.two_way.is_some() {
             let execution = backend.describe();
-            if let Some(point) = &manifest.varloop {
+            if let Some(point) = manifest.varloop() {
                 // Prompt-only commands have no model backend and cannot execute inference.
                 ensure!(
                     execution["backend"] == "none" || point.matches_execution(&execution["varloop"]),
