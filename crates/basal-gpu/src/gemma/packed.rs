@@ -1,19 +1,22 @@
 //! Cortex U1 A16 v1. Gauge changes are already folded into the checkpoint, including
 //! its ordinary BF16 weights. Apply Had.16.3 to weights or, for fused GEMM, to activations.
 
+use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read};
+use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 use basal_core::architecture::GemmaConfig;
+use basal_core::manifest::U1Gauge;
 use candle_core::{DType, Device, Tensor};
 use safetensors::{tensor::Metadata, Dtype};
-use serde::Deserialize;
 
 #[cfg(feature = "cuda")]
 mod cuda;
+#[cfg(feature = "cuda")]
+pub(super) use cuda::ROTATION;
 
 /// Scratch for one immutable input on the current lane. Only the active format allocates a buffer.
 #[derive(Default)]
@@ -77,23 +80,29 @@ impl Matrix {
     }
 }
 
-#[derive(Deserialize)]
-struct Gauge {
-    name: String,
-    spec: String,
-    u1_layers: Vec<usize>,
-    #[serde(default)]
-    physical_compact: bool,
-    compact_format: Option<String>,
-    #[serde(default)]
-    u1_embed: bool,
-    embed_scale: Option<f64>,
-    #[serde(default)]
-    rowfp8_layers: Vec<usize>,
+/// The input and the tied code head share unscaled rows. Gemma scales only the input.
+pub(super) enum Embedding {
+    Dense(Tensor),
+    #[cfg(feature = "cuda")]
+    U1 {
+        codes: Tensor,
+        scales: Tensor,
+    },
+}
+
+impl Embedding {
+    /// `read_prompt` and `read_batch` validate every token and code ID before upload.
+    pub(super) fn rows(&self, ids: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(weight) => Ok(weight.index_select(ids, 0)?),
+            #[cfg(feature = "cuda")]
+            Self::U1 { codes, scales } => cuda::embedding_rows(codes, scales, ids),
+        }
+    }
 }
 
 pub(super) struct PackedWeights {
-    gauge: Gauge,
+    gauge: U1Gauge,
     shards: Vec<Shard>,
     #[cfg(feature = "cuda")]
     fused: Option<cuda::Fused>,
@@ -122,27 +131,23 @@ impl Shard {
         Ok(Self { file, base, header })
     }
 
-    fn edge(dir: &Path, gauge: &Gauge) -> Result<Self> {
+    fn edge(dir: &Path, gauge: &U1Gauge) -> Result<Self> {
         // Pin the cache identifiers shipped with Cortex 1.0. These identify supported
         // packs without authenticating the bytes of a locally modified checkpoint.
-        let fingerprint = match gauge.name.as_str() {
+        let fingerprint = match gauge.name() {
             "basal-cortex-1.0-edge" => "a80ac7b61bc14edf5290979d",
             "basal-cortex-1.0-expert-edge" => "c44055cd5ad25824dbb89600",
             "basal-cortex-1.0-ultra-edge" => "d5554e0b0fafbd893a554734",
             name => bail!("unsupported U1 Edge cache for {name}"),
         };
-        let spec = if gauge.u1_layers == [1, 2, 3, 4, 6, 7, 8, 9, 10, 37, 38, 39, 40, 42, 43, 44, 45] {
-            "outer17".to_owned()
-        } else {
-            gauge.u1_layers.iter().map(usize::to_string).collect::<Vec<_>>().join(",")
-        };
-        ensure!(spec == gauge.spec && !gauge.u1_embed, "inconsistent U1 Edge layer or embedding specification");
+        // U1Gauge validates this path component against the canonical list of layers.
+        let spec = gauge.spec();
         let cache = Self::open(&dir.join(format!("u1_a16_cache_{spec}_emb0.safetensors")))?;
         let meta = cache.header.metadata().as_ref().context("missing U1 cache metadata")?;
         for (key, value) in
-            [("packer_version", "v1"), ("spec", spec.as_str()), ("pack_emb", "0"), ("weight_fingerprint", fingerprint)]
+            [("packer_version", "v1"), ("spec", spec), ("pack_emb", "0"), ("weight_fingerprint", fingerprint)]
         {
-            ensure!(meta.get(key).map(String::as_str) == Some(value), "unexpected U1 cache {key} for {}", gauge.name);
+            ensure!(meta.get(key).map(String::as_str) == Some(value), "unexpected U1 cache {key} for {}", gauge.name());
         }
         Ok(cache)
     }
@@ -157,64 +162,107 @@ enum Part {
 impl PackedWeights {
     #[cfg(feature = "cuda")]
     pub(super) fn physical_compact(&self) -> bool {
-        self.gauge.physical_compact
+        self.gauge.physical_compact()
+    }
+
+    pub(super) fn packed_experts(&self) -> bool {
+        self.gauge.packed_experts()
+    }
+
+    pub(super) fn chunk_long(&self) -> bool {
+        self.gauge.chunk_long()
     }
 
     /// U1 reserves every decoder projection in the layer before dense FP8 selection.
     #[cfg(feature = "cuda")]
     pub(super) fn is_u1_layer(&self, layer: usize) -> bool {
-        self.gauge.u1_layers.contains(&layer)
+        self.gauge.u1_layers().contains(&layer)
     }
 
     pub(super) fn open(dir: &Path, cfg: &GemmaConfig) -> Result<Option<Self>> {
-        let path = dir.join("u1a16_gauge_meta.json");
-        let file = match File::open(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            result => result.with_context(|| format!("opening {}", path.display()))?,
-        };
-        ensure!(file.metadata()?.len() <= 1 << 20, "U1 gauge metadata exceeds 1 MiB");
-        let gauge: Gauge = serde_json::from_reader(BufReader::new(file)).context("invalid u1a16_gauge_meta.json")?;
-        ensure!(
-            !gauge.u1_layers.is_empty()
-                && gauge.u1_layers.windows(2).all(|p| p[0] < p[1])
-                && gauge.u1_layers.iter().all(|&i| i < cfg.layers.len()),
-            "expected unique, increasing U1 layers within Gemma's layer range"
-        );
-        ensure!(gauge.rowfp8_layers.is_empty(), "U1 with RowFP8 layers is unsupported");
-        let shards = if gauge.physical_compact {
-            ensure!(gauge.compact_format.as_deref() == Some("basal_u1a16_compact_v1"), "unsupported U1 compact format");
-            ensure!(
-                gauge.embed_scale.is_none_or(|scale| scale as f32 == (cfg.hidden as f64).sqrt() as f32),
-                "U1 embedding scale differs from Gemma's sqrt(hidden)"
-            );
+        let Some(gauge) = U1Gauge::load(dir, cfg)? else { return Ok(None) };
+        let shards = if gauge.physical_compact() {
             basal_core::checkpoint::files(dir)?.iter().map(|p| Shard::open(p)).collect::<Result<_>>()?
         } else {
-            ensure!(gauge.compact_format.is_none(), "compact_format requires physical_compact");
             vec![Shard::edge(dir, &gauge)?]
         };
-        Ok(Some(Self {
+        let weights = Self {
             #[cfg(feature = "cuda")]
             fused: match std::env::var_os("BASAL_U1_GEMM") {
-                None => None,
+                None => gauge.chunk_long().then_some(cuda::Fused::Compact),
                 Some(mode) if mode == "fused" => {
-                    Some(if gauge.physical_compact { cuda::Fused::Compact } else { cuda::Fused::Edge })
+                    Some(if gauge.physical_compact() { cuda::Fused::Compact } else { cuda::Fused::Edge })
                 }
                 Some(_) => bail!("BASAL_U1_GEMM accepts only 'fused' or must be unset"),
             },
             gauge,
             shards,
-        }))
+        };
+        if weights.gauge.physical_compact() {
+            weights.check_compact_keys(cfg)?;
+        }
+        Ok(Some(weights))
+    }
+
+    /// Reject missing pairs, undeclared packed tensors and dense copies of packed
+    /// weights before uploading the checkpoint. Each read also checks dtype and shape.
+    fn check_compact_keys(&self, cfg: &GemmaConfig) -> Result<()> {
+        let mut expected = BTreeSet::new();
+        let mut require = |module: &str| {
+            expected.insert(format!("{module}.qweight"));
+            expected.insert(format!("{module}.scales"));
+        };
+        if self.gauge.u1_embed() {
+            require("model.embed_tokens");
+        }
+        for &i in self.gauge.u1_layers() {
+            let layer = &cfg.layers[i];
+            for name in ["self_attn.q_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"] {
+                require(&format!("model.layers.{i}.{name}"));
+            }
+            if !layer.shared_kv {
+                require(&format!("model.layers.{i}.self_attn.k_proj"));
+                if !layer.key_equals_value {
+                    require(&format!("model.layers.{i}.self_attn.v_proj"));
+                }
+            }
+        }
+        if self.packed_experts() {
+            for i in 0..cfg.layers.len() {
+                require(&format!("model.layers.{i}.experts.gate_up_proj"));
+                require(&format!("model.layers.{i}.experts.down_proj"));
+            }
+        }
+        for shard in &self.shards {
+            for key in shard.header.offset_keys() {
+                if key.ends_with(".qweight")
+                    || key.ends_with(".scales")
+                    || key.ends_with(".row_scale")
+                    || key.contains(".experts.")
+                {
+                    ensure!(expected.remove(&key), "unexpected or duplicate U1 tensor {key}");
+                } else {
+                    ensure!(
+                        self.keys(&key).is_none() && !(self.gauge.u1_embed() && key == "lm_head.weight"),
+                        "unexpected dense copy of U1 tensor {key}"
+                    );
+                }
+            }
+        }
+        if let Some(key) = expected.first() {
+            bail!("missing U1 tensor {key}");
+        }
+        Ok(())
     }
 
     fn keys(&self, name: &str) -> Option<(String, String, Part)> {
         let module = name.strip_suffix(".weight")?;
-        if module == "model.embed_tokens" && self.gauge.u1_embed {
-            // The input path applies sqrt(hidden). The tied code head needs these rows unscaled.
+        if module == "model.embed_tokens" && self.gauge.u1_embed() {
             return Some((format!("{module}.qweight"), format!("{module}.scales"), Part::Whole));
         }
         let (layer, projection) = module.strip_prefix("model.layers.")?.split_once('.')?;
         let layer: usize = layer.parse().ok()?;
-        if !self.gauge.u1_layers.contains(&layer) {
+        if !self.gauge.u1_layers().contains(&layer) {
             return None;
         }
         let (key, part) = match projection {
@@ -227,14 +275,14 @@ impl PackedWeights {
             "mlp.up_proj" => ("gu", Part::Up),
             _ => return None,
         };
-        if self.gauge.physical_compact {
-            Some((format!("{module}.qweight"), format!("{module}.scales"), Part::Whole))
+        if self.gauge.physical_compact() {
+            Some((format!("{module}.qweight"), format!("{module}.scales"), part))
         } else {
             Some((format!("L{layer}.{key}.q"), format!("L{layer}.{key}.s"), part))
         }
     }
 
-    fn section(&self, key: &str, dtype: Dtype, shape: [usize; 2]) -> Result<(&File, u64)> {
+    fn section<const N: usize>(&self, key: &str, dtype: Dtype, shape: [usize; N]) -> Result<(&File, u64)> {
         let mut found = self.shards.iter().filter_map(|s| s.header.info(key).map(|t| (s, t)));
         let (shard, tensor) = found.next().with_context(|| format!("missing U1 tensor {key}"))?;
         ensure!(found.next().is_none(), "duplicate U1 tensor {key}");
@@ -247,13 +295,54 @@ impl PackedWeights {
         Ok((&shard.file, shard.base + tensor.data_offsets.0 as u64))
     }
 
-    pub(super) fn load(&self, name: &str, shape: &[usize], dtype: DType, dev: &Device) -> Result<Option<Tensor>> {
-        self.projection(name, shape, dtype, dev)?.map(|matrix| matrix.materialize()).transpose()
+    pub(super) fn load(&self, name: &str, shape: &[usize], dtype: DType, dev: &Device) -> Result<Option<Embedding>> {
+        ensure!(!self.chunk_long() || dev.is_cuda(), "packed Compact embedding requires CUDA");
+        let Some(matrix) = self.projection(name, shape, dtype, dev)? else { return Ok(None) };
+        #[cfg(feature = "cuda")]
+        if self.chunk_long() {
+            let Matrix::U1 { shape: (rows, cols), weights, .. } = matrix else {
+                bail!("expected a packed Compact embedding");
+            };
+            let (codes, scales) = weights.into_tensors();
+            return Ok(Some(Embedding::U1 {
+                codes: codes.reshape((rows, cols / 2))?,
+                scales: scales.reshape((rows, cols / 32))?,
+            }));
+        }
+        Ok(Some(Embedding::Dense(matrix.materialize()?)))
+    }
+
+    /// Both expert stacks are packed even in layers whose shared projections stay in BF16.
+    #[cfg(feature = "cuda")]
+    pub(super) fn expert_stack(
+        &self,
+        layer: usize,
+        projection: &str,
+        shape: [usize; 3],
+        device: &Device,
+    ) -> Result<(Tensor, Tensor)> {
+        ensure!(self.packed_experts(), "U1 checkpoint has no packed experts");
+        ensure!(matches!(projection, "gate_up_proj" | "down_proj"), "unknown U1 expert projection {projection}");
+        let device = device.as_cuda_device()?;
+        let [e, n, k] = shape;
+        let len = e.checked_mul(n).and_then(|v| v.checked_mul(k)).context("U1 expert element count overflow")?;
+        ensure!(
+            len > 0 && len <= u32::MAX as usize && n.is_multiple_of(64) && k.is_multiple_of(64),
+            "invalid U1 expert stack {shape:?}"
+        );
+        let name = format!("model.layers.{layer}.experts.{projection}");
+        let (q_file, q_start) = self.section(&format!("{name}.qweight"), Dtype::U8, [e, n, k / 2])?;
+        let (s_file, s_start) = self.section(&format!("{name}.scales"), Dtype::F16, [e, n, k / 32])?;
+        let source = Source { q_file, q_start, s_file, s_start, len };
+        let (codes, scales) = cuda::Packed::upload(&source, DType::BF16, device)
+            .with_context(|| format!("loading {name}"))?
+            .into_tensors();
+        Ok((codes.reshape((e, n, k / 2))?, scales.reshape((e, n, k / 32))?))
     }
 
     pub(super) fn projection(&self, name: &str, shape: &[usize], dtype: DType, dev: &Device) -> Result<Option<Matrix>> {
         #[cfg(feature = "cuda")]
-        ensure!(self.fused.is_none() || dtype == DType::BF16, "BASAL_U1_GEMM=fused requires BF16 compute precision");
+        ensure!(self.fused.is_none() || dtype == DType::BF16, "fused U1 GEMM requires BF16 compute precision");
         let Some((q, scales, part)) = self.keys(name) else {
             return Ok(None);
         };
@@ -261,11 +350,11 @@ impl PackedWeights {
         ensure!(rows > 0 && cols > 0 && cols.is_multiple_of(32), "invalid U1 tensor {name} shape {shape:?}");
         let len = rows.checked_mul(cols).context("U1 element count overflow")?;
         ensure!(len <= u32::MAX as usize, "U1 tensor {name} exceeds device indexing range");
-        // Edge stacks gate then up along the output dimension. Read only the requested half.
-        let (packed_rows, first) = match part {
-            Part::Whole => (rows, 0),
-            Part::Gate => (rows * 2, 0),
-            Part::Up => (rows * 2, len),
+        // Only the Edge cache stores gate then up in one tensor.
+        let (packed_rows, first) = match (self.gauge.physical_compact(), &part) {
+            (false, Part::Gate) => (rows * 2, 0),
+            (false, Part::Up) => (rows * 2, len),
+            _ => (rows, 0),
         };
         let (q_file, q_start) = self.section(&q, Dtype::U8, [packed_rows, cols / 2])?;
         let (s_file, s_start) = self.section(&scales, Dtype::F16, [packed_rows, cols / 32])?;
@@ -275,7 +364,11 @@ impl PackedWeights {
         #[cfg(feature = "cuda")]
         if let (Device::Cuda(device), DType::BF16 | DType::F16 | DType::F32) = (dev, dtype) {
             let weights = cuda::Packed::upload(&source, dtype, device).with_context(|| format!("loading {name}"))?;
-            return Ok(Some(Matrix::U1 { shape: (rows, cols), weights: Box::new(weights), fused: self.fused }));
+            let fused = match part {
+                Part::Gate | Part::Up if self.chunk_long() => Some(cuda::Fused::CompactGateUp),
+                _ => self.fused,
+            };
+            return Ok(Some(Matrix::U1 { shape: (rows, cols), weights: Box::new(weights), fused }));
         }
         let weight = source.dense(shape, dtype, dev).with_context(|| format!("loading {name}"))?;
         Ok(Some(Matrix::dense(weight)))
