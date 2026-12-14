@@ -345,7 +345,7 @@ impl PackedWeights {
         let name = format!("model.layers.{layer}.experts.{projection}");
         let (q_file, q_start) = self.section(&format!("{name}.qweight"), Dtype::U8, [e, n, k / 2])?;
         let (s_file, s_start) = self.section(&format!("{name}.scales"), Dtype::F16, [e, n, k / 32])?;
-        let source = Source { q_file, q_start, s_file, s_start, len };
+        let source = Source { q_file, q_start, s_file, s_start, len, signed_scales: true };
         let (codes, scales) = cuda::Packed::upload(&source, DType::BF16, device)
             .with_context(|| format!("loading {name}"))?
             .into_tensors();
@@ -371,8 +371,14 @@ impl PackedWeights {
         let (q_file, q_start) = self.section(&q, Dtype::U8, [packed_rows, cols / 2])?;
         let (s_file, s_start) = self.section(&scales, Dtype::F16, [packed_rows, cols / 32])?;
 
-        let source =
-            Source { q_file, q_start: q_start + first as u64 / 2, s_file, s_start: s_start + first as u64 / 16, len };
+        let source = Source {
+            q_file,
+            q_start: q_start + first as u64 / 2,
+            s_file,
+            s_start: s_start + first as u64 / 16,
+            len,
+            signed_scales: self.chunk_long(),
+        };
         #[cfg(feature = "cuda")]
         if let (Device::Cuda(device), DType::BF16 | DType::F16 | DType::F32) = (dev, dtype) {
             let weights = cuda::Packed::upload(&source, dtype, device).with_context(|| format!("loading {name}"))?;
@@ -396,6 +402,7 @@ struct Source<'a> {
     s_file: &'a File,
     s_start: u64,
     len: usize,
+    signed_scales: bool,
 }
 
 impl Source<'_> {
@@ -423,9 +430,11 @@ impl Source<'_> {
             let scales = &mut scales[..count / 16];
             self.q_file.read_exact_at(codes, self.q_start + offset as u64 / 2).context("reading U1 codes")?;
             self.s_file.read_exact_at(scales, self.s_start + offset as u64 / 16).context("reading U1 scales")?;
-            // Positive finite FP16, including subnormals. Reject bad scales before either decoder uses them.
+            // Max and Expert Compact fold signs into their MSE scales. Validate
+            // the magnitude without changing the signed FP16 bytes used by CUDA.
+            let mask = if self.signed_scales { 0x7fff } else { 0xffff };
             ensure!(
-                scales.chunks_exact(2).all(|s| (1..0x7c00).contains(&u16::from_le_bytes([s[0], s[1]]))),
+                scales.chunks_exact(2).all(|s| (1..0x7c00).contains(&(u16::from_le_bytes([s[0], s[1]]) & mask))),
                 "invalid U1 group scale"
             );
             write(offset, codes, scales)?;
