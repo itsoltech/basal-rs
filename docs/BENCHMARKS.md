@@ -12,7 +12,7 @@ Punktem odniesienia jest forward FP32 upstream (autor ewaluował modele w FP32,
 - dla optymalizacji, które nie zmieniają obliczeń (pakowanie, cache, harmonogram),
   wynik jest bitowo równy poprzedniej wersji.
 
-Szybkość mierzymy decyzjami (pytanie po dwóch porządkach opcji i kalibracji)
+Szybkość mierzymy decyzjami (pytanie po wybranych porządkach opcji i kalibracji)
 oraz żądaniami, z rozkładem opóźnień. Raport zapisuje warunki: GPU, limit
 mocy, zegary, wersje bibliotek, rewizje modelu i upstream.
 
@@ -21,7 +21,7 @@ mocy, zegary, wersje bibliotek, rewizje modelu i upstream.
 Repozytorium upstream w przypiętej rewizji i jego środowisko Pythona
 umieszczamy w `.baseline/` (poza repozytorium). Poniższy przykład odtwarza
 referencję dla upstream 1.5. Plik `systemone_cases_1.5.jsonl` zawiera też
-historyczne żądania z polem `facts`, które upstream 3.0.5 odrzuca.
+historyczne żądania z polem `facts`, które upstream 3.0.6 odrzuca.
 
 ```sh
 # basal-1.5-max: FP32 na CPU (wagi FP32 11B nie mieszczą się w 48 GB GPU razem z aktywacjami)
@@ -52,6 +52,37 @@ odbiegały od natywnego FP32; taki eksport wymaga osobnego opisu arytmetyki i
 nie jest ścisłą referencją FP32. Dla `bfloat16` domyślnie pozostaje wybór
 automatyczny. Ustawienia serwera upstream i natywne obliczenia basal-rs
 pozostają niezależne od eksportera.
+
+### Cortex Compact
+
+Eksporter [`export_reference_v3.py`](../tools/reference/export_reference_v3.py)
+wymaga dla Max Compact i Expert Compact źródeł [Basala 3.0.6](https://github.com/rkinas/basal/tree/76042bdeda3c02fb42fc82f8148647edc0cc4ca0).
+Dla Ultra Compact obsługuje też 3.0.5. Dostępny odczyt to graf CUDA BF16
+(`fast` lub `fast-nocompile`), tylko tekst. Ten eksport pozwala porównać
+decyzje z serwerem upstream. Kryterium zgodności z FP32 pozostaje niesprawdzone.
+
+Przykład dla pytań `basal-bench` zakłada [środowisko Python i lokalne wagi](TOOLS.md#cortex-i-loopcd).
+Każda próba wymaga nowego katalogu.
+Jeśli źródła upstreamu nie zawierają `.git`, ustaw też
+`BASAL_UPSTREAM_REVISION` na pełny SHA rewizji.
+
+```sh
+model=./models/basal-cortex-1.0-expert-compact
+run=expert-compact-$(date +%Y-%m-%d-%H%M%S)
+out=.cache/measurement-artifacts/$run/reports/$run
+BASAL_UPSTREAM=.baseline/upstream-3.0.6 BASAL_DEVICE=cuda:0 \
+  "$BASAL_PYTHON" -B tools/reference/export_reference_v3.py --model "$model" \
+  --mode fast --device cuda --dtype bfloat16 --orders 1 --no-system-one --out "$out/upstream"
+basal check-prompts --model "$model" --orders 1 --reference "$out/upstream"
+basal export --upstream --model "$model" --dtype bf16 --orders 1 \
+  --inputs "$out/upstream" --out "$out/native"
+basal compare --a "$out/upstream" --b "$out/native" --out "$out/compare.json"
+```
+
+W 3.0.6 pole `orders[].varloop` w referencji Compact zawiera `passes_used`,
+`mode`, `batch_size` i `padded_len`. Sprawdź je przy różnicach wokół progu
+WorkSet. Eksporter kopiuje logity na CPU, więc jego czas nie służy do pomiaru
+opóźnienia serwera.
 
 ## Zgodność runtime'u
 

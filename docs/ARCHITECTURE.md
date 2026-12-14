@@ -165,13 +165,21 @@ zapasie VRAM oraz konwersję CPU przy małym zapasie. Tryb obliczeń F32 nadal
 przechowuje wagi BF16 i rozszerza je przed użyciem. Bufor znika przed gotowością
 backendu; nie należy do stanu inferencji.
 
-Gemma grupuje krótkie teksty w kubełki 32 tokenów (do 32 promptów / 8192 tokenów).
+Gemma z odczytem przyczynowym grupuje krótkie teksty w kubełki 32 tokenów (do 32 promptów / 8192 tokenów).
 Projekcje współdzielą GEMM wyłącznie dla kształtów objętych tabelą z bitowo zgodnymi
 redukcjami między klasami M; pozostałe zachowują osobne GEMM. Attention domyślnie
 wykonuje prompty oddzielnie. CUDA wylicza maskę pozycyjną w softmaxie FP32,
 zamiast przesyłać gęstą maskę CPU dla każdej warstwy. Kafel wyniku scores ma limit
 128 MiB; nie jest to limit całej pamięci roboczej. Długie prompty zachowują unikalne
 K/V GQA. Prefill ma kroki 2048 tokenów i respektuje granice bloków obrazu.
+
+[Cortex Max Compact i Expert Compact](UPSTREAM_3.0.md#max-compact-i-expert-compact)
+przetwarzają po jednym pełnym prompcie. Dla ponad 4096 pozycji silnik obraca Q
+blokami po 1024 pozycje, a gęste MLP bez sprzężenia zwrotnego liczy po 2048
+wierszy. Ostatnia warstwa wylicza Q tylko dla pozycji odczytu i zachowuje K/V
+całego promptu. Przy długim wejściu grupuje głowy Q według wspólnej głowy K/V.
+[Kernele U1](U1.md) odtwarzają wybrane wiersze osadzeń,
+a w Expert Compact grupują też obliczenia według eksperta.
 
 Dla `basal-omni-1.0-ultra`, FP16 z odczytem FP32, tryb `auto` na NVIDIA H100 PCIe
 łączy niezależne macierze attention partii, zachowując operandy, iloczyny
@@ -581,7 +589,7 @@ Szczegóły opcji i ograniczeń: [INTEL.md](INTEL.md).
   `evidence_head.pt` (f32) na stanach tokenów stanu; do 3 nienakładających się
   fragmentów do 80 tokenów z offsetami znakowymi.
 
-## Natywne decyzje zgodne z API 3.0.5
+## Natywne decyzje zgodne z API 3.0.6
 
 `GET /v1/capabilities` opisuje wybrany model, w tym limity opcji i kandydatów,
 rodzaje mediów oraz poziomy kalibracji. Natywny dekoder multipart dołącza pliki
@@ -881,6 +889,7 @@ jawnym błędem po odczytaniu `config.json`, przed tabelą GEMM i ładowaniem wa
 | basal-1.5 mini/4.5B/max (Llama) | tak | tak, wspólna tabela niezależna od partii | tak, `f16` + `fused` | tak, `f16` + `fused` | `auto`/`accurate`/`balanced` |
 | Basal 2.0 mini/4.5B/max (Llama) | tak | tak, wspólna tabela niezależna od partii | tak, `f16` + `fused` | tak, `f16` + `fused`; `q4_k` wymaga `K % 256 == 0` | `auto` wybiera `balanced` na RTX 6000 Ada |
 | Omni 1.0 mini/max, Omni 1.1 max i Ultra (Gemma 4) | tak | tak; bez pasującej tabeli stałe GEMM per prompt | Gemma bez shared KV/PLE, jawne `f16` + `fused`; tekst i obrazy | nie (odmowa, tylko `none`) | `auto`/`accurate`; `balanced` odmowa |
+| Cortex Max Compact i Expert Compact | tak, BF16 | nie | nie | tylko `none`, wagi U1 w checkpoincie | `auto`/`accurate` |
 
 Podział Gemma ładuje kolejne zakresy warstw na oddzielne karty. Enkodery mediów i
 embedding wejściowy są na pierwszej; końcowa norma oraz powiązany embedding

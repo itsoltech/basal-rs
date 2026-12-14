@@ -1,6 +1,6 @@
 # Basal 3.0, Omni 2.0 i Cortex 1.0
 
-Silnik obsługuje natywne checkpointy decyzji z [Basal 3.0.5](https://github.com/rkinas/basal/tree/88d443447eb8bdf759ba9cd68100082a95e9db10).
+Silnik obsługuje natywne checkpointy decyzji z [Basal 3.0.6](https://github.com/rkinas/basal/tree/76042bdeda3c02fb42fc82f8148647edc0cc4ca0).
 Dla każdego skrótu [katalog](../crates/basal-cli/src/models.rs) przypina rewizję repozytorium
 `Remek/basal-<skrót>`. Starsze skróty i model domyślny zachowują poprzednie znaczenie.
 
@@ -8,7 +8,9 @@ Dla każdego skrótu [katalog](../crates/basal-cli/src/models.rs) przypina rewiz
 |---|---|---|
 | Bielik | `3.0-mini`, `3.0-max` | tekst |
 | Omni | `omni-2.0-nano`, `omni-2.0-mini-preview`, `omni-2.0-mini`, `omni-2.0-max` | tekst, z `--media` także obraz i audio |
-| Cortex | `cortex-1.0-max`, `cortex-1.0-edge`, `cortex-1.0-expert`, `cortex-1.0-expert-edge`, `cortex-1.0-ultra`, `cortex-1.0-ultra-edge`, `cortex-1.0-ultra-compact` | tekst |
+| Cortex Max | `cortex-1.0-max`, `cortex-1.0-edge`, `cortex-1.0-max-compact` | tekst |
+| Cortex Expert | `cortex-1.0-expert`, `cortex-1.0-expert-edge`, `cortex-1.0-expert-compact` | tekst |
+| Cortex Ultra | `cortex-1.0-ultra`, `cortex-1.0-ultra-edge`, `cortex-1.0-ultra-compact` | tekst |
 
 Przykłady uruchomienia pojedynczego modelu w kompilacji CUDA
 
@@ -22,12 +24,43 @@ basal serve --model cortex-1.0-expert-edge --gemma-host-layers 10
 Każde polecenie uruchamia osobny serwer. Można też wskazać katalog checkpointu
 z kompletem oryginalnych plików.
 
-## Zakres zgodności z 3.0.5
+## Max Compact i Expert Compact
+
+Oba modele wymagają jednej [karty NVIDIA z CUDA](INSTALL.md#linux-x86_64-nvidia-i-macos-bez-homebrew)
+i BF16. Ich obsługa pojawiła się po wydaniu basal-rs 0.1.18.
+Po [kompilacji CUDA](../README.md#budowanie) wybierz jedno z poniższych
+poleceń. Opcjonalne `--device N` wskazuje kartę.
+
+```sh
+basal serve --model cortex-1.0-max-compact
+basal serve --model cortex-1.0-expert-compact
+```
+
+| Model | Architektura | Rozmiar checkpointu | Próg bramki VarLoop | WorkSet v2 |
+|---|---|---:|---:|---|
+| [Max Compact](https://huggingface.co/Remek/basal-cortex-1.0-max-compact/tree/0b06f55698322bbc20f687cde8c08c782058c0f1) | Gemma 4 Unified 12B | 7,49 GiB | 0,80 | od 384 tokenów |
+| [Expert Compact](https://huggingface.co/Remek/basal-cortex-1.0-expert-compact/tree/57ee4ce3a55f415017b7ed508f2f0b21018d29de) | Gemma 4 26B-A4B MoE, 8 ze 128 ekspertów na token | 13,70 GiB | 0,88 | wyłączony |
+
+Rozmiary pochodzą z [opisu wydania upstream](https://github.com/rkinas/basal/blob/v3.0.6/docs/RELEASE_NOTES_3_0_6.md).
+Zapotrzebowanie na VRAM zależy też od długości promptu i buforów roboczych.
+Brakuje pomiarów pamięci, zgodności decyzji i wydajności obu modeli w basal-rs.
+
+- Użyj `dtype: auto` lub `dtype: bf16` z domyślnymi `quantization: none` i
+  `state_cache_mb: 0`. Silnik automatycznie wybiera `fused` dla spakowanych
+  wag [U1](U1.md). Nie włączaj `BASAL_GEMMA_FP8`, `--inference-mode balanced`,
+  `--media`, `--replica-devices` ani `--layer-split`.
+- Expert Compact trzyma wszystkich ekspertów na GPU i wymaga `gemma_host_layers: 0`.
+  W Max Compact można [przenieść MLP do RAM](U1.md#wagi-mlp-w-ram-i-kalibracja).
+- Użyj `CALIBRATION.json` z tej samej rewizji i domyślnego `--orders 1`.
+  `--strict-calibration` odrzuca niedopasowaną kalibrację. Zasady porównania
+  z grafem CUDA BF16 opisuje [eksport referencji](BENCHMARKS.md#cortex-compact).
+
+## Zakres zgodności z 3.0.6
 
 Natywny serwer Rust działa samodzielnie. Narzędzia korzystające z Pythona
 uruchamia się oddzielnie. Wymagają ustawienia `BASAL_PYTHON` i zainstalowania
-`basal-engine` oraz `basal-sdk` w wersji 3.0.5. [Instrukcja instalacji i lista
-20 poleceń](TOOLS.md) opisuje również wymagania sprzętowe i dodatkowe pakiety.
+`basal-engine` oraz `basal-sdk` w wersji 3.0.6. [Instrukcja instalacji](TOOLS.md)
+opisuje wszystkie 20 poleceń, wymagania sprzętowe i dodatkowe pakiety.
 
 | Funkcja | Wykonanie |
 |---|---|
@@ -64,10 +97,10 @@ kandydatów niż u serwera Python. Zasady pracy w tle opisuje [Batch](BATCHES.md
 - W Omni 2.0 i Cortex model czyta dwukierunkowo warstwy globalne.
   Tekst w oknie przesuwnym zachowuje maskę przyczynową.
   [Omni](OMNI.md) opisuje obsługiwane wejścia multimedialne.
-- Precyzję do porównań z referencją ustawia `--dtype f32`. Przy `auto` na CUDA
-  Bielik i Omni Nano używają FP16, pozostałe modele z tabeli BF16. Wieże mediów
-  zachowują BF16 w trybie FP16 dekodera. `--inference-mode accurate` dla Gemmy
-  wyłącza nowe fuzje i grupowanie dwukierunkowych promptów, zachowując wybrany dtype.
+- Przy `auto` na CUDA Bielik i Omni Nano używają FP16, pozostałe modele z tabeli
+  BF16. Wieże mediów zachowują BF16 w trybie FP16 dekodera. Max Compact i Expert
+  Compact wykluczają `--dtype f32`. `--inference-mode accurate` dla Gemmy
+  wyłącza m.in. fuzję RoPE i grupowanie dwukierunkowych promptów, zachowując wybrany dtype.
   W trybie adaptacyjnym skład paczki może zmieniać zaokrąglenia.
 - Dla Omni 2.0 pojedyncza karta CUDA może grupować krótkie dwukierunkowe wejścia
   tekstowe do 512 tokenów w przedziałach po 64 tokeny. Limit wynosi 32 wiersze
@@ -84,41 +117,42 @@ kandydatów niż u serwera Python. Zasady pracy w tle opisuje [Batch](BATCHES.md
   do arytmetyki FP8. `--no-calibration` wyłącza także temperatury.
   Zgodność decyzji na próbkach z raportu nie potwierdza gwarancji progów
   `max_error` dla innej precyzji, karty ani składu paczki.
-- Zmieniło się rozpoznawanie języka polskiego w zapisie NFD i zabezpieczanie
-  dosłownych tokenów specjalnych w polach użytkownika. Przy aktualizacji
-  serwera z kolejką zadań uwzględnij [zmianę wersji planera](BATCHES.md).
+- Przy migracji starszej kolejki zadań uwzględnij [zmiany w planerze](BATCHES.md#zmiana-wersji-planera),
+  m.in. rozpoznawanie języka polskiego w zapisie NFD i obsługę dosłownych
+  tokenów specjalnych w polach użytkownika.
 
 ## Cortex i pamięć
 
 Cortex używa ustawień adaptacyjnych checkpointu. Bramka po pierwszym przejściu
 rdzenia może zakończyć pętlę wcześniej. Drugi przebieg stosuje wyuczone sprzężenie
-zwrotne i adaptery LoRA. Expert i Expert Edge dodatkowo wybierają ekspertów
-dla poszczególnych tokenów. Ultra Compact obsługuje WorkSet v2 od 384 tokenów,
-próg pewności 0,95 i kontrast po końcowych warstwach 0,10. W Rust próg długości
-dotyczy jednego promptu. Graf upstreamu bierze maksimum paczki, więc w paczce
-z wierszami po obu stronach progu wynik krótszego wiersza może się różnić.
+zwrotne i adaptery LoRA. Trzy warianty Expert wybierają ekspertów dla każdego
+tokenu. Wszystkie warianty Compact stosują dodatkowy próg pewności 0,95 po
+pierwszym przebiegu i kontrast 0,10 po warstwach końcowych drugiego przebiegu.
+Max Compact i Ultra Compact używają WorkSet v2 od 384 tokenów. W drugim
+przebiegu rdzeń ponownie odczytuje ostatnie 192 tokeny i 128 wybranych
+wcześniejszych tokenów. Rust sprawdza długość pojedynczego promptu, a graf
+upstreamu długość po dopełnieniu paczki. Gdy krótszy prompt osiąga próg
+dopiero po dopełnieniu, jego wynik może się różnić.
 
 Edge wymaga dostarczonego cache `u1_a16_cache_*.safetensors` oraz metadanych
 `u1a16_gauge_meta.json`. Czytnik kontroluje układ i opublikowany identyfikator
 cache. Nie regeneruje cache ani nie wylicza ponownie identyfikatora ze zmienionych
-wag. Ultra Compact zawiera spakowane tensory w shardach. Projekcje U1 na CUDA
-zajmują 4,5 bitu na wagę. Domyślnie kernel odtwarza pojedynczą macierz
-w precyzji obliczeń. Tryb `BASAL_U1_GEMM=fused` na CUDA z BF16
-rozpakowuje fragmenty w trakcie mnożenia. Osadzenia pozostają gęste. To może dać inne zaokrąglenia
-niż obrót aktywacji i FP8 w upstreamie.
+wag. Warianty Compact zawierają spakowane tensory bezpośrednio w plikach
+`model-*.safetensors`. [Opis U1](U1.md) podaje różnice w odtwarzaniu wag.
 
 `--gemma-host-layers N` (YAML `gemma_host_layers`) przenosi na CPU wagi MLP
-pierwszych N warstw lub stosy ekspertów w modelu MoE. Jeśli model ma tabelę
+pierwszych N warstw lub stosy ekspertów w Expert i Expert Edge. Jeśli model ma tabelę
 osadzeń per warstwa (PLE), przy N większym od zera również ona pozostaje na CPU.
 Wybrane dane są przesyłane do GPU w czasie obliczeń. Oszczędność VRAM zależy
 od modelu i może kosztować dużo czasu oraz RAM. Hostowe projekcje U1 są gęste.
 Wartość domyślna to zero. Cortex wymaga jednej karty i pełnego promptu.
 
-`doctor` i preflight benchmarku podają dolne granice pamięci macierzy dekodera.
+Po pobraniu modelu sprawdź dolną granicę pamięci macierzy dekodera przez
+`basal doctor --model cortex-1.0-max-compact` lub wstępną kontrolę benchmarku.
 Należy zostawić zapas na dodatkowe wagi, aktywacje, media, transfery i bufory
 tymczasowe. Nowe ścieżki Gemmy nie kwalifikują się do pracy w tle z gwarantowanym
-limitem pamięci. Wyniki na dwóch kartach Ada i ograniczenia prób opisuje
-[raport porównawczy](../reports/upstream-305-2026-12-12/README.md).
+limitem pamięci. [Raport dla upstream 3.0.5](../reports/upstream-305-2026-12-12/README.md)
+obejmuje 13 wcześniejszych modeli na dwóch kartach Ada.
 
 [Porównanie API i przepustowości](../reports/contract-305-2026-12-12/README.md)
 opisuje wyniki dla 2.0 Mini, 1.5 Mini, Omni Nano i Cortex Edge, w tym

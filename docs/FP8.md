@@ -31,7 +31,7 @@ W opisie backendu pole `gemma_fp8` ma wartość `row` tylko przy aktywnej ście�
 
 ## Obliczenia i pamięć
 
-Punktem odniesienia jest [Basal 3.0.5](https://github.com/rkinas/basal/tree/88d443447eb8bdf759ba9cd68100082a95e9db10)
+Punktem odniesienia jest [Basal 3.0.6](https://github.com/rkinas/basal/tree/76042bdeda3c02fb42fc82f8148647edc0cc4ca0)
 z jawnym `--mode fp8 --fp8-scaling row --fp8-bf16-layers 2 --fp8-accum fast`.
 Dobór warstw odpowiada `VarLoopGemma4Graph._quant_rowfp8` w
 `basal/varloop_graph.py`, a reguła skalowania pochodzi z `RowFP8Linear`
