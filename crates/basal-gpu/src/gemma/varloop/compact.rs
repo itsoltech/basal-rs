@@ -1,4 +1,4 @@
-//! Ultra Compact runtime options from varloop_graph_compact.py and WorkSet v2 from v6v7_ext.py.
+//! Compact runtime options from varloop_graph_compact.py and WorkSet v2 from v6v7_ext.py.
 
 use std::{ops::Range, path::Path};
 
@@ -7,7 +7,7 @@ use basal_core::architecture::GemmaConfig;
 use candle_core::{DType, Tensor};
 use serde::Deserialize;
 
-use super::{metadata, Kv};
+use super::{metadata, GemmaBackend, Kv};
 
 // Upstream defaults for models without a V6/V7 controller.
 const SUFFIX: usize = 192;
@@ -57,11 +57,11 @@ impl Workset {
     pub(in crate::gemma) fn record(&mut self, layer: usize, query: &Tensor, kv: &Kv) -> Result<()> {
         self.kv.push(kv.clone());
         if layer == self.last {
-            let (_, n, heads, d) = query.dims4()?;
-            let kv_heads = kv.k.dim(2)?;
-            let q = query.narrow(1, n - 1, 1)?.reshape((kv_heads, heads / kv_heads, d))?.to_dtype(DType::F32)?;
-            let k = kv.k.squeeze(0)?.transpose(0, 1)?.contiguous()?.to_dtype(DType::F32)?;
-            let scores = q.matmul(&k.transpose(1, 2)?)?.reshape((heads, n))?;
+            // This prompt has one decision row. Reduce its scores now so no query view
+            // keeps the full projection alive across layers.
+            let (_, n, heads, _) = query.dims4()?;
+            let q = query.narrow(1, n - 1, 1)?;
+            let scores = GemmaBackend::grouped_scores(&q, &kv.k, DType::F32)?.reshape((heads, n))?;
             self.scores = Some(scores.max(0)?);
         }
         Ok(())
@@ -83,15 +83,10 @@ impl Workset {
         positions.truncate(TOP_K);
         positions.sort_unstable();
         positions.extend(suffix as u32..n as u32);
-        let mut restore = (0..n as u32).collect::<Vec<_>>();
-        for (local, &original) in positions.iter().enumerate() {
-            restore[original as usize] = (n + local) as u32;
-        }
         Ok(Selection {
             gather: Tensor::from_slice(&positions, positions.len(), scores.device())?,
-            restore: Tensor::from_vec(restore, n, scores.device())?,
             positions,
-            kv: self.kv,
+            kv: self.kv.into_iter(),
         })
     }
 }
@@ -99,23 +94,29 @@ impl Workset {
 pub(super) struct Selection {
     pub(super) positions: Vec<u32>,
     gather: Tensor,
-    restore: Tensor,
-    kv: Vec<Kv>,
+    kv: std::vec::IntoIter<Kv>,
 }
 
 impl Selection {
-    pub(super) fn gather(&self, x: &Tensor) -> Result<Tensor> {
+    pub(super) fn gather(&self, x: Tensor) -> Result<Tensor> {
         Ok(x.index_select(&self.gather, 1)?)
     }
 
-    // K/V and the core output are [1, tokens, ...]. Replace only selected positions.
-    pub(super) fn merge(&self, first: &Tensor, changed: &Tensor) -> Result<Tensor> {
-        Ok(Tensor::cat(&[first, changed], 1)?.index_select(&self.restore, 1)?)
+    // Both passes visit core layers in order. Each KV pair has exactly one more use.
+    pub(super) fn next_layer(&mut self) -> Result<(&Self, Kv)> {
+        let kv = self.kv.next().context("workset layer KV missing")?;
+        Ok((self, kv))
     }
 
-    pub(super) fn update_kv(&self, index: usize, kv: Kv) -> Result<Kv> {
-        let old = self.kv.get(index).context("workset layer KV missing")?;
-        Ok(Kv { k: self.merge(&old.k, &kv.k)?, v: self.merge(&old.v, &kv.v)?, start: 0 })
+    // Pass two owns the old K/V and core output. Write the unique selected rows in
+    // place so the update needs only WorkSet-sized indices, even for long prompts.
+    pub(super) fn replace(&self, first: &Tensor, changed: &Tensor) -> Result<()> {
+        let mut rows = self.gather.unsqueeze(0)?;
+        for dim in 2..changed.rank() {
+            rows = rows.unsqueeze(dim)?;
+        }
+        let indices = rows.broadcast_as(changed.shape())?.contiguous()?;
+        Ok(first.scatter_set(&indices, changed, 1)?)
     }
 }
 

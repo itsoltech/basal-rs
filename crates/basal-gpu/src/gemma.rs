@@ -688,6 +688,62 @@ impl GemmaBackend {
         self.project(&hidden, &layer.down, adapters.map(|a| &a.down), None)
     }
 
+    const LONG_PROMPT: usize = 4096;
+
+    // Compact runs one unpadded prompt. The raw Q projection and the post-attention
+    // residual each own their storage, and each block reads only the rows it replaces.
+    fn compact_blocks(
+        &self,
+        x: Tensor,
+        rows: usize,
+        apply: impl Fn(&Tensor, usize) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let n = x.dim(1)?;
+        if !self.chunk_long || n <= Self::LONG_PROMPT {
+            return apply(&x, 0);
+        }
+        for start in (0..n).step_by(rows) {
+            let part = x.narrow(1, start, rows.min(n - start))?;
+            x.slice_set(&apply(&part, start)?, 1, start)?;
+        }
+        Ok(x)
+    }
+
+    fn finish_layer(
+        &self,
+        x: Tensor,
+        i: usize,
+        feedback: Option<&varloop::Feedback<'_>>,
+        ple: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let l = &self.weights.get().layers[i];
+        let run = |residual: &Tensor| -> Result<Tensor> {
+            let mixed = feedback.map(|f| f.feedforward(residual)).transpose()?;
+            let ff = mixed.as_ref().unwrap_or(residual);
+            let input = self.decoder_norm(ff, Some(&l.pre_mlp_norm), self.cfg.rms_eps)?;
+            let mut mlp = self.mlp(&input, l, feedback.map(|f| f.adapters()))?;
+            drop(input);
+            if let Some(moe) = &l.moe {
+                mlp = moe.forward(ff, &mlp, self.cfg.rms_eps)?;
+            }
+            drop(mixed);
+            let mut x = (residual + self.decoder_norm(&mlp, Some(&l.post_mlp_norm), self.cfg.rms_eps)?)?;
+            drop(mlp);
+            if let (Some(ple), Some(gate), Some(proj), Some(w)) = (ple, &l.ple_gate, &l.ple_projection, &l.ple_norm) {
+                let gate = self.linear(&x, gate)?;
+                let up = ple.narrow(2, i, 1)?.squeeze(2)?;
+                let signal =
+                    if self.two_way.is_some() { self.gelu_mul(&gate, &up)? } else { (self.gelu(&gate)? * up)? };
+                x = (x + self.decoder_norm(&self.linear(&signal, proj)?, Some(w), self.cfg.rms_eps)?)?;
+            }
+            self.layer_scale(&x, &l.scalar)
+        };
+        if feedback.is_some() || l.moe.is_some() {
+            return run(&x);
+        }
+        self.compact_blocks(x, 2048, |part, _| run(part))
+    }
+
     fn gelu_mul(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
         if self.optimized {
@@ -800,15 +856,15 @@ impl GemmaBackend {
     }
 
     // Rotations within a step share offset and dtype. A compact second pass has one shorter set of positions.
-    fn rotate(
+    fn rotary<'a>(
         &self,
-        x: &Tensor,
+        n: usize,
         cfg: &GemmaLayerConfig,
         offset: usize,
         positions: Option<&[u32]>,
-        cache: &mut Vec<Rotary>,
-    ) -> Result<Tensor> {
-        let (_, n, _, d) = x.dims4()?;
+        cache: &'a mut Vec<Rotary>,
+    ) -> Result<&'a Rotary> {
+        let d = cfg.head_dim;
         let half = d / 2;
         let index = match cache.iter().position(|r| {
             r.cos.dims()[1] == n
@@ -838,19 +894,27 @@ impl GemmaBackend {
                     head_dim: d,
                     theta: cfg.rope_theta,
                     fraction: cfg.rotary_fraction,
-                    cos: Tensor::from_vec(cos, (1, n, 1, d), &self.dev)?.to_dtype(x.dtype())?,
-                    sin: Tensor::from_vec(sin, (1, n, 1, d), &self.dev)?.to_dtype(x.dtype())?,
+                    cos: Tensor::from_vec(cos, (1, n, 1, d), &self.dev)?.to_dtype(self.precision.compute())?,
+                    sin: Tensor::from_vec(sin, (1, n, 1, d), &self.dev)?.to_dtype(self.precision.compute())?,
                 });
                 index
             }
         };
-        let r = &cache[index];
+        Ok(&cache[index])
+    }
+
+    fn rotate(&self, raw: &Tensor, weight: Option<&Tensor>, r: &Rotary, start: usize) -> Result<Tensor> {
+        let x = self.decoder_norm(raw, weight, self.cfg.rms_eps)?;
+        let n = x.dim(1)?;
+        let cos = r.cos.narrow(1, start, n)?;
+        let sin = r.sin.narrow(1, start, n)?;
         #[cfg(feature = "cuda")]
         if self.optimized && matches!(x.dtype(), DType::F16 | DType::BF16) {
-            return Ok(crate::gemma_ops::rope(x, &r.cos, &r.sin)?);
+            return Ok(crate::gemma_ops::rope(&x, &cos, &sin)?);
         }
+        let half = r.head_dim / 2;
         let rotated = Tensor::cat(&[&x.narrow(3, half, half)?.neg()?, &x.narrow(3, 0, half)?], 3)?;
-        Ok((x.broadcast_mul(&r.cos)? + rotated.broadcast_mul(&r.sin)?)?)
+        Ok((x.broadcast_mul(&cos)? + rotated.broadcast_mul(&sin)?)?)
     }
 
     fn attention_mask(
@@ -920,6 +984,33 @@ impl GemmaBackend {
         Ok(candle_nn::ops::softmax_last_dim(&scores.broadcast_add(&dense)?)?)
     }
 
+    // Both WorkSet salience and the final Compact readout use one query per head. The
+    // queries sharing a key form the rows of one matrix [group, dim] for that KV head.
+    fn grouped_scores(q: &Tensor, k: &Tensor, dtype: DType) -> Result<Tensor> {
+        let (_, _, heads, d) = q.dims4()?;
+        let kv_heads = k.dim(2)?;
+        let query = q.reshape((kv_heads, heads / kv_heads, d))?.to_dtype(dtype)?;
+        let key = k.squeeze(0)?.transpose(0, 1)?.to_dtype(dtype)?.contiguous()?;
+        Ok(query.matmul(&key.transpose(1, 2)?)?)
+    }
+
+    fn grouped_readout(
+        &self,
+        q: &Tensor,
+        kv: &Kv,
+        c: &GemmaLayerConfig,
+        position: usize,
+        mask: &AttentionMask<'_>,
+    ) -> Result<Tensor> {
+        let dtype = self.attention_dtype;
+        let scores = Self::grouped_scores(q, &kv.k, dtype)?.to_dtype(DType::F32)?;
+        // The positional mask must see a single token at its original position for every head.
+        let rows = scores.reshape((c.heads, 1, kv.k.dim(1)?))?;
+        let probs = self.attention_probs(&rows, kv, c, position, mask, 0)?.reshape(scores.shape())?;
+        let value = kv.v.squeeze(0)?.transpose(0, 1)?.to_dtype(dtype)?.contiguous()?;
+        Ok(probs.to_dtype(dtype)?.matmul(&value)?.to_dtype(q.dtype())?.reshape((1, 1, c.heads * c.head_dim))?)
+    }
+
     // Long prompts keep unique GQA K/V and bound the score workspace, including explicit FP32.
     fn attention_long(
         &self,
@@ -933,25 +1024,25 @@ impl GemmaBackend {
         let (_, n, _, _) = q.dims4()?;
         let k_len = kv.k.dim(1)?;
         let group = c.heads / c.kv_heads;
-        let query = q.squeeze(0)?.transpose(0, 1)?.to_dtype(dtype)?.contiguous()?;
+        let query = q.squeeze(0)?.transpose(0, 1)?;
         let tile = QUERY_TILE.min((128 << 20) / (k_len * group * 4)).max(1);
-        let mut heads = Vec::with_capacity(c.kv_heads);
+        let output = Tensor::zeros((n, c.heads, c.head_dim), q.dtype(), q.device())?;
         for head in 0..c.kv_heads {
             let key = kv.k.squeeze(0)?.narrow(1, head, 1)?.squeeze(1)?.to_dtype(dtype)?.t()?.contiguous()?;
             let key = key.unsqueeze(0)?.broadcast_as((group, c.head_dim, k_len))?;
             let value = kv.v.squeeze(0)?.narrow(1, head, 1)?.squeeze(1)?.to_dtype(dtype)?.contiguous()?;
             let value = value.unsqueeze(0)?.broadcast_as((group, k_len, c.head_dim))?;
             let query = query.narrow(0, head * group, group)?;
-            let mut tiles = Vec::new();
             for start in (0..n).step_by(tile) {
                 let len = tile.min(n - start);
-                let scores = query.narrow(1, start, len)?.contiguous()?.matmul(&key)?.to_dtype(DType::F32)?;
+                let part = query.narrow(1, start, len)?.to_dtype(dtype)?.contiguous()?;
+                let scores = part.matmul(&key)?.to_dtype(DType::F32)?;
                 let probs = self.attention_probs(&scores, kv, c, offset, mask, start)?;
-                tiles.push(probs.to_dtype(dtype)?.matmul(&value)?.to_dtype(q.dtype())?);
+                let out = probs.to_dtype(dtype)?.matmul(&value)?.to_dtype(q.dtype())?;
+                output.narrow(0, start, len)?.slice_set(&out.transpose(0, 1)?.contiguous()?, 1, head * group)?;
             }
-            heads.push(Tensor::cat(&tiles, 1)?);
         }
-        Ok(Tensor::cat(&heads, 0)?.transpose(0, 1)?.contiguous()?.reshape((1, n, c.heads * c.head_dim))?)
+        Ok(output.reshape((1, n, c.heads * c.head_dim))?)
     }
 
     fn attention_inputs(
@@ -1017,7 +1108,11 @@ impl GemmaBackend {
         // keeps each matrix independent. Media prompts are restricted to batch=1 in step.
         // The tile bound below includes the full batch, so score workspace stays bounded.
         let k_len = kv.k.dim(1)?;
-        if batch == 1 && k_len > 4096 {
+        let group_readout = self.packed_experts || (self.chunk_long && k_len > Self::LONG_PROMPT);
+        if group_readout && batch == 1 && n == 1 && c.heads > c.kv_heads {
+            return self.grouped_readout(q, kv, c, offset, mask);
+        }
+        if batch == 1 && k_len > Self::LONG_PROMPT {
             return self.attention_long(q, kv, c, offset, mask, attention_dtype);
         }
         let query_tile = QUERY_TILE.min((128 << 20) / (k_len * c.heads * batch * 4)).max(1);
@@ -1238,29 +1333,30 @@ impl GemmaBackend {
             let (batch, n, _) = x.dims3()?;
             let adapters = feedback.map(|f| f.adapters());
             let positions = feedback.and_then(|f| f.positions());
-            let normalize = |v| self.decoder_norm(v, Some(&l.input_norm), self.cfg.rms_eps);
+            let rotary = self.rotary(n, c, offset, positions, &mut rotations)?;
+            // VarLoop's final coda layer feeds only the decision at the last unpadded token.
+            // Keep K/V over the full prompt, including in the causal fallback.
+            let readout = (self.chunk_long || self.packed_experts) && i + 1 == self.cfg.layers.len();
+            let first = if readout { n - 1 } else { 0 };
+            let normalize = |v: &Tensor| self.decoder_norm(v, Some(&l.input_norm), self.cfg.rms_eps);
             let [q, k, v] = match feedback {
-                Some(f) => {
-                    let [q, k, v] = f.qkv(&x)?;
-                    [normalize(&q)?, normalize(&k)?, normalize(&v)?]
-                }
+                Some(f) => f.qkv(&x, normalize)?,
                 None => {
                     let input = normalize(&x)?;
                     [input.clone(), input.clone(), input]
                 }
             };
-            // VarLoop feedback mixes Q, K and V independently. Only the plain pass has a common input.
+            // Feedback mixes Q, K and V independently. On readout only K and V share an input.
             let mut shared = (feedback.is_none() && !c.shared_kv).then(packed::SharedInput::default);
+            let query = if readout {
+                self.project(&q.narrow(1, first, 1)?, &l.q, None, None)?
+            } else {
+                self.project(&q, &l.q, adapters.map(|a| &a.q), shared.as_mut())?
+            }
+            .reshape((batch, n - first, c.heads, c.head_dim))?;
+            drop(q);
             let query = self
-                .project(&q, &l.q, adapters.map(|a| &a.q), shared.as_mut())?
-                .reshape((batch, n, c.heads, c.head_dim))?;
-            let query = self.rotate(
-                &self.decoder_norm(&query, Some(&l.q_norm), self.cfg.rms_eps)?,
-                c,
-                offset,
-                positions,
-                &mut rotations,
-            )?;
+                .compact_blocks(query, 1024, |part, start| self.rotate(part, Some(&l.q_norm), rotary, first + start))?;
             let kv = if c.shared_kv {
                 active[c.kv_source].as_ref().context("Gemma KV producer not run")?.clone()
             } else {
@@ -1275,13 +1371,7 @@ impl GemmaBackend {
                 };
                 #[cfg(feature = "cuda")]
                 drop(shared);
-                let key = self.rotate(
-                    &self.decoder_norm(&key, l.k_norm.as_ref(), self.cfg.rms_eps)?,
-                    c,
-                    offset,
-                    positions,
-                    &mut rotations,
-                )?;
+                let key = self.rotate(&key, l.k_norm.as_ref(), rotary, 0)?;
                 let value = self.decoder_norm(&value, None, self.cfg.rms_eps)?;
                 match &cache[i] {
                     Some(past) => Kv {
@@ -1292,6 +1382,7 @@ impl GemmaBackend {
                     None => Kv { k: key, v: value, start: offset },
                 }
             };
+            drop((k, v));
             if let Some(workset) = capture {
                 workset.record(i, &query, &kv)?;
             }
@@ -1300,27 +1391,12 @@ impl GemmaBackend {
                 None => kv,
             };
             let mask = AttentionMask { positions, ..mask };
-            let attended = self.attention(&query, &kv, c, offset, &mask, &l.head_map)?;
-            let attn = self.project(&attended, &l.o, adapters.map(|a| &a.o), None)?;
-            x = (x + self.decoder_norm(&attn, Some(&l.post_attn_norm), self.cfg.rms_eps)?)?;
-            let ff = match feedback {
-                Some(f) => f.feedforward(&x)?,
-                None => x.clone(),
-            };
-            let input = self.decoder_norm(&ff, Some(&l.pre_mlp_norm), self.cfg.rms_eps)?;
-            let mut mlp = self.mlp(&input, l, adapters)?;
-            if let Some(moe) = &l.moe {
-                mlp = moe.forward(&ff, &mlp, self.cfg.rms_eps)?;
+            if readout && n > 1 {
+                // A narrow view alone would keep the whole residual live through attention.
+                x = x.narrow(1, first, 1)?.force_contiguous()?;
             }
-            x = (x + self.decoder_norm(&mlp, Some(&l.post_mlp_norm), self.cfg.rms_eps)?)?;
-            if let (Some(ple), Some(gate), Some(proj), Some(w)) = (ple, &l.ple_gate, &l.ple_projection, &l.ple_norm) {
-                let gate = self.linear(&x, gate)?;
-                let up = ple.narrow(2, i, 1)?.squeeze(2)?;
-                let signal =
-                    if self.two_way.is_some() { self.gelu_mul(&gate, &up)? } else { (self.gelu(&gate)? * up)? };
-                x = (x + self.decoder_norm(&self.linear(&signal, proj)?, Some(w), self.cfg.rms_eps)?)?;
-            }
-            x = self.layer_scale(&x, &l.scalar)?;
+            let attended = self.attention(&query, &kv, c, offset + first, &mask, &l.head_map)?;
+            drop(query);
             if !c.shared_kv && cache_next {
                 let keep =
                     if c.sliding { kv.k.dim(1)?.min(self.cfg.sliding_window.saturating_sub(1)) } else { kv.k.dim(1)? };
@@ -1335,7 +1411,14 @@ impl GemmaBackend {
             }
             if !discard_kv && self.cfg.layers.iter().any(|other| other.shared_kv && other.kv_source == i) {
                 active[i] = Some(kv);
+            } else {
+                drop(kv);
             }
+            let attn = self.project(&attended, &l.o, adapters.map(|a| &a.o), None)?;
+            drop(attended);
+            x = (x + self.decoder_norm(&attn, Some(&l.post_attn_norm), self.cfg.rms_eps)?)?;
+            drop(attn);
+            x = self.finish_layer(x, i, feedback, ple)?;
             gates.checkpoint()?;
             Ok(x)
         };
@@ -1695,7 +1778,7 @@ impl GemmaBackend {
 
     /// One score tile of `GemmaBackend::attention` / `attention_long` over `groups` matrices: the query slice, the
     /// scores in the attention dtype, their f32 copy, the probabilities (with the dense mask and its sum outside
-    /// CUDA), their cast, the value product and its cast. Earlier tiles keep only their output.
+    /// CUDA), their cast, the value product and its cast. The caller counts the accumulated output.
     fn tile_work(&self, t: &mut crate::Tally, groups: u64, len: u64, keys: u64, hd: u64) {
         let (e, ea) = (Self::bytes(self.precision.compute()), Self::bytes(self.attention_dtype));
         t.add(crate::prod(&[groups, len, hd, ea]));
@@ -1716,17 +1799,19 @@ impl GemmaBackend {
         let (e, ea) = (Self::bytes(self.precision.compute()), Self::bytes(self.attention_dtype));
         let (heads, kvh, hd) = (c.heads as u64, c.kv_heads as u64, c.head_dim as u64);
         let mut t = crate::Tally::default();
-        if b == 1 && keys > 4096 {
-            // attention_long: query (cast, contiguous), one K/V head at a time (casts, transposed copy), per-head tiles
-            // and their concatenation, all heads, their concatenation and transposed copy
+        if b == 1 && keys > Self::LONG_PROMPT as u64 {
+            // attention_long: one output, one K/V head at a time, and the current tile
+            // including the transposed result copied into the output.
             let group = heads / kvh.max(1);
-            t.add_n(2, crate::prod(&[n, heads, hd, ea]));
+            t.add(crate::prod(&[n, heads, hd, e]));
             t.add_n(4, crate::prod(&[keys, hd, ea]));
-            let tile = (512u64).min((128u64 << 20) / crate::prod(&[keys, group, 4]).max(1)).max(1);
-            self.tile_work(&mut t, group, tile.min(n), keys, hd);
-            t.add_n(2, crate::prod(&[group, n, hd, e]));
-            t.add_n(3, crate::prod(&[n, heads, hd, e]));
-            return t;
+            let tile = (QUERY_TILE as u64).min((128u64 << 20) / crate::prod(&[keys, group, 4]).max(1)).max(1);
+            let len = tile.min(n);
+            self.tile_work(&mut t, group, len, keys, hd);
+            t.add(crate::prod(&[group, len, hd, e]));
+            // An earlier continuation step may still expand all GQA heads at the threshold.
+            let limit = Self::LONG_PROMPT as u64;
+            return t.peak(self.attention_work(1, n.min(limit), limit, c));
         }
         if cfg!(feature = "cuda") && self.dev.is_cuda() && self.optimized {
             // attention_pack: K and V with GQA heads repeated, Q, all f32; contiguous copies of the inputs
@@ -1742,7 +1827,7 @@ impl GemmaBackend {
             t.add(crate::prod(&[b, heads, n, hd, e]));
             t.add(crate::prod(&[b, heads, n, hd, ea]));
         }
-        let tile = (512u64).min((128u64 << 20) / crate::prod(&[keys, heads, b, 4]).max(1)).max(1);
+        let tile = (QUERY_TILE as u64).min((128u64 << 20) / crate::prod(&[keys, heads, b, 4]).max(1)).max(1);
         self.tile_work(&mut t, b * heads, tile.min(n), keys, hd);
         // accumulated tiles, their concatenation, the contiguous permute
         t.add_n(3, crate::prod(&[b, heads, n, hd, e]));
