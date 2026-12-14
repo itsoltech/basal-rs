@@ -234,3 +234,131 @@ impl CustomOp1 for AttentionPack {
 pub(crate) fn attention_pack(x: &Tensor, heads: usize, transpose: bool) -> Result<Tensor> {
     x.contiguous()?.apply_op1_no_bwd(&AttentionPack { heads, transpose })
 }
+
+struct ExpertAttention {
+    window: usize,
+    two_way: bool,
+}
+
+impl CustomOp3 for ExpertAttention {
+    fn name(&self) -> &'static str {
+        "gemma-expert-attention"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("Expert Compact attention requires CUDA BF16")
+    }
+
+    fn cuda_fwd(
+        &self,
+        q: &CudaStorage,
+        ql: &Layout,
+        k: &CudaStorage,
+        kl: &Layout,
+        v: &CudaStorage,
+        vl: &Layout,
+    ) -> Result<(CudaStorage, Shape)> {
+        let (batch, n, heads, dim) = ql.shape().dims4()?;
+        let kv_heads = kl.shape().dims4()?.2;
+        let count = ql.shape().elem_count();
+        if batch != 1
+            || n == 0
+            || kv_heads == 0
+            || heads == 0
+            || heads > 65535
+            || heads % kv_heads != 0
+            || self.window > i32::MAX as usize
+            || dim != if self.window == 0 { 512 } else { 256 }
+            || kl.shape().dims4()? != (1, n, kv_heads, dim)
+            || vl.shape() != kl.shape()
+            || count > i32::MAX as usize
+            || !q.device.same_device(&k.device)
+            || !q.device.same_device(&v.device)
+            || [ql, kl, vl].iter().any(|l| l.start_offset() % 2 != 0)
+        {
+            candle_core::bail!("invalid Expert Compact attention layout");
+        }
+        let dev = q.device.clone();
+        let q = view::<half::bf16>(q, ql)?;
+        let k = view::<half::bf16>(k, kl)?;
+        let v = view::<half::bf16>(v, vl)?;
+        // SAFETY: all output pairs are initialized by this stream before the tensor is returned.
+        let mut output = unsafe { dev.alloc::<half::bf16>(count)? };
+        let kernel = cu::func(&dev, "gemma_expert_attention", "basal_fused", cu::ptx)?;
+        let mut args = kernel.builder();
+        let (n, heads, kv_heads, window, full) =
+            (n as i32, heads as i32, kv_heads as i32, self.window as i32, i32::from(self.two_way));
+        args.arg(&q).arg(&k).arg(&v).arg(&mut output).arg(&n).arg(&heads).arg(&kv_heads).arg(&window).arg(&full);
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32).div_ceil(16), heads as u32, dim as u32 / 256),
+            block_dim: (32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: contiguous pair-aligned BF16 views share a device. Each warp covers unique
+        // [16,256] output tiles, masking tail rows. The checked GQA ratio and width bound K/V
+        // indexing, and the count limit leaves room for padded tile indices in signed arithmetic.
+        // The builder tracks the views and owned output on the device stream through enqueue.
+        unsafe { args.launch(cfg) }.w()?;
+        Ok((CudaStorage::wrap_cuda_slice(output, dev), ql.shape().clone()))
+    }
+}
+
+pub(crate) fn expert_attention(q: &Tensor, k: &Tensor, v: &Tensor, window: usize, two_way: bool) -> Result<Tensor> {
+    q.apply_op3_no_bwd(k, v, &ExpertAttention { window, two_way })?.flatten_from(2)
+}
+
+struct ExpertNorm(f32);
+
+impl CustomOp2 for ExpertNorm {
+    fn name(&self) -> &'static str {
+        "gemma-expert-norm"
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("Expert Compact normalization requires CUDA BF16")
+    }
+
+    fn cuda_fwd(&self, x: &CudaStorage, xl: &Layout, w: &CudaStorage, wl: &Layout) -> Result<(CudaStorage, Shape)> {
+        let width = wl.shape().dims1()?;
+        let count = xl.shape().elem_count();
+        if !matches!(width, 256 | 512 | 2816)
+            || xl.shape().dims().last() != Some(&width)
+            || count == 0
+            || count > u32::MAX as usize
+            || !x.device.same_device(&w.device)
+        {
+            candle_core::bail!("invalid Expert Compact norm layout");
+        }
+        let dev = x.device.clone();
+        let x = view::<half::bf16>(x, xl)?;
+        let w = view::<half::bf16>(w, wl)?;
+        // SAFETY: the same-stream kernel initializes every element of this owned output.
+        let mut output = unsafe { dev.alloc::<half::bf16>(count)? };
+        let kernel = cu::func(&dev, "gemma_compact_norm", "basal_fused", cu::ptx)?;
+        let mut args = kernel.builder();
+        let width = width as u32;
+        args.arg(&x).arg(&w).arg(&mut output).arg(&width).arg(&self.0);
+        let cfg = LaunchConfig {
+            grid_dim: (count as u32 / width, 1, 1),
+            block_dim: (if width == 2816 { 256 } else { 128 }, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: one CTA per row, with the exact thread count for each validated width.
+        // The views are contiguous BF16 on this device. The stream tracks the inputs
+        // and output through enqueue. Each thread writes disjoint in-bounds features.
+        unsafe { args.launch(cfg) }.w()?;
+        Ok((CudaStorage::wrap_cuda_slice(output, dev), xl.shape().clone()))
+    }
+}
+
+pub(crate) fn expert_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
+    x.contiguous()?.apply_op2_no_bwd(weight, &ExpertNorm(eps))
+}

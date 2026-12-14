@@ -1,4 +1,4 @@
-//! Cortex's adaptive two-pass Gemma decoder (basal-engine 3.0.5, varloop.py and varloop_kernels.py).
+//! Cortex's adaptive two-pass Gemma decoder (varloop.py and varloop_graph_compact.py).
 
 use std::path::Path;
 
@@ -311,7 +311,7 @@ impl VarLoop {
         let first = (mid..end).try_fold(b2.clone(), |h, i| layer(i, h, None, workset.as_mut()))?;
         // As in needs_deep, a NaN probability cannot trigger an early exit.
         if self.probe.probability(&first)? >= self.config.default_exit_tau {
-            drop(workset);
+            drop((workset, anchor, b2));
             return self.coda(backend, first, |i, h| layer(i, h, None, None));
         }
         let reference = if self.runtime.p1_conf_guard > 0.0 || self.runtime.postcoda_clean_cd > 0.0 {
@@ -327,23 +327,24 @@ impl VarLoop {
         } else {
             None
         };
-        let selection = workset.map(Workset::select).transpose()?;
-        let select = |x: &Tensor| -> Result<Tensor> {
-            match &selection {
-                Some(s) => s.gather(x),
-                None => Ok(x.clone()),
+        // A full second pass consumes all three states. Only WorkSet needs the original
+        // core output again, to restore the positions it did not revisit.
+        let (anchor, b2, last, mut restore) = match workset {
+            Some(ws) => {
+                let s = ws.select()?;
+                (s.gather(anchor)?, s.gather(b2)?, s.gather(first.clone())?, Some((s, first)))
             }
+            None => (anchor, b2, first, None),
         };
-        let anchor = select(&anchor)?;
-        let b2 = select(&b2)?;
         let eps = self.config.rms_eps;
         let v2 = norm(&(&b2 - &anchor)?, None, eps)?.to_dtype(DType::F32)?;
-        let v3 = norm(&(select(&first)? - b2)?, None, eps)?.to_dtype(DType::F32)?;
+        let v3 = norm(&(last - b2)?, None, eps)?.to_dtype(DType::F32)?;
         let scale = 1.0 / (anchor.dim(D::Minus1)? as f64).sqrt();
         let scores = |v| -> Result<Tensor> { Ok((linear(v, &self.readers)? * scale)?) };
         let logits = Tensor::stack(&[scores(&v2)?, scores(&v3)?], 3)?;
         let beta = candle_nn::ops::softmax_last_dim(&logits)?.to_dtype(anchor.dtype())?.to_dtype(DType::F32)?;
         let mut h = anchor.broadcast_add(&self.pass_embed)?;
+        drop((anchor, logits));
         for (j, core) in self.layers.iter().enumerate() {
             let feedback = Feedback {
                 core,
@@ -351,12 +352,14 @@ impl VarLoop {
                 v3: &v3,
                 beta: beta.narrow(2, 4 * j, 4)?,
                 eps,
-                selection: selection.as_ref().map(|s| (s, j)),
+                selection: restore.as_mut().map(|(s, _)| s.next_layer()).transpose()?,
             };
             h = layer(start + j, h, Some(&feedback), None)?;
         }
-        if let Some(s) = selection {
-            h = s.merge(&first, &h)?;
+        drop((v2, v3, beta));
+        if let Some((s, first)) = restore {
+            s.replace(&first, &h)?;
+            h = first;
         }
         let deep = self.coda(backend, h, |i, h| layer(i, h, None, None))?;
         match reference {
@@ -374,18 +377,22 @@ pub(super) struct Feedback<'a> {
     v2: &'a Tensor,
     v3: &'a Tensor,
     beta: Tensor,
-    selection: Option<(&'a Selection, usize)>,
+    selection: Option<(&'a Selection, Kv)>,
     eps: f64,
 }
 
 impl Feedback<'_> {
     pub(super) fn positions(&self) -> Option<&[u32]> {
-        self.selection.map(|(s, _)| s.positions.as_slice())
+        self.selection.as_ref().map(|(s, _)| s.positions.as_slice())
     }
 
     pub(super) fn update_kv(&self, kv: Kv) -> Result<Kv> {
-        match self.selection {
-            Some((s, j)) => s.update_kv(j, kv),
+        match &self.selection {
+            Some((s, old)) => {
+                s.replace(&old.k, &kv.k)?;
+                s.replace(&old.v, &kv.v)?;
+                Ok(old.clone())
+            }
             None => Ok(kv),
         }
     }
@@ -414,13 +421,11 @@ impl Feedback<'_> {
         Ok(((keep * x.to_dtype(DType::F32)?)? + (gain * memory.to_dtype(DType::F32)?)?)?.to_dtype(dtype)?)
     }
 
-    pub(super) fn qkv(&self, x: &Tensor) -> Result<[Tensor; 3]> {
+    pub(super) fn qkv(&self, x: &Tensor, normalize: impl Fn(&Tensor) -> Result<Tensor>) -> Result<[Tensor; 3]> {
         let unit = norm(x, None, self.eps)?;
-        Ok([
-            self.mix(x, &unit, &self.core.q, 0)?,
-            self.mix(x, &unit, &self.core.k, 1)?,
-            self.mix(x, &unit, &self.core.v, 2)?,
-        ])
+        // Release each full-length mix once its normalized projection input is ready.
+        let input = |channel, i| normalize(&self.mix(x, &unit, channel, i)?);
+        Ok([input(&self.core.q, 0)?, input(&self.core.k, 1)?, input(&self.core.v, 2)?])
     }
 
     pub(super) fn feedforward(&self, x: &Tensor) -> Result<Tensor> {

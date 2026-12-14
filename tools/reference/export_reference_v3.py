@@ -1,12 +1,16 @@
-"""Export Basal 3.0.5 readouts for basal compare. Set BASAL_UPSTREAM to the
-checkout (and BASAL_UPSTREAM_REVISION for a copy without .git). --out must be new.
+"""Export Basal 3.0.6 or 3.0.5 readouts for basal compare. Set BASAL_UPSTREAM to
+the checkout (and BASAL_UPSTREAM_REVISION for a copy without .git). --out must be new.
 
 Eager Omni and Cortex use upstream forwards. --cortex-stream-fp32 keeps the
 original BF16 layers on CPU for eager FP32 on CPU or CUDA. This adaptation is
 required for eager Cortex Edge. It decodes the shipped U1 cache into FP32
 weights and does not simulate FP8 serving. Eager Bielik uses Hugging Face Llama
 with an explicit two-way mask. Use --mode fast or fast-nocompile on CUDA for
-the upstream LlamaGraph forward and compact Cortex.
+the upstream LlamaGraph forward and Cortex Compact (BF16 text only).
+Max Compact and Expert Compact require 3.0.6. Ultra Compact also runs on 3.0.5.
+Use --orders 1 for the shipped Compact calibration and BASAL_DEVICE=cuda:N to
+select a GPU. For Compact on 3.0.6, orders[].varloop records the selected pass,
+exit mode and padded batch shape alongside each order's logits.
 The captured logits require host copies, so these runs cannot measure latency.
 """
 import argparse
@@ -26,7 +30,7 @@ import numpy as np
 import torch
 import basal
 from basal import server
-from basal.engine import EagerBackend, two_way_rows
+from basal.engine import EagerBackend, is_u1a16_compact, two_way_rows
 from basal.prompt import RequestError, lang_of, model_two_way
 from basal.request import text_of
 from basal.varloop import VarLoopForward
@@ -35,7 +39,7 @@ from export_reference_v2 import pack_meta
 
 
 class BielikBackend(EagerBackend):
-    """3.0.5 has no eager two-way Llama. Keep its tokenizer and code readout."""
+    """Upstream has no eager two-way Llama. Keep its tokenizer and code readout."""
 
     def __init__(self, model_dir, dtype, device, **kwargs):
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -212,6 +216,29 @@ class Codes(list):
         super().__init__(ids)
         self.prompt = prompt
         self.logits = None
+        self.varloop = None
+
+
+def capture_compact(graph):
+    """Record the pass selected for each row and the batch shape seen by WorkSet."""
+    from basal.varloop_graph_compact import VarLoopGemma4Graph
+
+    if not isinstance(graph, VarLoopGemma4Graph) or graph.dev.type != "cuda" or graph.dtype != torch.bfloat16:
+        raise RuntimeError("expected the upstream Cortex Compact CUDA BF16 graph")
+    if graph.core_gate is None or graph.pass2_lora is None:
+        raise RuntimeError("Cortex Compact reference requires the shipped CoreGateHead and pass-2 LoRA")
+    forward = graph.forward_with_exit
+
+    def capture(ids, ro, readout, lids, **kwargs):
+        hidden, probs, passes = forward(ids, ro, readout, lids, **kwargs)
+        # Upstream returns the final pass after the confidence guard. The
+        # WorkSet threshold uses the padded length of this particular batch.
+        for codes, count in zip(lids, passes.tolist(), strict=True):
+            codes.varloop = dict(passes_used=count, mode=graph.last_exit_stats["mode"],
+                                 batch_size=ids.shape[0], padded_len=ids.shape[1])
+        return hidden, probs, passes
+
+    graph.forward_with_exit = capture
 
 
 def capture_logits(backend):
@@ -313,8 +340,11 @@ class ExportServer(server.Server):
             for perm, row, code, p in zip(perms, ids, codes, probs, strict=True):
                 if code.logits is None or not np.allclose(softmax(code.logits), p, rtol=0, atol=2e-6):
                     raise RuntimeError(f"captured logits disagree with upstream probabilities for {q['name']}")
-                orders.append(dict(perm=perm, prompt=code.prompt, input_ids=row, letter_ids=code,
-                                   letter_logits=code.logits, probs=p, two_way=next(flags)))
+                order = dict(perm=perm, prompt=code.prompt, input_ids=row, letter_ids=code,
+                             letter_logits=code.logits, probs=p, two_way=next(flags))
+                if code.varloop is not None:
+                    order["varloop"] = code.varloop
+                orders.append(order)
             yield dict(name=f"{q['name']}#{bi}" if multi else q["name"],
                        type="noul" if multi else q["type"], keys=["true", "false"] if multi else q["keys"],
                        options=options, lang=q["lang"], state_text=q["state"], question_text=question,
@@ -347,6 +377,14 @@ def cases(args, name):
 
 
 async def export(srv, args):
+    if args.device == "cuda" and getattr(srv.backend, "u1a16_compact", False):
+        # CUDA's current device is thread-local. Record completion events for
+        # asynchronous host reads on the same GPU as the Compact graph.
+        from concurrent.futures import ThreadPoolExecutor
+
+        device = srv.backend.varloop_graph.dev
+        pool = ThreadPoolExecutor(initializer=torch.cuda.set_device, initargs=(device,))
+        asyncio.get_running_loop().set_default_executor(pool)
     worker = asyncio.create_task(srv.worker())
     try:
         with (args.out / "bench.jsonl").open("w") as f:
@@ -374,8 +412,8 @@ async def export(srv, args):
 
 
 def revision():
-    if Path(basal.__file__).resolve().parent != UPSTREAM / "basal" or basal.__version__ != "3.0.5":
-        raise SystemExit("BASAL_UPSTREAM must point to the 3.0.5 source tree")
+    if Path(basal.__file__).resolve().parent != UPSTREAM / "basal" or basal.__version__ not in ("3.0.5", "3.0.6"):
+        raise SystemExit("BASAL_UPSTREAM must point to a 3.0.6 or 3.0.5 source tree")
     if (UPSTREAM / ".git").exists():
         rev = subprocess.check_output(["git", "-C", str(UPSTREAM), "rev-parse", "HEAD"], text=True).strip()
         return rev, "git"
@@ -391,7 +429,20 @@ def build_server(args):
         raise SystemExit("expected a two-way checkpoint without a prefix reading")
     model_type = json.loads((md / "config.json").read_text())["model_type"]
     llama = model_type == "llama"
-    argv = ["--model", str(md), "--name", meta["name"], "--mode", args.mode, "--device", args.device,
+    name = meta["name"]
+    if name in ("basal-cortex-1.0-max-compact", "basal-cortex-1.0-expert-compact") and basal.__version__ != "3.0.6":
+        raise SystemExit(f"{name} requires upstream 3.0.6")
+    packed = is_u1a16_compact(md)
+    if packed or name.endswith("-compact"):
+        # Without the physical marker the HF loader could initialise missing
+        # dense weights. GraphBackend selects varloop_graph_compact itself.
+        if not packed or not (md / "varloop.json").is_file():
+            raise SystemExit("Cortex Compact requires physical_compact metadata and varloop.json")
+        # GraphBackend clears the FP8 override for physical weights, but the
+        # server may still select CALIBRATION.fp8.json. Keep 3.0.5 replays intact.
+        if basal.__version__ == "3.0.6" and args.mode not in ("fast", "fast-nocompile"):
+            raise SystemExit("Cortex Compact reference requires --mode fast or fast-nocompile on CUDA with BF16")
+    argv = ["--model", str(md), "--name", name, "--mode", args.mode, "--device", args.device,
             "--dtype", args.dtype, "--orders", args.orders, "--stall-s", "off"]
     if args.media:
         argv += ["--media", "on"]
@@ -399,14 +450,14 @@ def build_server(args):
         if llama:
             argv += ["--llama-graph", "on"]
         return ExportServer(server.parser().parse_args(argv))
-    edge = meta["name"] in EDGE_CACHES
+    edge = name in EDGE_CACHES
     if (md / "u1a16_gauge_meta.json").exists() and not edge:
         raise SystemExit("eager does not support this U1 checkpoint; use --mode fast on CUDA for Compact")
     if edge and not args.cortex_stream_fp32:
         raise SystemExit("upstream eager ignores the Edge U1 cache; use --cortex-stream-fp32 or a CUDA graph mode")
     if args.cortex_stream_fp32:
         if (model_type not in ("gemma4_text", "gemma4_unified_text") or not (md / "varloop.json").is_file()
-                or not meta["name"].startswith("basal-cortex-1.0-") or meta.get("option_isolation")):
+                or not name.startswith("basal-cortex-1.0-") or meta.get("option_isolation")):
             raise SystemExit("--cortex-stream-fp32 requires a Cortex 1.0 Gemma 4 text checkpoint")
         # An explicit file makes upstream retain temperatures but reject
         # thresholds certified only for the FP8 engine.
@@ -464,7 +515,8 @@ def main():
     if a.mode != "eager" and (a.device != "cuda" or a.dtype != "bfloat16" or a.media):
         ap.error("graph reference requires --device cuda --dtype bfloat16 and text inputs")
     rev, provenance = revision()
-    a.out.mkdir(parents=True, exist_ok=False)
+    if a.out.exists():
+        ap.error(f"{a.out} already exists")
     if a.dtype == "float32":
         torch.set_float32_matmul_precision("highest")
         torch.backends.cudnn.allow_tf32 = False
@@ -473,7 +525,11 @@ def main():
     be = srv.backend
     if a.dtype == "float32" and any(p.is_floating_point() and p.dtype != torch.float32 for p in be.model.parameters()):
         raise RuntimeError("FP32 reference contains non-FP32 parameters")
+    compact = basal.__version__ == "3.0.6" and getattr(be, "u1a16_compact", False)
+    if compact:
+        capture_compact(be.varloop_graph)
     capture_logits(be)
+    a.out.mkdir(parents=True, exist_ok=False)
     asyncio.run(export(srv, a))
     warning = server.without_local_paths(srv.cal_unvalidated, (a.model,)) if srv.cal_unvalidated else None
     execution = dict(mode=a.mode, forward_device=a.device, backend=type(be).__name__,
@@ -482,6 +538,11 @@ def main():
                      quant=srv.quant, matmul_precision=torch.get_float32_matmul_precision(),
                      cuda_tf32_allowed=torch.backends.cuda.matmul.allow_tf32,
                      cudnn_tf32_allowed=torch.backends.cudnn.allow_tf32)
+    if compact:
+        graph = be.varloop_graph
+        execution.update(forward="basal.varloop_graph_compact.VarLoopGemma4Graph", forward_device=str(graph.dev),
+                         token_budget=be.TOKEN_BUDGET, chunk_long=graph.chunk_long,
+                         workset_min_len=graph.rt_cfg.workset_min_len)
     if isinstance(be, StreamedCortexBackend):
         execution.update(forward="adapted upstream eager VarLoopForward with FP32 layer streaming",
                          master_weights="CPU BF16 with shipped U1 overrides" if be.varloop.u1 else "CPU BF16",

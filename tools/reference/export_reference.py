@@ -235,7 +235,8 @@ def versions():
     v = dict(python=platform.python_version(), torch=torch.__version__, transformers=transformers.__version__,
              tokenizers=tokenizers.__version__)
     if torch.cuda.is_available():
-        v.update(torch_cuda=torch.version.cuda, gpu=torch.cuda.get_device_name(0))
+        # A server started with BASAL_DEVICE=cuda:N pins its current device.
+        v.update(torch_cuda=torch.version.cuda, gpu=torch.cuda.get_device_name())
     try:
         import mlx.core as mx
         import mlx_lm

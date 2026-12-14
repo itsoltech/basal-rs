@@ -8,7 +8,7 @@ przestrzeń danych.
 [Format rekordu i cykl życia zlecenia](../contracts/batches/openapi.json)
 nawiązują do OpenAI Batch API. Rekordy obsługują wyłącznie `POST /v1/basal`.
 `/v1/systemone` w batchu zwraca błąd. Przykłady obsługi plików i zleceń
-zawiera [dokumentacja czterech SDK dla API 3.0.5](SDK.md#batch-i-files-api).
+zawiera [dokumentacja czterech SDK dla API 3.0.6](SDK.md#batch-i-files-api).
 
 Przed aktualizacją sprawdź [wersję planera w katalogu modeli](#zmiana-wersji-planera).
 W plikach JSONL zastosuj te same [zmiany pytań](TASKS.md) co w API online.

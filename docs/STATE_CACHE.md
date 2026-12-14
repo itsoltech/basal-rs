@@ -55,7 +55,7 @@ K/V mają format FP32. Gdy wymaga tego kernel CUDA, silnik utrzymuje też
 dwie składowe FP16 każdej wartości. Po wczytaniu pliku oblicza je z tych
 samych danych FP32. Przy `16` bez katalogu działa dotychczasowy cache.
 
-Wariant `8` stosuje grupowanie z upstream 3.0.5. Dla kluczy grupuje po 128
+Wariant `8` stosuje grupowanie z upstream 3.0.6. Dla kluczy grupuje po 128
 tokenów jednego kanału. Ostatnią grupę dopełnia ostatnim tokenem. Dla wartości
 grupuje po 64 kanały jednego tokenu, a przy szerokości głowy niepodzielnej
 przez 64 używa całej głowy. Każda grupa ma minimum i krok w FP16 oraz

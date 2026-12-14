@@ -358,22 +358,38 @@ pub struct Engine<B: Backend> {
     stop: Option<StopToken>,
 }
 
+/// Prompt preparation without a model. No execution profile or logits are available.
+pub struct NoBackend;
+
+impl Backend for NoBackend {
+    fn describe(&self) -> Value {
+        json!({"backend": "none"})
+    }
+
+    fn letter_logits(&mut self, _: &[&Packed], _: &[&[Vec<u32>]]) -> Result<Vec<Vec<Vec<f32>>>> {
+        bail!("this command does not load the model")
+    }
+}
+
+impl Engine<NoBackend> {
+    /// Keep the manifest's verified planning thresholds without claiming a GPU execution mode.
+    pub fn for_planning(manifest: ModelManifest) -> Result<Self> {
+        Self::from_manifest(manifest, NoBackend)
+    }
+}
+
 impl<B: Backend> Engine<B> {
     pub fn new(mut manifest: ModelManifest, backend: B) -> Result<Self> {
         // A library caller can load a generic manifest before choosing a CUDA implementation.
         if manifest.two_way.is_some()
-            && manifest.calibration_provenance.content_sha256.is_some()
-            && manifest.calibration_unvalidated.is_none()
+            && (manifest.fused_u1_default || manifest.calibration_provenance.content_sha256.is_some())
         {
-            let execution = backend.describe();
-            if !manifest.matches_projection_mode(&execution) {
-                ensure!(
-                    !manifest.calibration_provenance.strict,
-                    "native FP8/U1 is not certified by the supplied calibration"
-                );
-                manifest.invalidate_limits("native FP8/U1 execution is not certified, only temperatures retained");
-            }
+            manifest.bind_projection_mode(&backend.describe())?;
         }
+        Self::from_manifest(manifest, backend)
+    }
+
+    fn from_manifest(manifest: ModelManifest, backend: B) -> Result<Self> {
         let tok = BasalTokenizer::load_for(&manifest.dir.join("tokenizer.json"), manifest.chat_style)?;
         if manifest.chat_style != ChatStyle::Qwen35 && tok.token_id(&manifest.bos_token).is_none() {
             bail!("bos token {} is not in the vocabulary", manifest.bos_token);
@@ -1017,7 +1033,9 @@ impl<B: Backend> Engine<B> {
     /// (first round, then the final round of grouped large choices), as a server batches waiting requests.
     pub fn run_plans(&mut self, plans: &[&RequestPlan]) -> Result<Vec<PlanOutput>> {
         self.check_stop()?;
+        let compact = self.manifest.compact_plan();
         for plan in plans {
+            ensure!(plan.compact == compact, "request plan and engine disagree on Compact model or calibration");
             ensure!(
                 plan.isolated_prompts == self.manifest.two_way.is_some(),
                 "request plan and engine disagree on two-way reading"
@@ -1897,6 +1915,8 @@ pub struct RequestPlan {
     pub(crate) reread: Option<reread::Settings>,
     /// A two-way model charges and executes each option order separately even when the record falls back.
     pub(crate) isolated_prompts: bool,
+    /// A plan can freeze calibrated thresholds before a diagnostic backend is selected.
+    pub(crate) compact: Option<Box<crate::manifest::CompactPlan>>,
     /// Effective trained-exit policy frozen at planning, None for a plain backend.
     pub early_exit: Option<String>,
     pub thinking: crate::thinking::ThinkRequest,

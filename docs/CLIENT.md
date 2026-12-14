@@ -10,7 +10,7 @@ Przykłady z `jq` wymagają jego instalacji. Modele i semantyka decyzji: [SYSTEM
 ## Wybór interfejsu
 
 Domyślnie klient używa TypeSafe System One. Flaga `--upstream` wybiera
-[natywne API Basal 3.0.5](SYSTEM_ONE.md#v1basal) dla `--ask`, `--template`
+[natywne API Basal 3.0.6](SYSTEM_ONE.md#v1basal) dla `--ask`, `--template`
 i `--request`. Działa również z `--local`. Klient HTTP zawsze wysyła JSON
 na ścieżkę wybraną flagą, niezależnie od ustawienia `--systemone-dialect` serwera.
 
@@ -353,6 +353,9 @@ zgodności lokalnie/HTTP ani wydajności. E2E i inferencja wymagają osobnej, up
 ## Nowe modele i media
 
 Przykładowe aliasy modeli to `2.0-mini`, `2.0-4.5B`, `3.0-mini`, `3.0-max`, `omni-mini` i `omni-max`.
+W przypadku [Cortex Compact](UPSTREAM_3.0.md#max-compact-i-expert-compact)
+klient rozwija np. `--model cortex-1.0-max-compact` do nazwy
+`basal-cortex-1.0-max-compact` w żądaniu HTTP.
 Lokalny klient domyślnie wybiera `basal-2.0-4.5B`. Stare aliasy wskazują modele basal-1.5.
 Lokalny klient przyjmuje `--orders 1|2|auto|2leN` i `--media` na omni CUDA.
 `--dtype auto` dobiera precyzję do modelu i sprzętu.

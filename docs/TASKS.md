@@ -1,4 +1,4 @@
-# Migracja z eksperymentalnych zadań do Basala 3.0.5
+# Migracja z eksperymentalnych zadań do Basala 3.0.6
 
 Natywne API wycofało cztery typy pytań. Domyślnie żądanie z takim pytaniem
 zwraca HTTP 422. Usuń również pole `facts` z żądania. Każda jego obecność,
@@ -38,7 +38,7 @@ nie został spełniony. W przeciwnym razie `noul` podaje P(tak), a `abstain: tru
 oznacza, że decyzja wymaga sprawdzenia. Dawne progi automatyzacji zadań nie
 przenoszą się na nowe pytania. Zweryfikuj jakość na danych swojej aplikacji.
 
-Zobacz [natywne API](SYSTEM_ONE.md#v1basal) i [migrację SDK](SDK.md#api-305).
+Zobacz [natywne API](SYSTEM_ONE.md#v1basal) i [migrację SDK](SDK.md#api-306).
 
 ## Etykieta zastępcza w `multi`
 

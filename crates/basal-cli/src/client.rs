@@ -49,7 +49,7 @@ impl InputFormat {
 pub(super) struct ClientArgs {
     #[command(flatten)]
     model_options: crate::model_options::ModelOptions,
-    /// Use native Basal 3.0.5 (/v1/basal over HTTP) instead of TypeSafe System One
+    /// Use native Basal 3.0.6 (/v1/basal over HTTP) instead of TypeSafe System One
     #[arg(long)]
     upstream: bool,
     /// Question about stdin; noul by default, or choice/score/multi with options below
