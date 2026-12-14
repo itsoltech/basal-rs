@@ -50,7 +50,7 @@ struct Weights {
     varloop: Option<varloop::VarLoop>,
     #[cfg(feature = "cuda")]
     empty_mask_group: Tensor,
-    embed: Option<Tensor>,
+    embed: Option<packed::Embedding>,
     norm: Option<Tensor>,
     unit_norm: Tensor,
     layers: Vec<Layer>,
@@ -76,6 +76,8 @@ pub struct GemmaBackend {
     cfg: GemmaConfig,
     two_way: Option<TwoWay>,
     host_layers: usize,
+    chunk_long: bool,
+    packed_experts: bool,
     weights: Arc<OnStage<Weights>>,
     /// Only the controller owns following stages; their helpers use their local weights and device.
     following: Vec<GemmaBackend>,
@@ -220,6 +222,13 @@ impl GemmaBackend {
             "host layers require a two-way Gemma model and cannot exceed its layer count"
         );
         let packed = packed::PackedWeights::open(dir, cfg)?;
+        let chunk_long = packed.as_ref().is_some_and(packed::PackedWeights::chunk_long);
+        let experts = packed.as_ref().filter(|weights| weights.packed_experts());
+        ensure!(
+            !chunk_long || (dev.is_cuda() && precision.compute() == DType::BF16),
+            "Max Compact and Expert Compact require CUDA BF16"
+        );
+        ensure!(experts.is_none() || host_layers == 0, "Expert Compact requires all experts on CUDA");
         #[cfg(feature = "cuda")]
         let fp8_layers = fp8::layers(cfg, &dev, two_way.is_some(), precision, host_layers, packed.as_ref())?;
         let varloop = if cfg.text_only {
@@ -326,7 +335,11 @@ impl GemmaBackend {
             let qd = c.heads.checked_mul(c.head_dim).context("query dimension overflow")?;
             let kvd = c.kv_heads.checked_mul(c.head_dim).context("KV dimension overflow")?;
             layers.push(Layer {
-                moe: cfg.moe.as_ref().map(|_| moe::Moe::load(cfg, &get)).transpose()?,
+                moe: cfg
+                    .moe
+                    .as_ref()
+                    .map(|_| moe::Moe::load(cfg, &get, experts.map(|weights| (weights, i, &dev))))
+                    .transpose()?,
                 input_norm: get("input_layernorm.weight", &[h])?,
                 post_attn_norm: get("post_attention_layernorm.weight", &[h])?,
                 pre_mlp_norm: get("pre_feedforward_layernorm.weight", &[h])?,
@@ -399,7 +412,7 @@ impl GemmaBackend {
                     .flatten();
                 Some(match compressed {
                     Some(weight) => weight,
-                    None => load(&key, shape)?,
+                    None => packed::Embedding::Dense(load(&key, shape)?),
                 })
             } else {
                 None
@@ -446,6 +459,8 @@ impl GemmaBackend {
             cfg: cfg.clone(),
             two_way,
             host_layers,
+            chunk_long,
+            packed_experts: experts.is_some(),
             precision,
             attention_dtype: DType::F32,
             optimized: false,
@@ -1066,7 +1081,7 @@ impl GemmaBackend {
                 .embed
                 .as_ref()
                 .context("Gemma embedding missing on this stage")?
-                .index_select(&indices, 0)?
+                .rows(&indices)?
                 .to_dtype(dt)?
                 .reshape((batch, n, self.cfg.hidden))?;
             x = (x * rounded((self.cfg.hidden as f64).sqrt(), dt))?;
@@ -1384,7 +1399,7 @@ impl GemmaBackend {
             .embed
             .as_ref()
             .context("Gemma embedding missing on this stage")?
-            .index_select(&code_ids, 0)?
+            .rows(&code_ids)?
             .to_dtype(DType::F32)?;
         Ok(((h.matmul(&head.t()?)? / self.cfg.softcap)?.tanh()? * self.cfg.softcap)?)
     }
@@ -1958,6 +1973,10 @@ impl Backend for GemmaBackend {
             description["encoder_weights"] = Value::Null;
             description["encoder_compute"] = Value::Null;
         }
+        if self.chunk_long && self.readout == Readout::Bf16Rounded {
+            description["readout_bf16_rounded"] = json!(true);
+            description["readout"] = json!("FP32 code rows, final logit softcap, BF16 rounding");
+        }
         if self.host_layers > 0 {
             description["gemma_host_layers"] = json!(self.host_layers);
         }
@@ -1983,6 +2002,8 @@ impl Backend for GemmaBackend {
             cfg: self.cfg.clone(),
             two_way: self.two_way,
             host_layers: self.host_layers,
+            chunk_long: self.chunk_long,
+            packed_experts: self.packed_experts,
             following: self.following.iter().map(Self::fork).collect::<Result<_>>()?,
             range: self.range.clone(),
             lineage: self.lineage.clone(),

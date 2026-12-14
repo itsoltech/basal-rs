@@ -343,7 +343,7 @@ enum Cmd {
     },
     /// Answer one System One request and print the response
     Decide {
-        /// Use the native 3.0.5 dialect of /v1/basal
+        /// Use the native 3.0.6 dialect of /v1/basal
         #[arg(long)]
         upstream: bool,
         #[command(flatten)]
@@ -1561,6 +1561,7 @@ fn run() -> Result<()> {
             for ((mc, manifest), placement) in c.models.iter().zip(&manifests).zip(&placements) {
                 let quantization: Quantization =
                     mc.quantization.parse().with_context(|| format!("model {}", manifest.name))?;
+                mc.check_compact(&manifest.name, cfg!(feature = "cuda"))?;
                 config::check_architecture(manifest, quantization, placement.split().is_some())?;
                 if mc.model_options.exits_enabled() {
                     let readout = g.readout()?;

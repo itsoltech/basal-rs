@@ -138,7 +138,7 @@ impl Registry {
             let digest = signature["signature_sha256"].as_str().context("missing routing signature")?.to_owned();
             signatures.insert(alias.clone(), signature);
             let capabilities = json!({
-                "version":"3.0.5","engine_version":concat!("basal-rs/",env!("CARGO_PKG_VERSION")),
+                "version":crate::upstream::VERSION,"engine_version":concat!("basal-rs/",env!("CARGO_PKG_VERSION")),
                 "model":alias,"mode":"cascade","endpoints":endpoints,
                 "question_types":["choice","noul","score"],"decisions_question_types":[],
                 "options":{"min":2,"max":max_options},

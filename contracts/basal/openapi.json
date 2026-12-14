@@ -3,7 +3,7 @@
   "info": {
     "title": "Native Basal HTTP API for basal-rs SDKs",
     "version": "0.6.0",
-    "description": "Native basal-rs HTTP API, aligned with upstream 3.0.5. Named review cascades are a basal-rs extension. The /v1/systemone alias applies only in the upstream dialect. Model limits are available from /v1/capabilities. Criterion order matters. Evidence offsets count Unicode code points. The contract, engine and SDK packages are versioned independently.",
+    "description": "Native basal-rs HTTP API, aligned with upstream 3.0.6. Named review cascades are a basal-rs extension. The /v1/systemone alias applies only in the upstream dialect. Model limits are available from /v1/capabilities. Criterion order matters. Evidence offsets count Unicode code points. The contract, engine and SDK packages are versioned independently.",
     "license": {
       "name": "Apache-2.0"
     }
