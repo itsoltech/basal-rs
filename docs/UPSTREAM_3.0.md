@@ -43,7 +43,12 @@ basal serve --model cortex-1.0-expert-compact
 
 Rozmiary pochodzą z [opisu wydania upstream](https://github.com/rkinas/basal/blob/v3.0.6/docs/RELEASE_NOTES_3_0_6.md).
 Zapotrzebowanie na VRAM zależy też od długości promptu i buforów roboczych.
-[Porównanie z grafem CUDA BF16](../reports/upstream-306-2026-12-14/README.md) potwierdziło po 49 zgodnych decyzji. W Expert Compact różnica prawdopodobieństwa sięgnęła 12,89 punktu procentowego. Przed włączeniem progów sprawdź je na własnych danych.
+[Max Compact](../reports/upstream-306-2026-12-14/README.md) wskazał tę samą
+opcję co graf CUDA BF16 w 49 z 49 odczytów. Po zmianie obliczeń uwagi i RMSNorm
+[Expert Compact](../reports/compact-numerics-2026-12-14/README.md) uzyskał
+85 z 85 zgodnych wyborów. W Expert największa różnica prawdopodobieństwa
+wyniosła 3,96 punktu procentowego. W jednym przypadku tylko Rust przekroczył
+próg 0,90. Przed włączeniem automatyzacji sprawdź progi na własnych danych.
 
 - Użyj `dtype: auto` lub `dtype: bf16` z domyślnymi `quantization: none` i
   `state_cache_mb: 0`. Silnik automatycznie wybiera `fused` dla spakowanych
