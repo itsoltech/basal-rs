@@ -665,8 +665,9 @@ enum Cmd {
     GemmSearch {
         #[command(flatten)]
         m: ModelArgs,
-        #[arg(long, default_value = "f16")]
-        dtype: String,
+        /// Projection precision. Max Compact and Expert Compact require bf16. Other models default to f16.
+        #[arg(long, value_parser = ["f16", "bf16"])]
+        dtype: Option<String>,
         #[arg(long)]
         out: PathBuf,
         /// Largest M class (classes: multiples of 16 up to 512, then of 128)
@@ -1379,6 +1380,7 @@ fn run() -> Result<()> {
             for model in &mut c.models {
                 model.model_options.apply_cli(&g.model_options);
                 model.model_options.validate()?;
+                model.media |= g.media;
                 model.orders = model.orders.clone().or_else(|| g.orders.clone());
             }
             match &source {
@@ -1618,7 +1620,7 @@ fn run() -> Result<()> {
                 for devices in instances {
                     let mg = GpuArgs {
                         model_options: mc.model_options.clone(),
-                        media: mc.media || g.media,
+                        media: mc.media,
                         orders: mc.orders.clone(),
                         dtype: mc.dtype.clone(),
                         inference_mode: if isolate { "accurate".into() } else { mc.inference_mode.clone() },
@@ -1703,6 +1705,11 @@ fn run() -> Result<()> {
         Cmd::GemmSearch { m, dtype, out, max_m, m_classes, invariant, device } => {
             #[cfg(feature = "cuda")]
             {
+                let manifest = ModelManifest::load(&m.dir()?)?;
+                let compact = models::fused_compact(&manifest.name).is_some();
+                let dtype = dtype.as_deref().unwrap_or(if compact { "bf16" } else { "f16" });
+                anyhow::ensure!(!compact || dtype == "bf16", "{} requires --dtype bf16", manifest.name);
+                let shapes = gemm_artifact::projection_shapes(&manifest)?;
                 let classes: Vec<usize> = if !m_classes.is_empty() {
                     m_classes
                 } else if invariant {
@@ -1710,14 +1717,14 @@ fn run() -> Result<()> {
                 } else {
                     (16..=512).step_by(16).chain((640..=max_m).step_by(128)).collect()
                 };
-                let shapes = gemm_artifact::projection_shapes(&ModelManifest::load(&m.dir()?)?)?;
-                let t = basal_gpu::gemm_search(&classes, &shapes, &dtype, invariant, device)?;
+                let t = basal_gpu::gemm_search(&classes, &shapes, dtype, invariant, device)?;
                 write_json(&out, &t)?;
             }
             #[cfg(not(feature = "cuda"))]
             bail!(
-                "gemm-search needs a CUDA build ({}, {dtype}, {}, {max_m}, {m_classes:?}, {invariant}, {device})",
+                "gemm-search needs a CUDA build ({}, {}, {}, {max_m}, {m_classes:?}, {invariant}, {device})",
                 m.model,
+                dtype.as_deref().unwrap_or("default"),
                 out.display()
             );
         }

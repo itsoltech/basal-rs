@@ -618,21 +618,32 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
         let mut bytes = 0u64;
         // q8_0 / q4_k: the weight estimate needs the model's config.json (local or cached)
         let mut model_dir = None;
-        let missing_sidecar = |dir: &Path| {
-            packed?;
-            config::CORTEX_FILES.iter().copied().find(|f| !dir.join(f).is_file())
-        };
+        let mut snapshot = snapshot.filter(|dir| config::has_model_files(dir));
+        if let (Some(entry), Some(dir)) = (packed, m.path.as_deref().or(snapshot.as_deref())) {
+            match missing_cortex_file(dir, entry) {
+                Ok(None) => {}
+                Ok(Some(_)) if m.path.is_none() => snapshot = None,
+                Ok(Some(file)) => {
+                    r.fail(
+                        "models",
+                        format!("{}: missing {file}", config::describe(m)),
+                        "restore the Cortex files from the same checkpoint revision",
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    r.fail(
+                        "models",
+                        format!("{}: {error:#}", config::describe(m)),
+                        "check the Edge checkpoint metadata",
+                    );
+                    continue;
+                }
+            }
+        }
         match (&m.path, &m.repo) {
             (Some(p), _) => match basal_core::checkpoint::bytes(p) {
                 Ok(md) => {
-                    if let Some(file) = missing_sidecar(p) {
-                        r.fail(
-                            "models",
-                            format!("{}: missing {file}", config::describe(m)),
-                            "restore the Cortex files from the same checkpoint revision",
-                        );
-                        continue;
-                    }
                     bytes += md;
                     model_dir = Some(p.clone());
                     r.ok("models", format!("{}: local, {:.1} GB", crate::term::P(&p), md as f64 / GB));
@@ -646,7 +657,7 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             (None, Some(repo)) => {
                 let size = config::known_size_gb(m).map(|g| (g * GB) as u64);
                 let at = m.revision.as_deref().unwrap_or("main");
-                match snapshot.filter(|dir| config::has_model_files(dir) && missing_sidecar(dir).is_none()) {
+                match snapshot {
                     Some(dir) => {
                         let b = basal_core::checkpoint::bytes(&dir).unwrap_or(0);
                         bytes += b;
@@ -924,6 +935,23 @@ fn check_routing(r: &mut Report, c: &ServeConfig, names: &[String]) {
         format!("{missing} manifest(s) unavailable, {gap}"),
         "make the missing basal.json files available locally and run `basal doctor` again",
     );
+}
+
+/// Edge ships its packed projections separately. Only the exact cache selected by the GPU loader counts.
+fn missing_cortex_file(dir: &Path, entry: &CatalogEntry) -> Result<Option<String>> {
+    if let Some(&file) = config::CORTEX_FILES.iter().find(|file| !dir.join(file).is_file()) {
+        return Ok(Some(file.to_owned()));
+    }
+    if !entry.name().ends_with("-edge") {
+        return Ok(None);
+    }
+    let basal_core::architecture::Architecture::Gemma4(cfg) = architecture(dir)? else {
+        anyhow::bail!("Edge requires Gemma 4");
+    };
+    let gauge = basal_core::manifest::U1Gauge::load(dir, &cfg)?.context("missing U1 gauge")?;
+    anyhow::ensure!(gauge.name() == entry.name(), "U1 metadata does not match the Cortex checkpoint");
+    let cache = format!("u1_a16_cache_{}_emb0.safetensors", gauge.spec());
+    Ok((!dir.join(&cache).is_file()).then_some(cache))
 }
 
 /// For packed or host-backed models the download size cannot stand in for resident weights.
