@@ -14,6 +14,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/kernels.cu");
     println!("cargo:rerun-if-changed=src/gemma/moe/compact.cuh");
+    println!("cargo:rerun-if-changed=src/gemma/moe/attention.cuh");
+    println!("cargo:rerun-if-changed=src/gemma/compact_norm.cuh");
     println!("cargo:rerun-if-changed=src/gemma/fp8.cu");
     println!("cargo:rerun-if-env-changed=CUDA_COMPUTE_CAP");
     println!("cargo:rerun-if-env-changed=CUDA_COMPUTE_CAPS");

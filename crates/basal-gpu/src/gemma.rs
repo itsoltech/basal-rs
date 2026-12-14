@@ -590,7 +590,8 @@ impl GemmaBackend {
             return Err(crate::InferenceConfigError::CacheInitialized);
         }
         crate::inference::check_plan(plan)?;
-        if plan.kernel_set() != crate::KernelSet::V1 {
+        let expected = if self.packed_experts { crate::KernelSet::GemmaExpertCompactV1 } else { crate::KernelSet::V1 };
+        if plan.kernel_set() != expected {
             return Err(crate::InferenceConfigError::PlanMismatch("Gemma kernel set"));
         }
         if plan.precision() != self.precision || plan.readout() != self.readout {
@@ -617,6 +618,10 @@ impl GemmaBackend {
         self.optimized = policy.ops != crate::plan::GemmaOps::Reference;
     }
 
+    fn expert_fused(&self) -> bool {
+        self.packed_experts && self.optimized
+    }
+
     fn decoder_norm(&self, x: &Tensor, weight: Option<&Tensor>, eps: f64) -> Result<Tensor> {
         if self.optimized && matches!(x.dtype(), DType::F16 | DType::BF16) {
             let unit = if weight.is_none() {
@@ -625,6 +630,10 @@ impl GemmaBackend {
                 None
             };
             if let Some(w) = weight.or(unit.as_ref()).filter(|w| w.dtype() == x.dtype()) {
+                #[cfg(feature = "cuda")]
+                if self.packed_experts && matches!(w.elem_count(), 256 | 512 | 2816) {
+                    return Ok(crate::gemma_ops::expert_norm(x, w, eps as f32)?);
+                }
                 // Candle's CUDA half-precision kernels convert both operands to FP32,
                 // with the same reduction and affine multiplication as its FP32 kernel.
                 // Only the final store rounds to the output dtype; avoid the three explicit casts.
@@ -724,7 +733,13 @@ impl GemmaBackend {
             let mut mlp = self.mlp(&input, l, feedback.map(|f| f.adapters()))?;
             drop(input);
             if let Some(moe) = &l.moe {
-                mlp = moe.forward(ff, &mlp, self.cfg.rms_eps)?;
+                mlp = moe.forward(ff, &mlp, self.cfg.rms_eps, |x, w| {
+                    if self.expert_fused() {
+                        self.decoder_norm(x, Some(w), self.cfg.rms_eps)
+                    } else {
+                        norm(x, Some(w), self.cfg.rms_eps)
+                    }
+                })?;
             }
             drop(mixed);
             let mut x = (residual + self.decoder_norm(&mlp, Some(&l.post_mlp_norm), self.cfg.rms_eps)?)?;
@@ -1108,6 +1123,20 @@ impl GemmaBackend {
         // keeps each matrix independent. Media prompts are restricted to batch=1 in step.
         // The tile bound below includes the full batch, so score workspace stays bounded.
         let k_len = kv.k.dim(1)?;
+        #[cfg(feature = "cuda")]
+        if self.expert_fused()
+            && batch == 1
+            && n > 1
+            && n == k_len
+            && offset == 0
+            && kv.start == 0
+            && mask.positions.is_none()
+            && mask.padding.is_none()
+            && matches!((c.sliding, c.head_dim), (true, 256) | (false, 512))
+        {
+            let window = if c.sliding { self.cfg.sliding_window } else { 0 };
+            return Ok(crate::gemma_ops::expert_attention(q, &kv.k, &kv.v, window, mask.two_way)?);
+        }
         let group_readout = self.packed_experts || (self.chunk_long && k_len > Self::LONG_PROMPT);
         if group_readout && batch == 1 && n == 1 && c.heads > c.kv_heads {
             return self.grouped_readout(q, kv, c, offset, mask);
@@ -2057,6 +2086,11 @@ impl Backend for GemmaBackend {
             description["chunk_kv_retention"] = Value::Null;
             description["encoder_weights"] = Value::Null;
             description["encoder_compute"] = Value::Null;
+        }
+        if self.expert_fused() {
+            description["attention_kernel"] = json!("expert_compact_online_bf16_v1");
+            description["softmax"] = json!("online FP32, BF16 weights before PV, FP32 readout attention");
+            description["query_tile_max"] = json!(16);
         }
         if self.chunk_long && self.readout == Readout::Bf16Rounded {
             description["readout_bf16_rounded"] = json!(true);

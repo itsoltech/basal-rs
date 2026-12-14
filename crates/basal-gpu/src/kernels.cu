@@ -2336,3 +2336,5 @@ U1_GEMM(compact_fp32_scale_64, 4, 4, false)
 #undef U1_GEMM
 
 #include "gemma/moe/compact.cuh"
+#include "gemma/moe/attention.cuh"
+#include "gemma/compact_norm.cuh"

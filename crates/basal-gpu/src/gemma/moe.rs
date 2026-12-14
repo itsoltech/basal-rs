@@ -127,22 +127,28 @@ impl Moe {
 
     // In a gated pass, residual here is the raw feed-forward mix before either
     // pre-norm. The caller applies the common post-norm and adds the skip path.
-    pub(super) fn forward(&self, residual: &Tensor, dense_output: &Tensor, eps: f64) -> Result<Tensor> {
+    pub(super) fn forward(
+        &self,
+        residual: &Tensor,
+        dense_output: &Tensor,
+        eps: f64,
+        normalize: impl Fn(&Tensor, &Tensor) -> Result<Tensor>,
+    ) -> Result<Tensor> {
         ensure!(residual.shape() == dense_output.shape(), "Gemma MoE branch shape mismatch");
         if residual.elem_count() == 0 {
             return Ok(residual.clone());
         }
         let x = residual.reshape(((), residual.dim(D::Minus1)?))?;
         let (ids, weights) = self.route(&x, eps)?;
-        let input = norm(&x, Some(&self.pre_experts), eps)?;
+        let input = normalize(&x, &self.pre_experts)?;
         let sparse = match &self.experts {
             Experts::Dense { gate_up, down } => self.dense_experts(&input, &ids, &weights, gate_up, down)?,
             #[cfg(feature = "cuda")]
             Experts::Compact(experts) => experts.forward(&input, &ids, &weights, self.top_k)?,
         };
         let sparse = sparse.reshape(residual.shape())?;
-        let dense = norm(dense_output, Some(&self.post_dense), eps)?;
-        Ok((dense + norm(&sparse, Some(&self.post_experts), eps)?)?)
+        let dense = normalize(dense_output, &self.post_dense)?;
+        Ok((dense + normalize(&sparse, &self.post_experts)?)?)
     }
 }
 

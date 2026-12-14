@@ -407,6 +407,10 @@ static GEMMA_TWO_WAY: Profile = gemma(
     },
 );
 
+// Separate the Expert Compact online attention plan from the shared two-way profile.
+static EXPERT_COMPACT: Profile =
+    Profile { id: "cortex-expert-compact.v1", kernel_set: KernelSet::GemmaExpertCompactV1, ..GEMMA_TWO_WAY };
+
 static OMNI_PICO: Profile = Profile {
     id: "basal-omni-pico.v4",
     kernel_set: KernelSet::Qwen35V4,
@@ -609,7 +613,7 @@ pub static CATALOG: [CatalogEntry; 26] = [
         "Remek/basal-cortex-1.0-expert-compact",
         "57ee4ce3a55f415017b7ed508f2f0b21018d29de",
         14.71,
-        &GEMMA_TWO_WAY,
+        &EXPERT_COMPACT,
     ),
     entry(
         ModelId::Cortex10Ultra,
