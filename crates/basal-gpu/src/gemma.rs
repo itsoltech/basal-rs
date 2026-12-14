@@ -2088,9 +2088,10 @@ impl Backend for GemmaBackend {
             description["encoder_compute"] = Value::Null;
         }
         if self.expert_fused() {
-            description["attention_kernel"] = json!("expert_compact_online_bf16_v1");
+            description["attention_kernel"] = json!(basal_core::calibration::EXPERT_ATTENTION_KERNEL);
             description["softmax"] = json!("online FP32, BF16 weights before PV, FP32 readout attention");
             description["query_tile_max"] = json!(16);
+            description["prefill_attention_operands"] = json!("BF16");
         }
         if self.chunk_long && self.readout == Readout::Bf16Rounded {
             description["readout_bf16_rounded"] = json!(true);

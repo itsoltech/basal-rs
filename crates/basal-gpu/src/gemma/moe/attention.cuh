@@ -33,8 +33,8 @@ __device__ __forceinline__ void compact_attention(const unsigned *q, const unsig
         }
         // Rescale the old partial result and denominator when the maximum changes.
         // A trailing causal block can be completely masked for an earlier row.
-        // FA2 subtracts raw maxima for alpha but scales both operands separately
-        // for the exponentials. Triton works in base two throughout.
+        // Both paths keep maxima in base two and combine the four lane sums
+        // once per row. This is not a bitwise reproduction of either reduction.
         constexpr float log2e = 1.4426950408889634f;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -47,40 +47,25 @@ __device__ __forceinline__ void compact_attention(const unsigned *q, const unsig
                     const int col = base + j * 8 + p * 2 + u;
                     float &x = dots[j][i * 2 + u];
                     bool valid = col < n && (full || col <= pos) && (!sliding || pos - col < window);
-                    x = valid ? (sliding ? x : __fmul_rn(x, log2e)) : -INFINITY;
+                    x = valid ? __fmul_rn(x, log2e) : -INFINITY;
                     m = fmaxf(m, x);
                 }
             }
             m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 2));
             m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 1));
             const float ref = m == -INFINITY ? 0.f : m;
-            float alpha = exp2f((maximum[i] - ref) * (sliding ? log2e : 1.f));
+            float alpha = exp2f(maximum[i] - ref);
             maximum[i] = m;
-            float total = sliding ? sum[i] * alpha : 0.f;
+            sum[i] *= alpha;
 #pragma unroll
             for (int j = 0; j < C; ++j) {
 #pragma unroll
                 for (int u = 0; u < 2; ++u) {
                     float &x = dots[j][i * 2 + u];
-                    x = sliding ? exp2f(__fmul_rn(x, log2e) - __fmul_rn(ref, log2e)) : exp2f(x - ref);
-                    if constexpr (sliding)
-                        total += x;
+                    x = exp2f(x - ref);
+                    sum[i] += x;
                 }
             }
-            if constexpr (!sliding) {
-                // Match Triton's reduction within each eight-key fragment, then
-                // across the four fragments, before adding the previous tile.
-                float partial[4];
-#pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    float y = dots[j][i * 2] + dots[j][i * 2 + 1];
-                    y += __shfl_xor_sync(0xffffffff, y, 2);
-                    y += __shfl_xor_sync(0xffffffff, y, 1);
-                    partial[j] = y;
-                }
-                total = fmaf(sum[i], alpha, (partial[0] + partial[2]) + (partial[1] + partial[3]));
-            }
-            sum[i] = total;
 #pragma unroll
             for (int d = 0; d < 32; ++d) {
                 acc[d][i * 2] *= alpha;
@@ -108,20 +93,14 @@ __device__ __forceinline__ void compact_attention(const unsigned *q, const unsig
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         float s = sum[i];
-        if constexpr (sliding) {
-            s += __shfl_xor_sync(0xffffffff, s, 2);
-            s += __shfl_xor_sync(0xffffffff, s, 1);
-        }
-        auto scale = [&](float x) {
-            if constexpr (sliding)
-                return x * (1.f / s);
-            return __fdividef(x, s);
-        };
+        s += __shfl_xor_sync(0xffffffff, s, 2);
+        s += __shfl_xor_sync(0xffffffff, s, 1);
+        const float inv = 1.f / s;
         if (row + 8 * i < n) {
 #pragma unroll
             for (int d = 0; d < 32; ++d) {
                 o[((row + 8 * i) * heads + h) * (D / 2) + dv / 2 + 4 * d + p] =
-                    u1_pair(scale(acc[d][i * 2]), scale(acc[d][i * 2 + 1]));
+                    u1_pair(acc[d][i * 2] * inv, acc[d][i * 2 + 1] * inv);
             }
         }
     }

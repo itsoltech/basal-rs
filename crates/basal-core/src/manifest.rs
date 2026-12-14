@@ -590,7 +590,7 @@ impl ModelManifest {
                 && execution["precision"] == "Bf16"
                 && execution["u1_gemm"] == "fused"
                 && execution["gemma_fp8"].is_null()
-                && self.varloop.as_ref().is_some_and(|point| point.matches_compact_runtime(&execution["varloop"]));
+                && self.varloop.as_ref().is_some_and(|point| point.matches_compact_runtime(execution));
         }
         native.is_some_and(|mode| mode["row_fp8"] == true) == (execution["gemma_fp8"] == "row")
             && native.is_some_and(|mode| mode["fused_u1"] == true) == (execution["u1_gemm"] == "fused")

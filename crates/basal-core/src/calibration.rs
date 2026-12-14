@@ -417,8 +417,11 @@ pub struct VarLoopPoint {
     pub options: Value,
 }
 
-/// Max and Expert Compact always use FP32 attention products. Only these two switches
-/// distinguish a diagnostic fit from the published CUDA BF16 operating point.
+/// Native Expert Compact attention identity for diagnostic fits and runtime validation.
+pub const EXPERT_ATTENTION_KERNEL: &str = "expert_compact_online_bf16_v1";
+
+/// Both Compact models accumulate attention products in FP32. Expert Compact
+/// also binds its BF16 operand rounding to a versioned kernel for native fits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CompactArithmetic {
     rounded: bool,
@@ -459,6 +462,9 @@ impl CompactArithmetic {
             mode["readout_bf16_rounded"] = self.rounded.into();
             mode["fused_rope"] = self.fused_rope.into();
             mode["attention_products"] = "F32".into();
+            if self.fused_rope && options.contains_key("expert_format") {
+                mode["attention_kernel"] = EXPERT_ATTENTION_KERNEL.into();
+            }
         }
         options.insert("basal_rs".into(), mode);
         Ok(())
@@ -485,7 +491,12 @@ impl VarLoopPoint {
     }
 
     /// The Gemma decoder stores the exit and confidence thresholds as f32.
-    pub(crate) fn matches_compact_runtime(&self, runtime: &Value) -> bool {
+    pub(crate) fn matches_compact_runtime(&self, execution: &Value) -> bool {
+        let runtime = &execution["varloop"];
+        let online = self.options.get("expert_format").is_some() && execution["fused_rope"] == true;
+        if execution.get("attention_kernel").and_then(Value::as_str) != online.then_some(EXPERT_ATTENTION_KERNEL) {
+            return false;
+        }
         let threshold = |value: &Value| value.as_f64().map(|n| n as f32);
         runtime["passes"] == self.passes
             && threshold(&runtime["exit_tau"]) == Some(self.exit_tau as f32)
