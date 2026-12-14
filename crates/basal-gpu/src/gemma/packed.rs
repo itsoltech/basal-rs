@@ -182,11 +182,11 @@ impl PackedWeights {
     pub(super) fn open(dir: &Path, cfg: &GemmaConfig) -> Result<Option<Self>> {
         let Some(gauge) = U1Gauge::load(dir, cfg)? else { return Ok(None) };
         let shards = if gauge.physical_compact() {
-            basal_core::checkpoint::files(dir)?.iter().map(|p| Shard::open(p)).collect::<Result<_>>()?
+            Self::open_compact(dir, cfg, &gauge)?
         } else {
             vec![Shard::edge(dir, &gauge)?]
         };
-        let weights = Self {
+        Ok(Some(Self {
             #[cfg(feature = "cuda")]
             fused: match std::env::var_os("BASAL_U1_GEMM") {
                 None => gauge.chunk_long().then_some(cuda::Fused::Compact),
@@ -197,25 +197,21 @@ impl PackedWeights {
             },
             gauge,
             shards,
-        };
-        if weights.gauge.physical_compact() {
-            weights.check_compact_keys(cfg)?;
-        }
-        Ok(Some(weights))
+        }))
     }
 
-    /// Reject missing pairs, undeclared packed tensors and dense copies of packed
-    /// weights before uploading the checkpoint. Each read also checks dtype and shape.
-    fn check_compact_keys(&self, cfg: &GemmaConfig) -> Result<()> {
+    /// Validate shard assignments and the packed layout before uploading any weights.
+    /// Each read also checks dtype and shape.
+    fn open_compact(dir: &Path, cfg: &GemmaConfig, gauge: &U1Gauge) -> Result<Vec<Shard>> {
         let mut expected = BTreeSet::new();
         let mut require = |module: &str| {
             expected.insert(format!("{module}.qweight"));
             expected.insert(format!("{module}.scales"));
         };
-        if self.gauge.u1_embed() {
+        if gauge.u1_embed() {
             require("model.embed_tokens");
         }
-        for &i in self.gauge.u1_layers() {
+        for &i in gauge.u1_layers() {
             let layer = &cfg.layers[i];
             for name in ["self_attn.q_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"] {
                 require(&format!("model.layers.{i}.{name}"));
@@ -227,14 +223,29 @@ impl PackedWeights {
                 }
             }
         }
-        if self.packed_experts() {
+        if gauge.packed_experts() {
             for i in 0..cfg.layers.len() {
                 require(&format!("model.layers.{i}.experts.gate_up_proj"));
                 require(&format!("model.layers.{i}.experts.down_proj"));
             }
         }
-        for shard in &self.shards {
-            for key in shard.header.offset_keys() {
+        let mut shards = Vec::new();
+        for (path, indexed) in basal_core::checkpoint::shards(dir)? {
+            let shard = Shard::open(&path)?;
+            let keys = shard.header.offset_keys();
+            if !indexed.is_empty() {
+                for key in &indexed {
+                    ensure!(
+                        !key.is_empty() && shard.header.info(key).is_some(),
+                        "invalid weight_map entry {key:?} for {}",
+                        path.display()
+                    );
+                }
+                // Both loaders read by name across all shards, so no tensor may bypass the index.
+                ensure!(keys.len() == indexed.len(), "unindexed tensor in {}", path.display());
+            }
+            for key in keys {
+                ensure!(!key.ends_with(".bias"), "unsupported Compact bias {key}");
                 if key.ends_with(".qweight")
                     || key.ends_with(".scales")
                     || key.ends_with(".row_scale")
@@ -243,26 +254,27 @@ impl PackedWeights {
                     ensure!(expected.remove(&key), "unexpected or duplicate U1 tensor {key}");
                 } else {
                     ensure!(
-                        self.keys(&key).is_none() && !(self.gauge.u1_embed() && key == "lm_head.weight"),
+                        Self::keys(gauge, &key).is_none() && !(gauge.u1_embed() && key == "lm_head.weight"),
                         "unexpected dense copy of U1 tensor {key}"
                     );
                 }
             }
+            shards.push(shard);
         }
         if let Some(key) = expected.first() {
             bail!("missing U1 tensor {key}");
         }
-        Ok(())
+        Ok(shards)
     }
 
-    fn keys(&self, name: &str) -> Option<(String, String, Part)> {
+    fn keys(gauge: &U1Gauge, name: &str) -> Option<(String, String, Part)> {
         let module = name.strip_suffix(".weight")?;
-        if module == "model.embed_tokens" && self.gauge.u1_embed() {
+        if module == "model.embed_tokens" && gauge.u1_embed() {
             return Some((format!("{module}.qweight"), format!("{module}.scales"), Part::Whole));
         }
         let (layer, projection) = module.strip_prefix("model.layers.")?.split_once('.')?;
         let layer: usize = layer.parse().ok()?;
-        if !self.gauge.u1_layers().contains(&layer) {
+        if !gauge.u1_layers().contains(&layer) {
             return None;
         }
         let (key, part) = match projection {
@@ -275,7 +287,7 @@ impl PackedWeights {
             "mlp.up_proj" => ("gu", Part::Up),
             _ => return None,
         };
-        if self.gauge.physical_compact() {
+        if gauge.physical_compact() {
             Some((format!("{module}.qweight"), format!("{module}.scales"), part))
         } else {
             Some((format!("L{layer}.{key}.q"), format!("L{layer}.{key}.s"), part))
@@ -343,7 +355,7 @@ impl PackedWeights {
     pub(super) fn projection(&self, name: &str, shape: &[usize], dtype: DType, dev: &Device) -> Result<Option<Matrix>> {
         #[cfg(feature = "cuda")]
         ensure!(self.fused.is_none() || dtype == DType::BF16, "fused U1 GEMM requires BF16 compute precision");
-        let Some((q, scales, part)) = self.keys(name) else {
+        let Some((q, scales, part)) = Self::keys(&self.gauge, name) else {
             return Ok(None);
         };
         let &[rows, cols] = shape else { bail!("U1 tensor {name} must be a matrix") };
