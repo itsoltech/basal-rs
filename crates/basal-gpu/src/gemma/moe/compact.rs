@@ -9,7 +9,7 @@ use candle_core::cuda_backend::{
 use candle_core::{op::BackpropOp, CudaStorage, Device, Layout, Storage, Tensor};
 use half::{bf16, f16};
 
-use super::super::packed::{PackedWeights, ROTATION};
+use super::super::packed::{rotate, PackedWeights};
 use crate::fused::cu;
 
 const CHUNK: usize = 4096;
@@ -194,7 +194,7 @@ impl<'a> Routes<'a> {
         let pairs = self.weights.len();
         let rows = if down { pairs } else { pairs / self.top as usize };
         let count = elements(pairs, n)?;
-        let rotated = rotate(self.dev, x, rows, k)?;
+        let rotated = rotate(self.dev, x, rows.try_into()?, k.try_into()?)?;
         let (q_storage, q_layout) = stack.codes.storage_and_layout();
         let (s_storage, s_layout) = stack.scales.storage_and_layout();
         let codes = view::<u8>(self.dev, &q_storage, q_layout)?;
@@ -217,23 +217,6 @@ impl<'a> Routes<'a> {
         unsafe { args.launch(config) }.w()?;
         Ok(out)
     }
-}
-
-fn rotate(dev: &CudaDevice, input: &CudaView<'_, bf16>, rows: usize, k: usize) -> Result<CudaSlice<u32>> {
-    ensure!(input.len() == elements(rows, k)?, "invalid Gemma expert rotation shape");
-    let padded = elements(rows.next_multiple_of(16), k)?;
-    let kernel = kernel(dev, "gemma_u1_rotate_bf16")?;
-    // SAFETY: the rotation initializes all padded BF16 pairs in this owned
-    // allocation before the grouped projection reads it on the same stream.
-    let mut out = unsafe { dev.alloc::<u32>(padded / 2)? };
-    let (m, k) = (rows as u32, k as u32);
-    let mut args = kernel.builder();
-    args.arg(input).arg(&mut out).arg(&m).arg(&k).arg(&ROTATION);
-    // SAFETY: input is pair-aligned, k is a multiple of 64, and both counts
-    // fit u32. Four warps write disjoint 16x16 tiles including the zero tail.
-    // ROTATION is 16 u16s by value. Both buffers outlive enqueue on this stream.
-    unsafe { args.launch(grid((padded as u32).div_ceil(4 * 16 * 16), 1, 128)) }.w()?;
-    Ok(out)
 }
 
 fn gelu_mul(dev: &CudaDevice, gu: &CudaSlice<bf16>, pairs: usize) -> Result<CudaSlice<bf16>> {

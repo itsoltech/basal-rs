@@ -1336,7 +1336,7 @@ impl GemmaBackend {
             let rotary = self.rotary(n, c, offset, positions, &mut rotations)?;
             // VarLoop's final coda layer feeds only the decision at the last unpadded token.
             // Keep K/V over the full prompt, including in the causal fallback.
-            let readout = (self.chunk_long || self.packed_experts) && i + 1 == self.cfg.layers.len();
+            let readout = self.chunk_long && i + 1 == self.cfg.layers.len();
             let first = if readout { n - 1 } else { 0 };
             let normalize = |v: &Tensor| self.decoder_norm(v, Some(&l.input_norm), self.cfg.rms_eps);
             let [q, k, v] = match feedback {

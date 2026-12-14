@@ -16,7 +16,7 @@ use safetensors::{tensor::Metadata, Dtype};
 #[cfg(feature = "cuda")]
 mod cuda;
 #[cfg(feature = "cuda")]
-pub(super) use cuda::ROTATION;
+pub(super) use cuda::rotate;
 
 /// Scratch for one immutable input on the current lane. Only the active format allocates a buffer.
 #[derive(Default)]

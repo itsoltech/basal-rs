@@ -377,6 +377,14 @@ def cases(args, name):
 
 
 async def export(srv, args):
+    if args.device == "cuda" and getattr(srv.backend, "u1a16_compact", False):
+        # CUDA's current device is thread-local. Record completion events for
+        # asynchronous host reads on the same GPU as the Compact graph.
+        from concurrent.futures import ThreadPoolExecutor
+
+        device = srv.backend.varloop_graph.dev
+        pool = ThreadPoolExecutor(initializer=torch.cuda.set_device, initargs=(device,))
+        asyncio.get_running_loop().set_default_executor(pool)
     worker = asyncio.create_task(srv.worker())
     try:
         with (args.out / "bench.jsonl").open("w") as f:

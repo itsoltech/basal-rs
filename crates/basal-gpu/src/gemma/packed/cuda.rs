@@ -3,7 +3,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use candle_core::backend::BackendDevice;
 use candle_core::cuda_backend::{
-    cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg},
+    cudarc::driver::{CudaSlice, CudaView, LaunchConfig, PushKernelArg},
     CudaDevice, CudaStorageSlice, WrapErr,
 };
 use candle_core::{op::BackpropOp, CudaStorage, DType, Shape, Storage, Tensor, TensorId};
@@ -29,7 +29,7 @@ const SIGNS: [[i32; 16]; 4] = {
 };
 
 // U1Rotation in kernels.cu. X @ R^T uses a row of R for each output channel.
-pub(in crate::gemma) const ROTATION: [u16; 16] = {
+const ROTATION: [u16; 16] = {
     let mut masks = [0; 16];
     let mut row = 0;
     while row < 16 {
@@ -216,33 +216,14 @@ impl Packed {
     }
 
     fn rotate(&self, x: &Tensor, m: u32, k: u32) -> Result<CudaSlice<u32>> {
-        ensure!(m > 0 && k > 0 && k.is_multiple_of(32), "invalid U1 activation dimensions");
-        let padded = m.div_ceil(16).checked_mul(16).and_then(|v| v.checked_mul(k)).context("U1 activation overflow")?;
-        ensure!((padded as usize).checked_mul(2).is_some(), "U1 rotation byte count overflow");
         // The rotation loads pairs of BF16 values as u32, including for a contiguous slice.
         let x = if x.layout().start_offset().is_multiple_of(2) { x.contiguous()? } else { x.force_contiguous()? };
         let (storage, layout) = x.storage_and_layout();
         let Storage::Cuda(input) = &*storage else { bail!("fused U1 GEMM requires CUDA activations") };
         let (start, end) = layout.contiguous_offsets().context("non-contiguous U1 input")?;
         let input = input.as_cuda_slice::<half::bf16>()?.try_slice(start..end).context("invalid U1 input range")?;
-        ensure!(start.is_multiple_of(2) && input.len() == (m * k) as usize, "invalid U1 activation layout");
-        let kernel = cu::func(&self.device, "gemma_u1_rotate_bf16", "basal_fused", cu::ptx)?;
-        // SAFETY: this fresh CUDA allocation holds the entire padded tile array.
-        // The rotation below initializes it before its first read on the same stream.
-        let mut rotated = unsafe { self.device.alloc::<u32>(padded as usize / 2)? };
-        let mut args = kernel.builder();
-        args.arg(&input).arg(&mut rotated).arg(&m).arg(&k).arg(&ROTATION);
-        let config = LaunchConfig {
-            grid_dim: (padded.div_ceil(4 * 16 * 16), 1, 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: four warps write disjoint 16x16 BF16 tiles, zeroing missing rows.
-        // Input is an aligned M x K view, K is divisible by 32 and padded indexing
-        // fits u32. U1Rotation is 16 u16s passed by value. Both buffers live through
-        // enqueue and all uses and releases are ordered on this thread's CUDA stream.
-        unsafe { args.launch(config) }.w()?;
-        Ok(rotated)
+        ensure!(start.is_multiple_of(2), "unaligned U1 activation");
+        rotate(&self.device, &input, m, k)
     }
 
     pub(super) fn gemm(
@@ -299,4 +280,31 @@ impl Packed {
         let output = CudaStorage::wrap_cuda_slice(output, self.device.clone());
         Ok(Tensor::from_storage(Storage::Cuda(output), shape, BackpropOp::none(), false))
     }
+}
+
+/// Callers supply a pair-aligned view of BF16 activations on this CUDA stream.
+pub(in crate::gemma) fn rotate(
+    dev: &CudaDevice,
+    input: &CudaView<'_, half::bf16>,
+    m: u32,
+    k: u32,
+) -> Result<CudaSlice<u32>> {
+    ensure!(m > 0 && k > 0 && k.is_multiple_of(32), "invalid U1 activation dimensions");
+    let padded = m.div_ceil(16).checked_mul(16).and_then(|v| v.checked_mul(k)).context("U1 activation overflow")?;
+    ensure!((padded as usize).checked_mul(2).is_some(), "U1 rotation byte count overflow");
+    ensure!(input.len() == (m * k) as usize, "invalid U1 activation layout");
+    let kernel = cu::func(dev, "gemma_u1_rotate_bf16", "basal_fused", cu::ptx)?;
+    // SAFETY: this fresh CUDA allocation holds the entire padded tile array.
+    // The rotation below initializes it before its first read on the same stream.
+    let mut rotated = unsafe { dev.alloc::<u32>(padded as usize / 2)? };
+    let mut args = kernel.builder();
+    args.arg(input).arg(&mut rotated).arg(&m).arg(&k).arg(&ROTATION);
+    let config =
+        LaunchConfig { grid_dim: (padded.div_ceil(4 * 16 * 16), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+    // SAFETY: four warps write disjoint 16x16 BF16 tiles, zeroing missing rows.
+    // Input is an aligned M x K view, K is divisible by 32 and padded indexing
+    // fits u32. U1Rotation is 16 u16s passed by value. Both buffers live through
+    // enqueue and all uses and releases are ordered on this thread's CUDA stream.
+    unsafe { args.launch(config) }.w()?;
+    Ok(rotated)
 }
