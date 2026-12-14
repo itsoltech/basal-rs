@@ -657,8 +657,8 @@ enum Cmd {
         /// `ui.capture_requests` in YAML); needs --ui and --auth
         #[arg(long)]
         ui_capture_requests: bool,
-        /// `release_date` reported by GET /v1/models (default: the release date upstream basal v1.5.0 reports)
-        #[arg(long, default_value = "2026-10-05")]
+        /// `release_date` reported by GET /v1/models (default: the upstream engine release date)
+        #[arg(long, default_value = crate::upstream::RELEASE_DATE)]
         release_date: String,
     },
     /// CUDA: exhaustive cuBLASLt configuration search for the projection shapes; writes the table for --gemm-table

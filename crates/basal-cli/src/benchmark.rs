@@ -136,7 +136,7 @@ impl Server {
             systemone_dialect: crate::serve::SystemOneDialect::TypeSafe,
             log_decisions: None,
             addr,
-            release_date: "2026-10-05".into(),
+            release_date: crate::upstream::RELEASE_DATE.into(),
             max_inflight: options.max_inflight,
             max_large_inflight: options.max_large_inflight,
             default_model: None,

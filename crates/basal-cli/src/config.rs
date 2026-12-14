@@ -194,7 +194,7 @@ fn default_max_large_inflight() -> usize {
     crate::serve::DEFAULT_MAX_LARGE_INFLIGHT
 }
 fn default_release_date() -> String {
-    "2026-10-05".into()
+    crate::upstream::RELEASE_DATE.into()
 }
 fn default_long_slice_ms() -> u64 {
     100

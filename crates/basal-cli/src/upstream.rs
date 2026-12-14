@@ -52,6 +52,7 @@ pub(crate) enum Command {
 }
 
 pub(crate) const VERSION: &str = "3.0.6";
+pub(crate) const RELEASE_DATE: &str = "2026-12-14";
 
 const SETUP: &str =
     "Set BASAL_PYTHON to the absolute path of a Python interpreter with basal-engine==3.0.6 and basal-sdk==3.0.6. \

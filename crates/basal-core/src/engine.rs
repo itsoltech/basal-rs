@@ -1033,7 +1033,14 @@ impl<B: Backend> Engine<B> {
     /// (first round, then the final round of grouped large choices), as a server batches waiting requests.
     pub fn run_plans(&mut self, plans: &[&RequestPlan]) -> Result<Vec<PlanOutput>> {
         self.check_stop()?;
+        let compact = self.manifest.compact_arithmetic();
         for plan in plans {
+            ensure!(
+                plan.compact_arithmetic == compact
+                    && (compact.is_none()
+                        || plan.calibration_unvalidated == self.manifest.calibration_unvalidated.is_some()),
+                "request plan and engine disagree on Compact arithmetic or calibration"
+            );
             ensure!(
                 plan.isolated_prompts == self.manifest.two_way.is_some(),
                 "request plan and engine disagree on two-way reading"
@@ -1913,6 +1920,8 @@ pub struct RequestPlan {
     pub(crate) reread: Option<reread::Settings>,
     /// A two-way model charges and executes each option order separately even when the record falls back.
     pub(crate) isolated_prompts: bool,
+    /// A plan can freeze calibrated thresholds before a diagnostic backend is selected.
+    pub(crate) compact_arithmetic: Option<crate::calibration::CompactArithmetic>,
     /// Effective trained-exit policy frozen at planning, None for a plain backend.
     pub early_exit: Option<String>,
     pub thinking: crate::thinking::ThinkRequest,

@@ -582,19 +582,28 @@ impl ModelManifest {
             && native.is_some_and(|mode| mode["fused_u1"] == true) == (execution["u1_gemm"] == "fused")
     }
 
+    pub(crate) fn compact_arithmetic(&self) -> Option<CompactArithmetic> {
+        self.fused_u1_default.then(|| {
+            self.varloop
+                .as_ref()
+                .and_then(|point| CompactArithmetic::read(&point.options["basal_rs"]))
+                .unwrap_or(CompactArithmetic::PUBLISHED)
+        })
+    }
+
     /// Compare the advertised operating point with the backend's effective mode.
     pub fn matches_projection_mode(&self, execution: &Value) -> bool {
         if !self.matches_projections(execution) {
             return false;
         }
-        if !self.fused_u1_default {
-            return true;
-        }
-        let advertised = self.varloop.as_ref().and_then(|point| CompactArithmetic::read(&point.options["basal_rs"]));
-        CompactArithmetic::read(execution) == Some(advertised.unwrap_or(CompactArithmetic::PUBLISHED))
+        self.compact_arithmetic().is_none_or(|profile| CompactArithmetic::read(execution) == Some(profile))
     }
 
     pub(crate) fn bind_projection_mode(&mut self, execution: &Value) -> Result<()> {
+        ensure!(
+            !self.fused_u1_default || self.rules.is_none() || self.matches_projection_mode(execution),
+            "Compact decision rules were bound to a different execution mode"
+        );
         let mut compatible = self.matches_projections(execution);
         if self.fused_u1_default && compatible {
             // Advertise the actual operating point even during an uncalibrated fit or a fork.
