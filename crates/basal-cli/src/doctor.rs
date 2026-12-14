@@ -11,7 +11,8 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use crate::benchmark::WeightBytes;
-use crate::config::{self, ServeConfig};
+use crate::config::{self, short_revision, ServeConfig};
+use crate::models::CatalogEntry;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Level {
@@ -551,6 +552,33 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
     // the backend of `basal serve`: this build's, or the CUDA build of the Linux package
     let cuda = cfg!(feature = "cuda") || crate::paths::cuda_binary().is_some();
     for m in &c.models {
+        let snapshot = match (&m.path, &m.repo) {
+            (None, Some(repo)) => config::cached_snapshot(repo, m.revision.as_deref()),
+            _ => None,
+        };
+        let name = manifest_name(r, m, snapshot.as_deref());
+        // Before download, the repository identifies a catalog entry. Routing always requires the actual manifest.
+        let packed = match &name {
+            Some(name) => crate::models::by_name(name),
+            None => m.repo.as_deref().and_then(crate::models::by_repo),
+        }
+        .filter(|e| e.requires_u1());
+        if let (Some(routing), Some(name)) = (&c.routing, name) {
+            if let Err(e) = routing.validate_model_options(&name, m) {
+                r.fail("models", format!("{e:#}"), "correct this model's options or remove it from the cascade");
+            }
+            manifest_names.push(name);
+        }
+        if let Some(entry) = packed {
+            if let Err(e) = m.check_compact(entry.name(), cuda) {
+                r.fail(
+                    "models",
+                    format!("{}: {e:#}", config::describe(m)),
+                    "use one CUDA device with dtype auto or bf16 and the default Compact settings",
+                );
+                continue;
+            }
+        }
         // the check `basal serve` makes before any download (with its default kernel set, fused)
         let checked = config::check_quantization(&config::describe(m), &m.quantization, &m.dtype, "fused", cuda);
         let quantization = match checked {
@@ -590,18 +618,21 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
         let mut bytes = 0u64;
         // q8_0 / q4_k: the weight estimate needs the model's config.json (local or cached)
         let mut model_dir = None;
-        let snapshot = match (&m.path, &m.repo) {
-            (None, Some(repo)) => config::cached_snapshot(repo, m.revision.as_deref()),
-            _ => None,
+        let missing_sidecar = |dir: &Path| {
+            packed?;
+            config::CORTEX_FILES.iter().copied().find(|f| !dir.join(f).is_file())
         };
-        if let Some(routing) = &c.routing {
-            if let Some(name) = routing_model(r, routing, m, snapshot.as_deref()) {
-                manifest_names.push(name);
-            }
-        }
         match (&m.path, &m.repo) {
             (Some(p), _) => match basal_core::checkpoint::bytes(p) {
                 Ok(md) => {
+                    if let Some(file) = missing_sidecar(p) {
+                        r.fail(
+                            "models",
+                            format!("{}: missing {file}", config::describe(m)),
+                            "restore the Cortex files from the same checkpoint revision",
+                        );
+                        continue;
+                    }
                     bytes += md;
                     model_dir = Some(p.clone());
                     r.ok("models", format!("{}: local, {:.1} GB", crate::term::P(&p), md as f64 / GB));
@@ -615,11 +646,11 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             (None, Some(repo)) => {
                 let size = config::known_size_gb(m).map(|g| (g * GB) as u64);
                 let at = m.revision.as_deref().unwrap_or("main");
-                match snapshot.filter(|dir| config::has_model_files(dir)) {
+                match snapshot.filter(|dir| config::has_model_files(dir) && missing_sidecar(dir).is_none()) {
                     Some(dir) => {
                         let b = basal_core::checkpoint::bytes(&dir).unwrap_or(0);
                         bytes += b;
-                        r.ok("models", format!("{repo}@{}: cached, {:.1} GB", short(at), b as f64 / GB));
+                        r.ok("models", format!("{repo}@{}: cached, {:.1} GB", short_revision(at), b as f64 / GB));
                         model_dir = Some(dir);
                     }
                     None => {
@@ -631,10 +662,10 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
                             match size {
                                 Some(s) => format!(
                                     "{repo}@{}: {:.1} GB to download at the first start",
-                                    short(at),
+                                    short_revision(at),
                                     s as f64 / GB
                                 ),
-                                None => format!("{repo}@{}: to download at the first start", short(at)),
+                                None => format!("{repo}@{}: to download at the first start", short_revision(at)),
                             },
                         );
                     }
@@ -667,9 +698,14 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
         match placement.split() {
             None => {
                 let estimate = if cuda && quantization == basal_gpu::Quantization::None {
-                    cuda_weight_bytes(r, m, model_dir.as_deref(), bytes)
+                    cuda_weight_bytes(r, m, model_dir.as_deref(), packed, bytes)
                         .inspect_err(|e| {
-                            r.info("models", format!("{}: weight estimate unavailable ({e:#})", config::describe(m)))
+                            let message = format!("{}: weight estimate unavailable ({e:#})", config::describe(m));
+                            if packed.is_some() && model_dir.is_some() {
+                                r.fail("models", message, "check the packed model metadata and dtype");
+                            } else {
+                                r.info("models", message);
+                            }
                         })
                         .ok()
                 } else {
@@ -824,37 +860,28 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
     check_routing(r, c, &manifest_names);
 }
 
-/// Read only the identity used by the router. Loading the full manifest can hash checkpoint weights.
-fn routing_model(
-    r: &mut Report,
-    routing: &config::Routing,
-    model: &config::ModelConfig,
-    snapshot: Option<&Path>,
-) -> Option<String> {
+/// Read only the identity used for placement and routing. A full manifest can hash checkpoint weights.
+fn manifest_name(r: &mut Report, model: &config::ModelConfig, snapshot: Option<&Path>) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Manifest {
         name: String,
     }
 
     let dir = model.path.as_deref().or_else(|| snapshot.filter(|d| d.join("basal.json").is_file()))?;
-    let manifest = std::fs::read(dir.join("basal.json"))
-        .context("reading basal.json")
-        .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).context("parsing basal.json"));
-    let name = match manifest {
-        Ok(manifest) => manifest.name,
+    let manifest = std::fs::File::open(dir.join("basal.json")).context("reading basal.json").and_then(|file| {
+        serde_json::from_reader::<_, Manifest>(std::io::BufReader::new(file)).context("parsing basal.json")
+    });
+    match manifest {
+        Ok(manifest) => Some(manifest.name),
         Err(e) => {
             r.fail(
                 "models",
-                format!("{}: cannot verify routing ({e:#})", config::describe(model)),
+                format!("{}: cannot identify model ({e:#})", config::describe(model)),
                 "provide a valid basal.json with the physical model name",
             );
-            return None;
+            None
         }
-    };
-    if let Err(e) = routing.validate_model_options(&name, model) {
-        r.fail("models", format!("{e:#}"), "correct this model's options or remove it from the cascade");
     }
-    Some(name)
 }
 
 fn check_routing(r: &mut Report, c: &ServeConfig, names: &[String]) {
@@ -904,27 +931,33 @@ fn cuda_weight_bytes(
     r: &mut Report,
     m: &config::ModelConfig,
     dir: Option<&Path>,
+    packed: Option<&CatalogEntry>,
     checkpoint: u64,
 ) -> Result<WeightBytes> {
     let host_layers = m.model_options.gemma_host_layers.unwrap_or(0);
     let Some(dir) = dir else {
-        use crate::models::ModelId::{Cortex10Edge, Cortex10ExpertEdge, Cortex10UltraCompact, Cortex10UltraEdge};
-        let model = m.repo.as_deref().and_then(crate::models::by_repo).map(|k| k.id);
-        let packed =
-            matches!(model, Some(Cortex10Edge | Cortex10ExpertEdge | Cortex10UltraEdge | Cortex10UltraCompact));
-        anyhow::ensure!(host_layers == 0 && !packed && checkpoint > 0, "model metadata not downloaded");
+        anyhow::ensure!(host_layers == 0 && packed.is_none() && checkpoint > 0, "model metadata not downloaded");
         return Ok(WeightBytes::gpu_only(checkpoint));
     };
     if basal_core::manifest::TwoWay::load(dir)?.is_none() {
+        anyhow::ensure!(packed.is_none(), "packed Cortex requires two_way");
         return Ok(WeightBytes::gpu_only(checkpoint));
     }
     let arch = architecture(dir)?;
     let basal_core::architecture::Architecture::Gemma4(cfg) = &arch else {
+        anyhow::ensure!(packed.is_none(), "packed Cortex requires Gemma 4");
         return Ok(WeightBytes::gpu_only(checkpoint));
     };
+    let gauge = basal_core::manifest::U1Gauge::load(dir, cfg)?;
+    if let Some(entry) = packed {
+        anyhow::ensure!(
+            gauge.as_ref().is_some_and(|g| g.name() == entry.name()),
+            "U1 metadata does not match the Cortex checkpoint"
+        );
+    }
     // Gemma auto selects BF16 or FP16, both with the same storage size.
     let precision = basal_gpu::model_precision(&m.dtype, &arch)?;
-    let bytes = crate::benchmark::gemma_decoder_bytes(dir, cfg, host_layers, precision)?;
+    let bytes = crate::benchmark::gemma_decoder_bytes(cfg, gauge.as_ref(), host_layers, precision)?;
     r.info(
         "models",
         format!(
@@ -1105,14 +1138,6 @@ fn split_bytes(
     }
 }
 
-fn short(rev: &str) -> &str {
-    if rev.len() == 40 {
-        &rev[..8]
-    } else {
-        rev
-    }
-}
-
 /// The Hugging Face cache (hf-hub: HF_HUB_CACHE, else HF_HOME/hub, else ~/.cache/huggingface/hub).
 fn hf_cache_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("HF_HUB_CACHE") {
@@ -1157,7 +1182,7 @@ fn hub(r: &mut Report, repos: &[(String, String)]) {
         }
         match rt.block_on(req.send()) {
             Ok(resp) if resp.status().is_success() => {
-                r.ok("network", format!("huggingface.co serves {repo}@{}", short(at)))
+                r.ok("network", format!("huggingface.co serves {repo}@{}", short_revision(at)))
             }
             Ok(resp) if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 => r.fail(
                 "network",

@@ -445,24 +445,14 @@ fn preflight(v: &Value, version: usize, devices: &[usize], algorithms: bool) -> 
 /// U1 and FP8 use dedicated kernels for complete layers of Cortex. Leave the BF16
 /// boundary layers and any non-fused U1 layers in the set of required GEMMs.
 pub(crate) fn projection_shapes(manifest: &ModelManifest) -> Result<Vec<(usize, usize)>> {
-    let (row, fused) = (crate::row_fp8(), crate::fused_u1());
+    let row = crate::row_fp8();
+    let fused = crate::fused_u1() || crate::models::fused_compact(&manifest.name).is_some();
     if let basal_core::architecture::Architecture::Gemma4(cfg) = &manifest.config {
         if cfg.text_only && (row || fused) {
-            #[derive(serde::Deserialize)]
-            struct Gauge {
-                u1_layers: Vec<usize>,
-            }
-            let path = manifest.dir.join("u1a16_gauge_meta.json");
-            let packed = if path.try_exists()? {
-                let file = std::fs::File::open(path)?;
-                ensure!(file.metadata()?.len() <= 1 << 20, "U1 gauge metadata exceeds 1 MiB");
-                serde_json::from_reader::<_, Gauge>(std::io::BufReader::new(file))?.u1_layers
-            } else {
-                Vec::new()
-            };
+            let gauge = basal_core::manifest::U1Gauge::load(&manifest.dir, cfg)?;
             let fp8 = 2..cfg.layers.len().saturating_sub(2);
             return basal_gpu::gemma_projection_shapes(cfg, |i| {
-                if packed.contains(&i) {
+                if gauge.as_ref().is_some_and(|g| g.u1_layers().contains(&i)) {
                     !fused
                 } else {
                     !row || !fp8.contains(&i)

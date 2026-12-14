@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use crate::GpuBackend;
 use anyhow::{ensure, Context, Result};
+use basal_core::manifest::U1Gauge;
 use basal_core::{Backend, Engine, ModelManifest};
 use basal_gpu::{PoolProbe, PoolUsage, Quantization};
 use clap::{Args, ValueEnum};
@@ -322,39 +323,30 @@ impl WeightBytes {
 /// Persistent decoder matrices only. Edge's dense originals and temporary GPU
 /// copies of offloaded matrices are not part of this lower bound.
 pub(crate) fn gemma_decoder_bytes(
-    dir: &Path,
     cfg: &basal_core::architecture::GemmaConfig,
+    gauge: Option<&U1Gauge>,
     host_layers: usize,
     precision: basal_gpu::Precision,
 ) -> Result<WeightBytes> {
-    #[derive(Default, serde::Deserialize)]
-    struct Gauge {
-        u1_layers: Vec<usize>,
-        #[serde(default)]
-        u1_embed: bool,
-        #[serde(default)]
-        physical_compact: bool,
-    }
-
     ensure!(host_layers <= cfg.layers.len(), "gemma_host_layers exceeds the layer count");
-    // Both Edge and Compact name the packed projections by layer. The tied embedding
-    // is always materialized densely, even when Compact stores it in U1 on disk.
-    let path = dir.join("u1a16_gauge_meta.json");
-    let gauge = if cfg.text_only && path.try_exists()? {
-        let file = std::fs::File::open(path)?;
-        ensure!(file.metadata()?.len() <= 1 << 20, "U1 gauge metadata exceeds 1 MiB");
-        serde_json::from_reader(std::io::BufReader::new(file)).context("U1 gauge metadata")?
-    } else {
-        Gauge::default()
-    };
+    let packed_experts = gauge.is_some_and(U1Gauge::packed_experts);
+    ensure!(!packed_experts || host_layers == 0, "packed experts require gemma_host_layers: 0");
 
     // GemmaConfig::validate bounds dimensions (including all 128 layers) well within u64.
     let h = cfg.hidden as u64;
     let ple = cfg.per_layer_input as u64 * cfg.layers.len() as u64;
+    // Each group of 32 U1 weights has 16 bytes of codes and one FP16 scale.
+    let u1_bytes = |weights: u64| weights / 32 * 18;
     // Only materialized U1 weights use compute precision. Ordinary dense weights
     // are stored in 16 bits even when the decoder computes in FP32.
     let dense_bytes = |u1: bool| if u1 && precision == basal_gpu::Precision::F32 { 4u64 } else { 2 };
-    let embedding = h * cfg.vocab as u64 * dense_bytes(gauge.u1_embed);
+    // Max and Expert Compact decode selected rows. Ultra Compact still materializes the tied table.
+    let embedding = h * cfg.vocab as u64;
+    let embedding = if gauge.is_some_and(U1Gauge::chunk_long) {
+        u1_bytes(embedding)
+    } else {
+        embedding * dense_bytes(gauge.is_some_and(U1Gauge::u1_embed))
+    };
     // The global PLE projection plus two per layer stay on device. Any offload moves the full PLE table.
     let mut bytes = WeightBytes::gpu_only(embedding + 2 * h * ple * 3);
     let table = 2 * ple * cfg.per_layer_vocab as u64;
@@ -363,7 +355,11 @@ pub(crate) fn gemma_decoder_bytes(
     } else {
         bytes.host += table;
     }
-    let fp8 = crate::row_fp8() && !gauge.physical_compact && cfg.text_only && cfg.moe.is_none() && host_layers == 0;
+    let fp8 = crate::row_fp8()
+        && !gauge.is_some_and(U1Gauge::physical_compact)
+        && cfg.text_only
+        && cfg.moe.is_none()
+        && host_layers == 0;
     for (i, layer) in cfg.layers.iter().enumerate() {
         let mut heads = 2 * layer.heads as u64; // Q and O
         if !layer.shared_kv {
@@ -371,7 +367,7 @@ pub(crate) fn gemma_decoder_bytes(
         }
         // Host layers keep either the ordinary MLP or the routed experts in RAM.
         // On MoE layers the shared MLP and router always stay on the GPU.
-        let packed = gauge.u1_layers.contains(&i);
+        let packed = gauge.is_some_and(|g| g.u1_layers().contains(&i));
         let mut projections = h * heads * layer.head_dim as u64;
         let mlp = 3 * h * layer.intermediate as u64;
         if i < host_layers && cfg.moe.is_none() {
@@ -379,9 +375,8 @@ pub(crate) fn gemma_decoder_bytes(
         } else {
             projections += mlp;
         }
-        // 32 weights per U1 group on CUDA: 16 bytes of codes and one FP16 scale.
         bytes.gpu += if packed {
-            projections / 32 * 18
+            u1_bytes(projections)
         } else if fp8 && (2..cfg.layers.len().saturating_sub(2)).contains(&i) {
             // FP8 codes plus one FP32 scale per output row of Q, K, V, O, gate, up and down.
             let rows = (heads - layer.heads as u64) * layer.head_dim as u64 + 2 * h + 2 * layer.intermediate as u64;
@@ -390,13 +385,14 @@ pub(crate) fn gemma_decoder_bytes(
             projections * 2
         };
         if let Some(moe) = &cfg.moe {
-            let router = 2 * h * moe.experts as u64;
+            // Expert Compact packs the experts even in the BF16 boundary layers.
+            let router = h * moe.experts as u64;
             let experts = router * 3 * moe.intermediate as u64;
-            bytes.gpu += router;
+            bytes.gpu += 2 * router;
             if i < host_layers {
-                bytes.host += experts;
+                bytes.host += 2 * experts;
             } else {
-                bytes.gpu += experts;
+                bytes.gpu += if packed_experts { u1_bytes(experts) } else { 2 * experts };
             }
         }
     }
@@ -498,8 +494,10 @@ fn execute(
             if cfg!(feature = "cuda") && manifest.two_way.is_some() && g.layer_split.is_none() => {
             let host_layers = g.model_options.gemma_host_layers.unwrap_or(0);
             report["model"]["gemma_host_layers"] = json!(host_layers);
-            let bytes = gemma_decoder_bytes(&dir, cfg, host_layers, precision)?;
-            (bytes, "Lower bounds for CUDA and host decoder matrices. U1 projections use 4.5 bits on CUDA and decode densely on the host. \
+            let gauge = U1Gauge::load(&dir, cfg)?;
+            let bytes = gemma_decoder_bytes(cfg, gauge.as_ref(), host_layers, precision)?;
+            (bytes, "Lower bounds for CUDA and host decoder matrices. Packed U1 projections, embeddings and experts \
+                use 4.5 bits per weight on CUDA. Host matrices are dense. \
                 Excludes media, VarLoop, norms and temporary buffers.")
         }
         basal_core::architecture::Architecture::Llama(c) => (
