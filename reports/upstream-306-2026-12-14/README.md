@@ -4,8 +4,10 @@ Na RTX 6000 Ada każdy z trzech modeli wskazał tę samą opcję co graf CUDA
 upstreamu w 49 z 49 odczytów. **Expert Compact wymaga osobnej oceny przy
 automatyzacji opartej na progach.** Dla pytania `ch-04` (indeks 4, drugi
 przebieg w referencji) zwycięska opcja dostała 0,818498 w Pythonie i 0,947355
-w Rust. Próg 0,90 rozdzieliłby te wyniki. To przykład działania progu, bez
-wniosku o poprawności wybranej odpowiedzi.
+w Rust. Na tym samym pytaniu Ultra Compact zwrócił odpowiednio 0,898343
+i 0,915520. Przy progu 0,90 oba modele zaakceptowałyby odpowiedź tylko
+w Rust. Ultra zachowuje tu wynik v0.1.18. W Max Compact żadna para wyników
+nie przecinała tego progu. Ten przykład nie rozstrzyga poprawności odpowiedzi.
 
 ## Wyniki
 
@@ -55,8 +57,8 @@ i `--gemma-host-layers 1`.
   wydania API nie były częścią tego pomiaru. W zapisanej odpowiedzi HTTP
   widnieje wcześniejsza data.
 - Maksymalna długość wyniosła 10 040 tokenów. Oba długie dokumenty zakończyły
-  się w referencji na P1. Próba nie potwierdza drugiego przebiegu długiego
-  WorkSet, działania na drugiej karcie ani zgodności wyboru ekspertów warstwa
+  się w referencji na P1. Żaden odczyt, który kwalifikował się do WorkSet,
+  nie wybrał P2 w referencji. Nie sprawdziliśmy drugiej karty ani wyboru ekspertów warstwa
   po warstwie. Nie ustaliliśmy przyczyny różnicy dla `ch-04`. Eksporter
   zapisuje przebiegi Pythona, Rust nie zapisuje ich w tym porównaniu.
 - Fizyczne Compact nie udostępniają referencyjnej ścieżki eager FP32.
@@ -96,7 +98,8 @@ W `reports/upstream-306-2026-12-14/` są pliki `max`, `expert`, `ultra`,
 oryginalnych eksportów. JSONL zawiera kolejne odczyty bez treści promptów.
 Pole `a` oznacza upstream lub poprzednie wydanie Rust w próbach regresji,
 `b` oznacza porównywany Rust. Aby odtworzyć tabelę, zestaw odpowiadające
-sobie elementy `p_cal` i `logits` w każdym wierszu, porównaj indeks pierwszego
+sobie elementy `a.p_cal` i `b.p_cal` oraz osobno `a.logits` i `b.logits`
+w każdym wierszu. Porównaj indeks pierwszego
 maksimum `p_cal` i policz statystyki ze wszystkich różnic bezwzględnych.
 `http.json` zawiera wybrane pola odpowiedzi serwera, a `binaries.json`
 sumy binariów i eksportera.
