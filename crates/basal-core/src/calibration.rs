@@ -410,7 +410,7 @@ fn model_content_sha256(dir: &Path) -> Result<Option<String>> {
 }
 
 /// The operating point recorded in fitted_on and advertised by /v1/models, including during an uncalibrated fit.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VarLoopPoint {
     pub passes: u64,
     pub exit_tau: f64,

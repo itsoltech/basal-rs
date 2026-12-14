@@ -87,6 +87,20 @@ impl TwoWay {
     }
 }
 
+/// Compact plans can carry thresholds and decision rules selected before execution.
+/// Compare the actual files and model profile, including when calibration was disabled.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CompactPlan {
+    dir: std::path::PathBuf,
+    name: String,
+    layout: PromptLayout,
+    calibration: Option<String>,
+    unvalidated: bool,
+    rules: Option<String>,
+    execution: Option<String>,
+    varloop: Option<VarLoopPoint>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelManifest {
     pub dir: PathBuf,
@@ -582,12 +596,18 @@ impl ModelManifest {
             && native.is_some_and(|mode| mode["fused_u1"] == true) == (execution["u1_gemm"] == "fused")
     }
 
-    pub(crate) fn compact_arithmetic(&self) -> Option<CompactArithmetic> {
+    pub(crate) fn compact_plan(&self) -> Option<Box<CompactPlan>> {
         self.fused_u1_default.then(|| {
-            self.varloop
-                .as_ref()
-                .and_then(|point| CompactArithmetic::read(&point.options["basal_rs"]))
-                .unwrap_or(CompactArithmetic::PUBLISHED)
+            Box::new(CompactPlan {
+                dir: self.dir.clone(),
+                name: self.name.clone(),
+                layout: self.layout,
+                calibration: self.calibration_provenance.content_sha256.clone(),
+                unvalidated: self.calibration_unvalidated.is_some(),
+                rules: self.rules.as_ref().map(|rules| rules.sha256.clone()),
+                execution: self.execution_plan_sha256.clone(),
+                varloop: self.varloop.clone(),
+            })
         })
     }
 
@@ -596,7 +616,11 @@ impl ModelManifest {
         if !self.matches_projections(execution) {
             return false;
         }
-        self.compact_arithmetic().is_none_or(|profile| CompactArithmetic::read(execution) == Some(profile))
+        if !self.fused_u1_default {
+            return true;
+        }
+        let advertised = self.varloop.as_ref().and_then(|point| CompactArithmetic::read(&point.options["basal_rs"]));
+        CompactArithmetic::read(execution) == Some(advertised.unwrap_or(CompactArithmetic::PUBLISHED))
     }
 
     pub(crate) fn bind_projection_mode(&mut self, execution: &Value) -> Result<()> {

@@ -229,7 +229,7 @@ struct Definition {
 #[derive(Debug)]
 pub(crate) struct RuleFile {
     id: String,
-    sha256: String,
+    pub(crate) sha256: String,
     created: String,
     basal_version: String,
     metric: String,

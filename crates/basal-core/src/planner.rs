@@ -1170,7 +1170,7 @@ impl<'a> PlanContext<'a> {
         let mut plan = RequestPlan {
             options: None,
             isolated_prompts: self.manifest.two_way.is_some(),
-            compact_arithmetic: self.manifest.compact_arithmetic(),
+            compact: self.manifest.compact_plan(),
             reread: self.options.reread,
             early_exit: self.caps.early_exit().map(|c| c.default_policy().to_owned()),
             thinking: crate::thinking::ThinkRequest::default(),
