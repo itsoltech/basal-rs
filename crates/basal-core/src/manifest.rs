@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{Map, Value};
 
-use crate::calibration::{CalibrationProvenance, CalibrationSource, ServedIdentity, VarLoopPoint};
+use crate::calibration::{
+    CalibrationProvenance, CalibrationSource, CompactArithmetic, Limits, ServedIdentity, VarLoopPoint,
+};
 use crate::prompt::{ChatStyle, Lang, OptionOrders, PromptFormat, PromptLayout, CHAT_TEMPLATE, LETTERS, PREFILL};
 use crate::request::QType;
 
@@ -112,8 +114,10 @@ pub struct ModelManifest {
     pub temperature_buckets: HashMap<QType, Vec<TemperatureBucket>>,
     /// Calibration fallback rules keyed by upstream label_set_id.
     pub multi_calibration: Map<String, Value>,
-    /// Why temperatures are usable but certificates and fitted fallbacks were discarded.
+    /// Why temperatures are usable but certificates and fitted fallbacks are unavailable.
     pub calibration_unvalidated: Option<String>,
+    /// A diagnostic fit cannot supply any thresholds until the backend confirms its arithmetic.
+    pending_compact: Option<Box<Limits>>,
     calibration_prompt: PromptFormat,
 }
 
@@ -480,7 +484,7 @@ impl ModelManifest {
             };
             crate::calibration::Profile::new(dir, model, llama_graph, options, gauge.as_ref(), u1_host_mlp_layers)?
         };
-        let (mut calibration, calibration_provenance, calibration_unvalidated) =
+        let (mut calibration, calibration_provenance, mut calibration_unvalidated) =
             crate::calibration::load(dir, options, layout, orders, &profile)?;
         let calibration_prompt = match calibration.get("prompt") {
             None => prompt_format,
@@ -526,8 +530,15 @@ impl ModelManifest {
                 }
             }
         }
-        let limits = crate::calibration::Limits::take(&mut calibration).context("invalid calibration limits")?;
-        let limits = if calibration_unvalidated.is_none() { limits } else { Default::default() };
+        let limits = Limits::take(&mut calibration).context("invalid calibration limits")?;
+        let (limits, pending_compact) = if calibration_unvalidated.is_some() {
+            (Limits::default(), None)
+        } else if calibration_provenance.fitted_compact != CompactArithmetic::PUBLISHED {
+            calibration_unvalidated = Some("Compact calibration awaits backend arithmetic verification".into());
+            (Limits::default(), Some(Box::new(limits)))
+        } else {
+            (limits, None)
+        };
         Ok(Self {
             dir: dir.to_path_buf(),
             name: name.to_string(),
@@ -550,12 +561,12 @@ impl ModelManifest {
             temperature_buckets,
             multi_calibration: limits.multi,
             calibration_unvalidated,
+            pending_compact,
             calibration_prompt,
         })
     }
 
-    /// Compare the projection mode used to validate thresholds with the backend's effective mode.
-    pub fn matches_projection_mode(&self, execution: &Value) -> bool {
+    fn matches_projections(&self, execution: &Value) -> bool {
         let native = self.varloop.as_ref().map(|point| &point.options["basal_rs"]);
         if native.and_then(|mode| mode.get("u1_host_mlp_layers")) != execution.get("u1_host_mlp_layers") {
             return false;
@@ -571,27 +582,38 @@ impl ModelManifest {
             && native.is_some_and(|mode| mode["fused_u1"] == true) == (execution["u1_gemm"] == "fused")
     }
 
-    pub(crate) fn bind_projection_mode(&mut self, execution: &Value) -> Result<()> {
-        let compatible = self.matches_projection_mode(execution);
-        let rounded = execution["readout_bf16_rounded"] == true;
-        let diagnostic = self.fused_u1_default
-            && compatible
-            && (rounded || execution["fused_rope"] != true || execution["attention_products"] != "F32");
-        if diagnostic {
-            // A fit obtained via --no-calibration must not look like the released BF16 profile
-            // after a restart. Keep any host MLP binding alongside the diagnostic settings.
-            let point = self.varloop.as_mut().context("missing Compact VarLoop operating point")?;
-            let options = point.options.as_object_mut().context("invalid Compact VarLoop options")?;
-            let native =
-                options.entry("basal_rs").or_insert_with(|| serde_json::json!({"fused_u1":true, "row_fp8":false}));
-            ensure!(native.is_object(), "invalid native projection mode");
-            native["readout_bf16_rounded"] = rounded.into();
-            native["fused_rope"] = execution["fused_rope"].clone();
-            native["attention_products"] = execution["attention_products"].clone();
+    /// Compare the advertised operating point with the backend's effective mode.
+    pub fn matches_projection_mode(&self, execution: &Value) -> bool {
+        if !self.matches_projections(execution) {
+            return false;
         }
-        if (diagnostic || !compatible)
-            && self.calibration_provenance.content_sha256.is_some()
-            && self.calibration_unvalidated.is_none()
+        if !self.fused_u1_default {
+            return true;
+        }
+        let advertised = self.varloop.as_ref().and_then(|point| CompactArithmetic::read(&point.options["basal_rs"]));
+        CompactArithmetic::read(execution) == Some(advertised.unwrap_or(CompactArithmetic::PUBLISHED))
+    }
+
+    pub(crate) fn bind_projection_mode(&mut self, execution: &Value) -> Result<()> {
+        let mut compatible = self.matches_projections(execution);
+        if self.fused_u1_default && compatible {
+            // Advertise the actual operating point even during an uncalibrated fit or a fork.
+            let actual = CompactArithmetic::read(execution);
+            if let Some(actual) = actual {
+                let point = self.varloop.as_mut().context("missing Compact VarLoop operating point")?;
+                actual.record(point)?;
+            }
+            compatible = actual == Some(self.calibration_provenance.fitted_compact);
+        }
+        if let Some(limits) = self.pending_compact.take() {
+            self.calibration_unvalidated = None;
+            if compatible {
+                self.thresholds = limits.thresholds;
+                self.conformal_levels = limits.levels;
+                self.multi_calibration = limits.multi;
+            }
+        }
+        if !compatible && self.calibration_provenance.content_sha256.is_some() && self.calibration_unvalidated.is_none()
         {
             ensure!(!self.calibration_provenance.strict, "native FP8/U1 is not certified by the supplied calibration");
             self.invalidate_limits("native FP8/U1 execution is not certified, only temperatures retained");
@@ -622,6 +644,9 @@ impl ModelManifest {
 
     /// A different execution profile can retain temperatures but must not reuse fitted limits.
     pub fn invalidate_limits(&mut self, reason: &str) {
+        if self.pending_compact.take().is_some() {
+            self.calibration_unvalidated = None;
+        }
         self.thresholds.clear();
         self.conformal_levels.clear();
         self.multi_calibration.clear();

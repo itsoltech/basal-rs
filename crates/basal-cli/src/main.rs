@@ -50,7 +50,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use basal_core::pack::Packed;
+use basal_core::engine::NoBackend;
 use basal_core::{Backend, DecideError, Engine, ModelManifest};
 use basal_gpu::RuntimeBackend as GpuBackend;
 use basal_gpu::{InferenceMode, Kernels, LayerSplit, Quantization, Readout};
@@ -724,18 +724,6 @@ enum Cmd {
     },
 }
 
-/// Backend for commands that only prepare inputs; any forward is an error (no silent fallback).
-struct NoBackend;
-
-impl Backend for NoBackend {
-    fn describe(&self) -> Value {
-        json!({"backend": "none"})
-    }
-    fn letter_logits(&mut self, _: &[&Packed], _: &[&[Vec<u32>]]) -> Result<Vec<Vec<Vec<f32>>>> {
-        bail!("this command does not load the model")
-    }
-}
-
 fn request_result<T>(result: Result<T, DecideError>, upstream: bool) -> Result<T> {
     match result {
         Ok(value) => Ok(value),
@@ -786,7 +774,7 @@ fn planning_engine(
     model.model_options = options.clone();
     let manifest = options.load_manifest(&config::model_dir(&model)?, orders, &model.source_name())?;
     let thinking = options.load_thinking(&manifest)?;
-    let mut engine = Engine::new(manifest, NoBackend)?;
+    let mut engine = Engine::for_planning(manifest)?;
     if let Some(t) = thinking {
         engine.set_thinking(basal_core::thinking::Thinking::new(
             t.manifest,
