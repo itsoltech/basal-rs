@@ -1,20 +1,20 @@
 //! WorkSet v2 and post-coda contrast for Compact and V6/V7 checkpoints.
 
-use std::ops::Range;
+use std::{collections::VecDeque, ops::Range};
 
 use anyhow::{ensure, Context, Result};
 use basal_core::architecture::GemmaConfig;
 use basal_core::calibration::VarLoopRuntime;
 use candle_core::{DType, Tensor};
 
-use super::{Feedback, Kv};
+use super::{Feedback, GemmaBackend, Kv};
 
 /// One full K/V pair per core layer. Tokens outside the current selection keep their last updates.
 pub(in crate::gemma) struct Workset {
     last: usize,
     suffix: usize,
     top_k: usize,
-    kv: Vec<Kv>,
+    kv: VecDeque<Kv>,
     scores: Option<Tensor>,
     first_scores: Option<Tensor>,
 }
@@ -29,7 +29,7 @@ impl Workset {
             last,
             suffix: rt.suffix,
             top_k: rt.top_k,
-            kv: Vec::with_capacity(core.len()),
+            kv: VecDeque::with_capacity(core.len()),
             scores: None,
             first_scores: None,
         })
@@ -42,23 +42,23 @@ impl Workset {
         mut kv: Kv,
         feedback: Option<&Feedback<'_>>,
     ) -> Result<Kv> {
-        if let Some((s, j)) = feedback.and_then(|f| f.selection) {
-            let old = self.kv.get_mut(j).context("workset layer KV missing")?;
-            kv = Kv { k: s.merge(&old.k, &kv.k)?, v: s.merge(&old.v, &kv.v)?, start: 0 };
+        // Every pass visits the core in order. On the final pass release each full
+        // pair after its attention instead of retaining the whole cache until coda.
+        if let Some((s, _)) = feedback.and_then(|f| f.selection) {
+            let old = self.kv.pop_front().context("workset layer KV missing")?;
+            s.replace(&old.k, &kv.k)?;
+            s.replace(&old.v, &kv.v)?;
             if !s.reselect {
-                return Ok(kv);
+                return Ok(old);
             }
-            *old = kv.clone();
-        } else {
-            self.kv.push(kv.clone());
+            kv = old;
         }
+        self.kv.push_back(kv.clone());
         if layer == self.last {
             // The readout is last even in a sparse query. Score it against all keys after the update.
-            let (_, queries, heads, d) = query.dims4()?;
-            let (_, n, kv_heads, _) = kv.k.dims4()?;
-            let q = query.narrow(1, queries - 1, 1)?.reshape((kv_heads, heads / kv_heads, d))?.to_dtype(DType::F32)?;
-            let k = kv.k.squeeze(0)?.transpose(0, 1)?.contiguous()?.to_dtype(DType::F32)?;
-            let scores = q.matmul(&k.transpose(1, 2)?)?.reshape((heads, n))?;
+            let (_, queries, heads, _) = query.dims4()?;
+            let q = query.narrow(1, queries - 1, 1)?;
+            let scores = GemmaBackend::grouped_scores(&q, &kv.k, DType::F32)?.reshape((heads, kv.k.dim(1)?))?;
             self.scores = Some(scores.max(0)?);
         }
         Ok(kv)
@@ -95,16 +95,7 @@ impl Workset {
         positions.truncate(self.top_k);
         positions.sort_unstable();
         positions.extend(suffix as u32..n as u32);
-        let mut restore = (0..n as u32).collect::<Vec<_>>();
-        for (local, &original) in positions.iter().enumerate() {
-            restore[original as usize] = (n + local) as u32;
-        }
-        Ok(Selection {
-            gather: Tensor::from_slice(&positions, positions.len(), scores.device())?,
-            restore: Tensor::from_vec(restore, n, scores.device())?,
-            positions,
-            reselect,
-        })
+        Ok(Selection { gather: Tensor::from_slice(&positions, positions.len(), scores.device())?, positions, reselect })
     }
 }
 
@@ -122,7 +113,6 @@ fn normalized_salience(scores: &Tensor) -> Result<Tensor> {
 pub(super) struct Selection {
     pub(super) positions: Vec<u32>,
     gather: Tensor,
-    restore: Tensor,
     reselect: bool,
 }
 
@@ -131,9 +121,15 @@ impl Selection {
         Ok(x.index_select(&self.gather, 1)?)
     }
 
-    // K/V and the core output are [1, tokens, ...]. Replace only selected positions.
-    pub(super) fn merge(&self, previous: &Tensor, changed: &Tensor) -> Result<Tensor> {
-        Ok(Tensor::cat(&[previous, changed], 1)?.index_select(&self.restore, 1)?)
+    // Positions are unique. Update only those rows of the full [1, tokens, ...] buffer.
+    // Callers preserve any earlier states needed by LoopCD or the controller before writing.
+    pub(super) fn replace(&self, full: &Tensor, changed: &Tensor) -> Result<()> {
+        let mut rows = self.gather.unsqueeze(0)?;
+        for dim in 2..changed.rank() {
+            rows = rows.unsqueeze(dim)?;
+        }
+        let indices = rows.broadcast_as(changed.shape())?.contiguous()?;
+        Ok(full.scatter_set(&indices, changed, 1)?)
     }
 }
 

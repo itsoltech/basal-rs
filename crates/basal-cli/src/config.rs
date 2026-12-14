@@ -195,7 +195,7 @@ fn default_max_large_inflight() -> usize {
     crate::serve::DEFAULT_MAX_LARGE_INFLIGHT
 }
 fn default_release_date() -> String {
-    "2026-10-05".into()
+    crate::upstream::RELEASE_DATE.into()
 }
 fn default_long_slice_ms() -> u64 {
     100
@@ -238,6 +238,30 @@ impl ModelConfig {
     /// GPU ordinal of a model without replicas (`device`, default 0).
     pub fn device(&self) -> usize {
         self.device.unwrap_or(0)
+    }
+
+    /// The two Compact models with native U1 by default have the same restrictions
+    /// with or without an explicit `BASAL_U1_GEMM=fused`.
+    pub(crate) fn check_compact(&self, name: &str, cuda: bool) -> Result<()> {
+        let Some(id) = crate::models::fused_compact(name) else { return Ok(()) };
+        let precision = if self.dtype == "auto" { Precision::Bf16 } else { Precision::parse(&self.dtype)? };
+        check_compact_precision(name, cuda, precision)?;
+        ensure!(self.replica_devices.is_none() && self.layer_split.is_none(), "{name} requires a single CUDA device");
+        ensure!(!self.media, "{name} only supports text prompts");
+        ensure!(self.state_cache_mb == 0, "{name} uses two-way attention and requires state_cache_mb: 0");
+        ensure!(self.quantization == Quantization::None.as_str(), "{name} requires quantization: none");
+        ensure!(self.inference_mode != "balanced", "{name} does not support balanced inference");
+        ensure!(!crate::row_fp8(), "{name} is incompatible with BASAL_GEMMA_FP8");
+        ensure!(
+            std::env::var_os("BASAL_U1_GEMM").is_none_or(|mode| mode == "fused"),
+            "{name} requires BASAL_U1_GEMM to be unset or 'fused'"
+        );
+        ensure!(
+            id != crate::models::ModelId::Cortex10ExpertCompact
+                || self.model_options.gemma_host_layers.unwrap_or(0) == 0,
+            "{name} keeps packed experts on CUDA and requires gemma_host_layers: 0"
+        );
+        Ok(())
     }
 
     /// Where the model runs: one GPU (`device`), validated `replica_devices` (non-empty, distinct, not together with
@@ -366,7 +390,7 @@ fn static_precision(model: &str, dtype: &str) -> Result<Precision> {
 }
 
 /// Combinations this runtime does not implement for the model's architecture, refused once its config is read and
-/// before any GEMM table or load. Gemma needs dense weights; a split additionally requires independent KV layers
+/// before any GEMM table or load. Gemma uses its checkpoint format. A split also requires independent KV layers
 /// and no per-layer input embeddings.
 pub fn check_architecture(manifest: &ModelManifest, quantization: Quantization, split: bool) -> Result<()> {
     if let basal_core::architecture::Architecture::Qwen35(_) = &manifest.config {
@@ -564,12 +588,20 @@ pub fn known_size_gb(m: &ModelConfig) -> Option<f64> {
     crate::models::by_repo(m.repo.as_deref()?).map(|k| k.size_gb)
 }
 
+/// Shorten a full commit SHA for display. A branch or tag of the same byte length can contain UTF-8.
+pub(crate) fn short_revision(rev: &str) -> &str {
+    if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        &rev[..8]
+    } else {
+        rev
+    }
+}
+
 /// `owner/name@revision` (commit shortened) or the directory of a model, for messages.
 pub fn describe(m: &ModelConfig) -> String {
     match (&m.repo, &m.path) {
         (Some(r), _) => match m.revision.as_deref() {
-            Some(v) if v.len() == 40 => format!("{r}@{}", &v[..8]),
-            Some(v) => format!("{r}@{v}"),
+            Some(v) => format!("{r}@{}", short_revision(v)),
             None => r.clone(),
         },
         (None, Some(p)) => crate::term::path(p),
@@ -734,9 +766,7 @@ fn download(repo: &str, revision: Option<&str>, thinking: bool, exits: bool) -> 
     let (owner, name) = repo.split_once('/').with_context(|| format!("repo {repo:?}: expected owner/name"))?;
     let client = hf_hub::HFClientSync::new().context("Hugging Face client")?;
     let r = client.model(owner, name);
-    let at = revision.unwrap_or("main");
-    // a commit as its first 8 characters in the messages
-    let at = if at.len() == 40 && at.bytes().all(|b| b.is_ascii_hexdigit()) { &at[..8] } else { at };
+    let at = short_revision(revision.unwrap_or("main"));
     let mut files: Vec<String> = MODEL_FILES.iter().chain(CORTEX_FILES).map(|f| f.to_string()).collect();
     if thinking {
         files.extend(["think/*.json", "think/*.safetensors", "think/chat_template.jinja"].map(str::to_string));
@@ -845,16 +875,25 @@ impl hf_hub::progress::ProgressHandler for DownloadLog {
     }
 }
 
+fn check_compact_precision(name: &str, cuda: bool, precision: Precision) -> Result<()> {
+    ensure!(cuda && precision == Precision::Bf16, "{name} requires CUDA with dtype auto or bf16");
+    Ok(())
+}
+
 /// Precision of `value` (`auto`, f16, bf16, f32) for `manifest` on GPU `device`, by the dispatch rule of the model's
 /// profile ([`crate::models`]): `auto` is f16 for Llama; for Omni (Gemma) f16 on the GPUs the profile lists, else
-/// the published bf16. The GPU is asked only when the rule needs it. Explicit precision always wins; media towers
+/// the published bf16. The GPU is asked only when the rule needs it. Unsupported precisions are refused. Media towers
 /// stay BF16. Replicas and layer splits run on GPUs of one type.
 pub fn model_precision(value: &str, manifest: &ModelManifest, device: usize) -> Result<basal_gpu::Precision> {
     let profile = crate::models::profile_for(manifest);
-    profile
+    let precision = profile
         .dispatch
         .precision(value, &manifest.config, || basal_gpu::gpu_name(device).ok())
-        .with_context(|| format!("model {} (profile {})", manifest.name, profile.id))
+        .with_context(|| format!("model {} (profile {})", manifest.name, profile.id))?;
+    if crate::models::fused_compact(&manifest.name).is_some() {
+        check_compact_precision(&manifest.name, cfg!(feature = "cuda"), precision)?;
+    }
+    Ok(precision)
 }
 
 /// GEMM tables compiled into this build (crates/basal-cli/gemm-tables, reduced by build.rs; none without CUDA).

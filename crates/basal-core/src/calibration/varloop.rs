@@ -2,10 +2,9 @@
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
-use serde::Deserialize;
 use serde_json::Value;
 
-use crate::manifest::{read_json, read_varloop_json};
+use crate::manifest::{read_json, read_varloop_json, U1Gauge};
 
 /// Optional recurrent controller weights. Upstream selects V7 before V6.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,47 +57,41 @@ pub struct VarLoopRuntime {
     pub compact: bool,
 }
 
-// A missing setting inherits its default. Explicit null is not a valid override.
-fn setting<'a, T: Deserialize<'a>>(gauge: &'a Value, key: &str, default: T) -> Result<T> {
-    Ok(gauge.get(key).map(T::deserialize).transpose().with_context(|| format!("invalid {key}"))?.unwrap_or(default))
-}
-
 impl VarLoopRuntime {
-    fn resolve(gauge: Option<&Value>, controlled: bool, moe: bool, tau: Option<f64>, probe: bool) -> Result<Self> {
+    fn resolve(gauge: Option<&U1Gauge>, controlled: bool, moe: bool, tau: Option<f64>, probe: bool) -> Self {
         let coda_lens = tau.is_some() && !probe;
-        let compact = gauge.is_some_and(|g| g["physical_compact"] == true);
-        let overrides = gauge.filter(|_| compact || !controlled).unwrap_or(&Value::Null);
-        let p1_conf_guard: f64 = setting(overrides, "p1_conf_guard", if controlled { 0.95 } else { 0.0 })?;
-        let postcoda_clean_cd: f64 = setting(overrides, "postcoda_clean_cd", if controlled { 0.10 } else { 0.0 })?;
-        ensure!(
-            (0.0..=1.0).contains(&p1_conf_guard) && postcoda_clean_cd.is_finite() && postcoda_clean_cd >= 0.0,
-            "invalid VarLoop guard or post-coda contrast"
-        );
-        let workset = setting(overrides, "workset", controlled)? && !moe && !coda_lens;
-        let mut workset_min_len = setting(overrides, "workset_min_len", 0)?;
+        let compact = gauge.is_some_and(U1Gauge::physical_compact);
+        let overrides = gauge.filter(|_| compact || !controlled).map(|g| &g.meta);
+        let p1_conf_guard = overrides.and_then(|m| m.p1_conf_guard).unwrap_or(if controlled { 0.95 } else { 0.0 });
+        let postcoda_clean_cd =
+            overrides.and_then(|m| m.postcoda_clean_cd).unwrap_or(if controlled { 0.10 } else { 0.0 });
+        let workset = overrides.and_then(|m| m.workset).unwrap_or(controlled) && !moe && !coda_lens;
+        let mut workset_min_len = overrides.map_or(0, |m| m.workset_min_len);
         // The fixed-pass Compact graph bypasses the minimum when neither exit is active.
         if compact && tau.is_none() && p1_conf_guard == 0.0 {
             workset_min_len = 0;
         }
         let (suffix, top_k) = if controlled { (256, 256) } else { (192, 128) };
-        Ok(Self { workset, workset_min_len, suffix, top_k, p1_conf_guard, postcoda_clean_cd, coda_lens, compact })
+        Self { workset, workset_min_len, suffix, top_k, p1_conf_guard, postcoda_clean_cd, coda_lens, compact }
     }
 
-    fn options(self, gauge: Option<&Value>, controlled: bool) -> Value {
+    fn options(self, gauge: Option<&U1Gauge>, controlled: bool) -> Value {
         if gauge.is_none() && !controlled {
             return Value::Null;
         }
-        let gauge = gauge.unwrap_or(&Value::Null);
         let mut options = serde_json::json!({
             "workset": self.workset,
             "postcoda_clean_cd": self.postcoda_clean_cd,
             "p1_conf_guard": self.p1_conf_guard,
-            "u1_a16_layers": gauge["spec"],
-            "u1_a16_embed": gauge["u1_embed"] == true,
-            "fp8_experts": !controlled && gauge["fp8_experts"] == true,
-            "fast_kernels": gauge["fast_kernels"] == true,
-            "skip_pad": false,
+            "u1_a16_layers": gauge.map(U1Gauge::spec),
+            "u1_a16_embed": gauge.is_some_and(U1Gauge::u1_embed),
+            "fp8_experts": !controlled && gauge.is_some_and(|g| g.meta.fp8_experts),
+            "fast_kernels": gauge.is_some_and(|g| g.meta.fast_kernels),
+            "skip_pad": gauge.is_some_and(|g| g.meta.skip_pad),
         });
+        if let Some(format) = gauge.and_then(|g| g.meta.expert_format.as_deref()) {
+            options["expert_format"] = format.into();
+        }
         if self.workset {
             options["workset_v2"] = true.into();
             options["workset_suffix"] = self.suffix.into();
@@ -155,17 +148,32 @@ impl VarLoopSettings {
         Ok(())
     }
 
-    /// Check the model-specific limits without opening tensors or hashing the checkpoint.
+    /// Check model limits and required sidecars without opening tensors or hashing the checkpoint.
     pub fn check_checkpoint(self, dir: &Path) -> Result<()> {
         let basal = read_json(&dir.join("basal.json"))?;
         ensure!(
             basal["name"].as_str().is_some_and(|name| name.starts_with("basal-cortex-")),
             "VarLoop options require a Cortex checkpoint"
         );
-        self.resolve(dir, None, false).map(|_| ())
+        let point = self.resolve(dir, None, false)?;
+        if point.passes > 1 {
+            let check = |file: &str| -> Result<()> {
+                let meta = dir.join(file).metadata().with_context(|| format!("checking {file}"))?;
+                ensure!(meta.is_file(), "expected a file for {file}");
+                Ok(())
+            };
+            check("varloop_gates.safetensors")?;
+            check("pass2_lora.json")?;
+            check("pass2_lora.safetensors")?;
+            if point.exit_tau.is_some() && !point.runtime.coda_lens {
+                check("core_gate_head.json")?;
+                check("core_gate_head.safetensors")?;
+            }
+        }
+        Ok(())
     }
 
-    pub(crate) fn resolve(self, dir: &Path, gauge: Option<&Value>, moe: bool) -> Result<VarLoopPoint> {
+    pub(crate) fn resolve(self, dir: &Path, gauge: Option<&U1Gauge>, moe: bool) -> Result<VarLoopPoint> {
         self.validate()?;
         let controller = VarLoopController::detect(dir)?;
         let controlled = controller.is_some();
@@ -190,7 +198,7 @@ impl VarLoopSettings {
         let contrast_omega = self.contrast_omega.unwrap_or_default();
         let custom = passes != default || exit_tau != tau || contrast_omega != 0.0;
         let runtime = if passes > 1 {
-            VarLoopRuntime::resolve(gauge, controlled, moe, exit_tau, probe)?
+            VarLoopRuntime::resolve(gauge, controlled, moe, exit_tau, probe)
         } else {
             VarLoopRuntime::default()
         };
@@ -200,7 +208,7 @@ impl VarLoopSettings {
 }
 
 /// The operating point recorded in fitted_on and advertised by /v1/models, including during an uncalibrated fit.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VarLoopPoint {
     pub passes: u64,
     /// None disables the probe. Compact's separate first-pass confidence guard can still apply.
@@ -220,8 +228,7 @@ impl VarLoopPoint {
 
     /// Default point for a backend loaded without an explicit manifest.
     pub fn checkpoint(dir: &Path, moe: bool) -> Result<Self> {
-        let path = dir.join("u1a16_gauge_meta.json");
-        let gauge = path.try_exists()?.then(|| read_varloop_json(&path)).transpose()?;
+        let gauge = U1Gauge::read(dir, moe)?;
         VarLoopSettings::default().resolve(dir, gauge.as_ref(), moe)
     }
 

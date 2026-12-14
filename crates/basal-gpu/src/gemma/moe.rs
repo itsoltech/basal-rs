@@ -4,7 +4,20 @@ use anyhow::{ensure, Context, Result};
 use basal_core::architecture::GemmaConfig;
 use candle_core::{DType, Device, Storage, Tensor, D};
 
-use super::{linear, norm};
+use super::{linear, norm, packed::PackedWeights};
+
+#[cfg(feature = "cuda")]
+mod compact;
+
+#[derive(Clone)]
+enum Experts {
+    Dense {
+        gate_up: Tensor,
+        down: Tensor,
+    },
+    #[cfg(feature = "cuda")]
+    Compact(compact::PackedExperts),
+}
 
 #[derive(Clone)]
 pub(super) struct Moe {
@@ -12,15 +25,18 @@ pub(super) struct Moe {
     router_scale: Tensor,
     router_proj: Tensor,
     per_expert_scale: Tensor,
-    gate_up: Tensor,
-    down: Tensor,
+    experts: Experts,
     pre_experts: Tensor,
     post_dense: Tensor,
     post_experts: Tensor,
 }
 
 impl Moe {
-    pub(super) fn load(cfg: &GemmaConfig, get: &dyn Fn(&str, &[usize]) -> Result<Tensor>) -> Result<Self> {
+    pub(super) fn load(
+        cfg: &GemmaConfig,
+        get: &dyn Fn(&str, &[usize]) -> Result<Tensor>,
+        compact: Option<(&PackedWeights, usize, &Device)>,
+    ) -> Result<Self> {
         let moe = cfg.moe.as_ref().context("missing Gemma MoE configuration")?;
         let (h, e, i) = (cfg.hidden, moe.experts, moe.intermediate);
         ensure!(h > 0 && i > 0 && (1..=e).contains(&moe.top_k), "invalid Gemma MoE dimensions");
@@ -30,8 +46,18 @@ impl Moe {
             router_scale: get("router.scale", &[h])?,
             router_proj: get("router.proj.weight", &[e, h])?,
             per_expert_scale: get("router.per_expert_scale", &[e])?.to_dtype(DType::F32)?,
-            gate_up: get("experts.gate_up_proj", &[e, gate_up, h])?,
-            down: get("experts.down_proj", &[e, h, i])?,
+            experts: match compact {
+                None => Experts::Dense {
+                    gate_up: get("experts.gate_up_proj", &[e, gate_up, h])?,
+                    down: get("experts.down_proj", &[e, h, i])?,
+                },
+                #[cfg(feature = "cuda")]
+                Some((packed, layer, device)) => {
+                    Experts::Compact(compact::PackedExperts::load(packed, layer, [e, h, i], device)?)
+                }
+                #[cfg(not(feature = "cuda"))]
+                Some(_) => anyhow::bail!("Gemma Expert Compact requires CUDA"),
+            },
             pre_experts: get("pre_feedforward_layernorm_2.weight", &[h])?,
             post_dense: get("post_feedforward_layernorm_1.weight", &[h])?,
             post_experts: get("post_feedforward_layernorm_2.weight", &[h])?,
@@ -47,7 +73,11 @@ impl Moe {
         let input = (input.to_dtype(DType::F32)? * (x.dim(1)? as f64).powf(-0.5))?.to_dtype(x.dtype())?;
         let scores = linear(&input, &self.router_proj)?.to_dtype(DType::F32)?;
         let probs = candle_nn::ops::softmax_last_dim(&scores)?;
-        let ids = probs.arg_sort_last_dim(false)?.narrow(1, 0, self.top_k)?.contiguous()?;
+        let ids = match &self.experts {
+            Experts::Dense { .. } => probs.arg_sort_last_dim(false)?.narrow(1, 0, self.top_k)?.contiguous()?,
+            #[cfg(feature = "cuda")]
+            Experts::Compact(experts) => experts.top_k(&probs, self.top_k)?,
+        };
         let selected = probs.gather(&ids, 1)?;
         let weights = selected.broadcast_div(&selected.sum_keepdim(1)?)?.flatten_all()?;
         let ids = ids.flatten_all()?;
@@ -55,7 +85,14 @@ impl Moe {
         Ok((ids, (weights * scale)?))
     }
 
-    fn experts(&self, input: &Tensor, ids: &Tensor, weights: &Tensor) -> Result<Tensor> {
+    fn dense_experts(
+        &self,
+        input: &Tensor,
+        ids: &Tensor,
+        weights: &Tensor,
+        gate_up: &Tensor,
+        down_proj: &Tensor,
+    ) -> Result<Tensor> {
         // Only the selected IDs cross to the host. Visit experts in ascending
         // order for the same accumulation order as the upstream eager fallback.
         let mut groups = vec![Vec::new(); self.per_expert_scale.dims1()?];
@@ -66,7 +103,7 @@ impl Moe {
 
         let device = input.device();
         let output = input.zeros_like()?;
-        let intermediate = self.down.dim(2)?;
+        let intermediate = down_proj.dim(2)?;
         for (expert, slots) in groups.into_iter().enumerate() {
             if slots.is_empty() {
                 continue;
@@ -76,10 +113,10 @@ impl Moe {
             let tokens = Tensor::from_vec(tokens, n, device)?;
             let slots = Tensor::from_vec(slots, n, device)?;
             let rows = input.index_select(&tokens, 0)?;
-            let gu = linear(&rows, &expert_weight(&self.gate_up, expert, device)?)?;
+            let gu = linear(&rows, &expert_weight(gate_up, expert, device)?)?;
             let gate = gu.narrow(1, 0, intermediate)?.to_dtype(DType::F32)?.gelu()?.to_dtype(input.dtype())?;
             let hidden = (gate * gu.narrow(1, intermediate, intermediate)?)?;
-            let down = linear(&hidden, &expert_weight(&self.down, expert, device)?)?;
+            let down = linear(&hidden, &expert_weight(down_proj, expert, device)?)?;
             let w = weights.index_select(&slots, 0)?.unsqueeze(1)?;
             let weighted = down.to_dtype(DType::F32)?.broadcast_mul(&w)?.to_dtype(input.dtype())?;
             let indices = tokens.unsqueeze(1)?.broadcast_as(weighted.shape())?.contiguous()?;
@@ -90,17 +127,28 @@ impl Moe {
 
     // In a gated pass, residual here is the raw feed-forward mix before either
     // pre-norm. The caller applies the common post-norm and adds the skip path.
-    pub(super) fn forward(&self, residual: &Tensor, dense_output: &Tensor, eps: f64) -> Result<Tensor> {
+    pub(super) fn forward(
+        &self,
+        residual: &Tensor,
+        dense_output: &Tensor,
+        eps: f64,
+        normalize: impl Fn(&Tensor, &Tensor) -> Result<Tensor>,
+    ) -> Result<Tensor> {
         ensure!(residual.shape() == dense_output.shape(), "Gemma MoE branch shape mismatch");
         if residual.elem_count() == 0 {
             return Ok(residual.clone());
         }
         let x = residual.reshape(((), residual.dim(D::Minus1)?))?;
         let (ids, weights) = self.route(&x, eps)?;
-        let input = norm(&x, Some(&self.pre_experts), eps)?;
-        let sparse = self.experts(&input, &ids, &weights)?.reshape(residual.shape())?;
-        let dense = norm(dense_output, Some(&self.post_dense), eps)?;
-        Ok((dense + norm(&sparse, Some(&self.post_experts), eps)?)?)
+        let input = normalize(&x, &self.pre_experts)?;
+        let sparse = match &self.experts {
+            Experts::Dense { gate_up, down } => self.dense_experts(&input, &ids, &weights, gate_up, down)?,
+            #[cfg(feature = "cuda")]
+            Experts::Compact(experts) => experts.forward(&input, &ids, &weights, self.top_k)?,
+        };
+        let sparse = sparse.reshape(residual.shape())?;
+        let dense = normalize(dense_output, &self.post_dense)?;
+        Ok((dense + normalize(&sparse, &self.post_experts)?)?)
     }
 }
 

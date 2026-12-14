@@ -36,7 +36,7 @@ oraz [Intel Arc przez Vulkan](docs/INTEL.md) (Linux; pomiary wyłącznie na zint
 Arc Meteor Lake). Inne karty Arc nie mają jeszcze potwierdzonej poprawności;
 [sprawdzony sprzęt i zakres weryfikacji](docs/INTEL.md#sprawdzony-sprzęt-i-zakres-weryfikacji)
 opisujemy osobno.
-Serwer obsługuje **TypeSafe System One**, [natywne API Basala 3.0.5](docs/SYSTEM_ONE.md#v1basal)
+Serwer obsługuje **TypeSafe System One**, [natywne API Basala 3.0.6](docs/SYSTEM_ONE.md#v1basal)
 oraz [OpenAI Decisions](docs/OPENAI_DECISIONS.md). Atrybucję portowanych elementów Basala
 i modeli bazowych zawiera [NOTICE](NOTICE).
 
@@ -84,7 +84,7 @@ Docker: [niżej](#uruchomienie-w-dockerze). Wymagania, ścieżki i szczegóły:
 - **Kilka modeli w jednym procesie** — wybór modelu w żądaniu i odczyt jego możliwości przez `GET /v1/capabilities`.
 - **Jawne pomiary** — porównania z upstream FP32, opóźnienia i przepustowość wraz z danymi w [reports/](reports/README.md).
 
-## Decyzje i SDK dla Basala 3.0.5
+## Decyzje i SDK dla Basala 3.0.6
 
 Wyślij stan i nazwane pytania do `POST /v1/basal`. Możesz wybrać jedną
 odpowiedź (`choice`), oszacować P(tak) (`noul`), ocenić na skali (`score`)
@@ -118,7 +118,7 @@ curl --fail-with-body http://127.0.0.1:8000/v1/basal -H 'Content-Type: applicati
   lub audio zależnie od modelu. W żądaniu online dołącz pliki jako części
   `media` obok części `request` z JSON-em.
 
-[Cztery SDK](docs/SDK.md#api-305) obsługują natywne decyzje, odczyt możliwości
+[Cztery SDK](docs/SDK.md#api-306) obsługują natywne decyzje, odczyt możliwości
 modelu, przesyłanie plików oraz Batch/Files API. Wersje źródłowe dla
 [OpenAPI 0.6.0](contracts/basal/openapi.json) to **0.8.0** dla
 [Pythona](sdk/python/README.md), [TypeScriptu/JavaScriptu](sdk/typescript/README.md)
@@ -128,7 +128,7 @@ Wydania w rejestrach mogą pojawić się później.
 **Przy migracji z wcześniejszych wersji** usuń pole `facts` z żądań. Przenieś
 wywołania wycofanych typów `classify`, `verify`, `compress` i `extract` na
 [podstawowe pytania i logikę aplikacji](docs/TASKS.md). Zaktualizuj też
-wejścia JSONL. [Batch API](docs/BATCHES.md) wymaga nowej wersji planera.
+wejścia JSONL. [Batch API](docs/BATCHES.md#zmiana-wersji-planera) nadal używa `basal-planner.8`.
 
 ## Modele
 
@@ -137,6 +137,7 @@ wejścia JSONL. [Batch API](docs/BATCHES.md) wymaga nowej wersji planera.
 | Basal 3.0 Mini i Max | Bielik z odczytem dwukierunkowym. [Wybór modelu i kalibracja](docs/UPSTREAM_3.0.md) |
 | Basal Omni 2.0 Nano, Mini Preview, Mini i Max | Gemma 4 i Unified z odczytem dwukierunkowym. [Konfiguracja](docs/UPSTREAM_3.0.md) |
 | Basal Cortex 1.0 Max, Edge, Expert, Expert Edge, Ultra, Ultra Edge i Ultra Compact | [VarLoop z 1–4 przebiegami i LoopCD](docs/UPSTREAM_3.0.md#sterowanie-varloop), eksperci MoE i wagi U1. [Wymagania i ograniczenia](docs/UPSTREAM_3.0.md) |
+| Basal Cortex 1.0 Max Compact i Expert Compact | [Uruchomienie](docs/UPSTREAM_3.0.md#max-compact-i-expert-compact) na jednej karcie CUDA z BF16. Tylko tekst. Porównania z upstream BF16 dla [Max](reports/upstream-306-2026-12-14/README.md) i [Expert](reports/compact-numerics-2026-12-14/README.md). |
 | `Remek/basal-omni-pico` (0.8B), alias `pico` | tekstowy Qwen3.5; CUDA RTX 4060: decyzje zgodne z upstream FP32 w zbadanych zestawach; Metal niepotwierdzony; [użycie i ograniczenia](docs/PICO.md), [zgodność](reports/pico-rtx4060-2026-10-26/README.md), [wydajność v2 i różnice BF16](reports/pico-speed-rtx4060-2026-10-26/README.md), [C1 5k w v3](reports/pico-long-c1-rtx4060-2026-10-26/README.md) |
 | `Remek/basal-1.5-max` (11B), rewizja `be1b5ee7` | CUDA, Metal ([M2 Max](reports/metal-m2-max-1.5/README.md), [M1 Pro](reports/metal-m1-pro-1.5/README.md)) |
 | `Remek/basal-1.5-4.5B`, rewizja `784a683b` | CUDA ([zgodność](reports/compat-1.5-small/README.md), [wydajność](reports/perf-1.5-small/README.md)), Metal ([M2 Max](reports/metal-m2-max-1.5/README.md), [M1 Pro](reports/metal-m1-pro-1.5/README.md)) |
@@ -441,10 +442,11 @@ jednej karcie, a 4.5B i mini na drugiej. Modele na różnych GPU liczą
 jednocześnie, za tym samym API i z tymi samymi nazwami modeli. Bez
 `replica_devices` i `layer_split` (opis niżej) model jest ładowany raz, na
 jednym GPU. Numer to indeks CUDA widoczny dla procesu.
-`device` i `replica_devices` obsługują wszystkie modele (basal-1.5, Basal 2.0,
-Omni). `layer_split` obsługuje Llama oraz Gemma bez współdzielenia KV między
-warstwami i bez per-layer input embeddings (w tym Ultra); `quantization`
-pozostaje dostępne dla Llama
+`replica_devices` obsługuje m.in. basal-1.5, Basal 2.0 i Omni.
+`layer_split` obsługuje Llamę oraz modele Omni bez współdzielenia KV między
+warstwami i bez per-layer input embeddings (w tym Omni Ultra).
+Max Compact i Expert Compact wymagają pojedynczego `device`.
+Dodatkowa kwantyzacja pozostaje dostępna dla Llamy
 ([macierz](docs/ARCHITECTURE.md#ograniczenia)).
 Kolejność wszystkich kart ustala `CUDA_DEVICE_ORDER` (domyślna może różnić się
 od `nvidia-smi`, `PCI_BUS_ID` daje kolejność PCI jak `nvidia-smi`), a
@@ -741,7 +743,7 @@ Jeden model bez pliku konfiguracji:
 | Endpoint | Opis |
 |---|---|
 | `POST /v1/systemone` | TypeSafe System One: ścisła walidacja, odpowiedzi i confidence TypeSafe, rozszerzenia basal-1.5 |
-| `POST /v1/basal` | [Natywne decyzje Basala 3.0.5](docs/SYSTEM_ONE.md#v1basal) w JSON lub multipart. Błędy żądania zwracają 422, błędy silnika 500, rozpoznany brak pamięci 503, przeciążenie 503 `OVERLOADED` z `Retry-After`. |
+| `POST /v1/basal` | [Natywne decyzje Basala 3.0.6](docs/SYSTEM_ONE.md#v1basal) w JSON lub multipart. Błędy żądania zwracają 422, błędy silnika 500, rozpoznany brak pamięci 503, przeciążenie 503 `OVERLOADED` z `Retry-After`. |
 | `POST /v1/decisions` | [OpenAI Decisions API](docs/OPENAI_DECISIONS.md) dla oficjalnych SDK OpenAI (`client.decisions.create`): `predicate`/`choice`/`score` tłumaczone na ścieżkę TypeSafe, błędy w kopercie OpenAI |
 | `POST /v1/chat/completions` | [Opcjonalny czat](docs/CHAT.md). `--chat-classify on` zwraca numer kategorii wybranej przez Basal. `--chat sidecar` przekazuje rozmowę do osobnego serwera. |
 | `GET /v1/models` | lista modeli TypeSafe z polami upstream `mode` i `early_exit` |
@@ -814,7 +816,7 @@ w YAML, następnie wspólne `--orders`, następnie domyślna wartość formatu.
 Ścieżki kalibracji, jak lokalne ścieżki modeli, są względem katalogu procesu.
 
 `--context-overflow refuse|truncate` domyślnie odmawia przekroczenia kontekstu
-(upstream 3.0.5 domyślnie skraca). `truncate` usuwa środek stanu, zachowując
+(upstream 3.0.6 domyślnie skraca). `truncate` usuwa środek stanu, zachowując
 pytania i opcje; `--truncate-head` to skończony udział początku w [0,1], domyślnie
 1/3. Faktyczne skrócenie opisuje `usage.truncated`. Media nadal odmawiają
 przekroczenia kontekstu, a evidence ze skracanym stanem otrzymuje 422 przed GPU.
@@ -841,12 +843,12 @@ Nie łącz jej z losowaniem. Bez uwierzytelniania wszyscy klienci współdzielą
 | `truncate_head` | 1/3 | skończony udział początku zachowanego stanu w [0,1] |
 | `orders` | format 1: `2`, format 2: `1` | `1`, `2`, `auto` lub `2le<N>` |
 | `calibration`, `no_calibration` | automatycznie | jawny plik albo wyłączenie (`true`); wzajemnie wykluczające się |
-| `strict_calibration` | `false` | jawny plik dla innego modelu lub rozpoznanej rewizji HF odmawia startu; bez strict ostrzega i zachowuje progi |
+| `strict_calibration` | `false` | Przy niedopasowanej kalibracji wartość `true` blokuje start. Domyślnie silnik ostrzega i zachowuje tylko temperatury. |
 | `auto_tau`, `auto_band` | `0.6`, `[0.2, 0.8]` | progi drugiego porządku przy `orders: auto`; wszystkie liczby muszą być skończone i w `[0,1]`, LO ≤ HI, dokładnie dwie granice |
 | `gemm_table` | `auto` | tabela algorytmów cuBLASLt (opis niżej); `pinned` albo `sha256:<digest>`: tryb odtwarzalny, tylko tabela przypięta przez profil modelu albo wskazana digestem, jej brak to błąd; `none`: Llama dobiera algorytmy przy pierwszym użyciu, Gemma wykonuje osobne GEMM dla promptów; albo ścieżka tabeli |
-| `dtype` | `auto` | Llama: `f16`; zmierzone Omni mini/max/1.1 max na RTX 6000 Ada oraz Ultra na H100 PCIe: `f16`, pozostałe Gemma: `bf16`; jawne `f16`, `bf16` lub `f32` mają pierwszeństwo |
+| `dtype` | `auto` | Llama i Omni 2.0 Nano wybierają `f16`, podobnie Omni mini/max/1.1 max na RTX 6000 Ada oraz Omni Ultra na H100 PCIe. Pozostałe Gemmy wybierają `bf16`. Jawne `f16`, `bf16` lub `f32` mają pierwszeństwo, o ile model je obsługuje. Max Compact i Expert Compact przyjmują tylko `auto` lub `bf16`. |
 | `inference_mode` | `auto` | dobór attention; `accurate`: pierwotne attention Llamy lub iloczyny FP32 Gemmy; `balanced`: CUDA Llama f16, softmax i akumulacja f32, prawdopodobieństwa hi/lo |
-| `quantization` | `none` | format wag projekcji modeli Llama (basal-1.5, Basal 2.0 mini/4.5B/max): `none` (gęste wagi `dtype`), `q8_0` (8-bitowe wagi z aktywacjami f16) albo `q4_k` (4-bitowe wagi z aktywacjami f16, eksperymentalne; K projekcji wielokrotnością 256); tylko CUDA z `dtype` f16 (`auto` dla Llamy to f16); Omni (Gemma) odrzuca inne wartości niż `none` po odczytaniu `config.json`, przed ładowaniem; opis niżej |
+| `quantization` | `none` | Dodatkowa kwantyzacja projekcji Llamy na CUDA z `dtype` f16. `q8_0` używa wag 8-bitowych, eksperymentalne `q4_k` wag 4-bitowych przy K podzielnym przez 256. Omni i Cortex wymagają `none`, również dla checkpointów [U1](docs/U1.md). |
 | `device` | 0 | GPU modelu: indeks urządzenia CUDA widoczny dla procesu; modele z tym samym `device` dzielą GPU, z różnymi liczą jednocześnie; Metal i Intel: tylko 0 |
 | `replica_devices` | | CUDA: repliki modelu pod jedną nazwą, po jednej na każdy podany indeks (różne karty jednego typu); zamiast `device`; kilka wymaga `gemm_table` `auto` albo ścieżki: Llama wspólnej tabeli niezależnej od partii, Omni bez pasującej tabeli używa stałych GEMM per prompt |
 | `layer_split` | | CUDA, Llama oraz Gemma bez współdzielonego KV/PLE: jeden model na kilku kartach jednego typu, lista `{device, layers}` w kolejności warstw (co najmniej dwa etapy na różnych kartach, suma równa liczbie warstw modelu); wymaga `dtype` f16 (`auto` dla Llamy to f16); zamiast `device` i `replica_devices`; Gemma wymaga jawnego f16 i dense `none`; tekst i obrazy z enkoderem na pierwszej karcie; opis wyżej |
@@ -990,7 +992,7 @@ payloady własnej aplikacji. Scenariusze, dane i pola JSON:
 - [Klasyfikacja i czat](docs/CHAT.md) oraz [narzędzia MCP i wyszukiwanie w dokumentach](docs/MCP.md).
 - [Przegląd decyzji i pamięć odpowiedzi](docs/REVIEW.md), [logi i metryki](docs/OBSERVABILITY.md).
 - [Batch i Files API](docs/BATCHES.md), [klucze API](docs/AUTH.md) i [interfejs w przeglądarce](docs/UI.md).
-- [Opcjonalne narzędzia upstream 3.0.5](docs/TOOLS.md) do kalibracji, przetwarzania JSONL, pracy z dokumentami i modelami. Wymagają osobnego środowiska Python z `basal-engine`.
+- [Opcjonalne narzędzia upstream](docs/TOOLS.md) do kalibracji, przetwarzania JSONL, pracy z dokumentami i modelami. Wymagają osobnego środowiska Python z `basal-engine==3.0.6` i `basal-sdk==3.0.6`.
 - [Klient do automatyzacji](docs/CLIENT.md): stdin, JSONL, pytania w CLI, lokalny model i przykłady Bash.
 - [SDK natywnego Basala](docs/SDK.md): paczki Python, npm, NuGet i crates.io dla `/v1/basal`, przykłady i publikacja.
 - [Wydajność](docs/PERFORMANCE.md): karty NVIDIA, Apple Silicon, limit mocy, długie dokumenty, konfiguracja.

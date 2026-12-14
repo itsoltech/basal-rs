@@ -134,6 +134,16 @@ fn check_backend(manifest: &ModelManifest, served: &Value) -> Result<()> {
         served["prompt_format"] == u8::from(manifest.prompt_format) && served["orders"] == manifest.orders.metadata(),
         "prompt_format or orders differ from the loaded model"
     );
+    if manifest.fused_u1_default {
+        ensure!(
+            served["device"] == "cuda"
+                && served["dtype"] == "Bf16"
+                && served["quant"]["u1_gemm"] == "fused"
+                && served["quant"]["fp8"].is_null()
+                && served["varloop_options"].is_object(),
+            "Compact decision rules require the loaded VarLoop settings and fused BF16 on CUDA"
+        );
+    }
     Ok(())
 }
 
@@ -221,7 +231,7 @@ struct Definition {
 #[derive(Debug)]
 pub(crate) struct RuleFile {
     id: String,
-    sha256: String,
+    pub(crate) sha256: String,
     created: String,
     basal_version: String,
     metric: String,

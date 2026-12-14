@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::manifest::ModelLoadOptions;
+use crate::manifest::{ModelLoadOptions, U1Gauge};
 use crate::prompt::{OptionOrders, PromptLayout};
 
 mod varloop;
@@ -42,6 +42,7 @@ pub struct CalibrationProvenance {
     fitted_model: Option<String>,
     fitted_revision: Option<String>,
     equivalent_revision: Option<String>,
+    pub(crate) fitted_compact: CompactArithmetic,
     content_verified: bool,
     model_content: OnceLock<Option<String>>,
 }
@@ -127,7 +128,7 @@ pub(crate) fn number(value: &Value) -> Option<f64> {
 type Entries = Map<String, Value>;
 
 /// Extract all three tables together so no fitted fallback survives a discarded certificate.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Limits {
     pub thresholds: Entries,
     pub levels: Entries,
@@ -411,39 +412,132 @@ fn model_content_sha256(dir: &Path) -> Result<Option<String>> {
     Ok(Some(format!("{:x}", digest.finalize())))
 }
 
+/// Native Expert Compact attention identity for diagnostic fits and runtime validation.
+pub const EXPERT_ATTENTION_KERNEL: &str = "expert_compact_online_bf16_v1";
+
+/// Both Compact models accumulate attention products in FP32. Expert Compact
+/// also binds its BF16 operand rounding to a versioned kernel for native fits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CompactArithmetic {
+    rounded: bool,
+    fused_rope: bool,
+}
+
+impl CompactArithmetic {
+    pub(crate) const PUBLISHED: Self = Self { rounded: false, fused_rope: true };
+
+    pub(crate) fn read(fields: &Value) -> Option<Self> {
+        if fields["attention_products"] != "F32" {
+            return None;
+        }
+        let rounded = match fields.get("readout_bf16_rounded") {
+            None => false, // The backend only reports an enabled override.
+            Some(value) => value.as_bool()?,
+        };
+        Some(Self { rounded, fused_rope: fields["fused_rope"].as_bool()? })
+    }
+
+    /// Build the exact signature from trusted projection settings, including any host MLP layers.
+    pub(crate) fn record(self, point: &mut VarLoopPoint) -> Result<()> {
+        let options = point.options.as_object_mut().context("invalid Compact VarLoop options")?;
+        let host = match options.remove("basal_rs") {
+            None => None,
+            Some(mut mode) => {
+                mode.as_object_mut().context("invalid native projection mode")?.remove("u1_host_mlp_layers")
+            }
+        };
+        let mut mode = Map::new();
+        if self != Self::PUBLISHED || host.is_some() {
+            mode.insert("fused_u1".into(), true.into());
+            mode.insert("row_fp8".into(), false.into());
+        }
+        if let Some(controller) = point.controller {
+            mode.insert("controller".into(), controller.name().into());
+        }
+        if let Some(layers) = host {
+            mode.insert("u1_host_mlp_layers".into(), layers);
+        }
+        if self != Self::PUBLISHED {
+            mode.insert("readout_bf16_rounded".into(), self.rounded.into());
+            mode.insert("fused_rope".into(), self.fused_rope.into());
+            mode.insert("attention_products".into(), "F32".into());
+            if self.fused_rope && options.contains_key("expert_format") {
+                mode.insert("attention_kernel".into(), EXPERT_ATTENTION_KERNEL.into());
+            }
+        }
+        if !mode.is_empty() {
+            options.insert("basal_rs".into(), Value::Object(mode));
+        }
+        Ok(())
+    }
+}
+
+impl VarLoopPoint {
+    fn matches_fit(&self, fitted: &Value, arithmetic: CompactArithmetic) -> Result<bool> {
+        let omega = &fitted["varloop_contrast_omega"];
+        let omega_matches =
+            if omega.is_null() { self.contrast_omega == 0.0 } else { omega.as_f64() == Some(self.contrast_omega) };
+        if fitted["varloop_passes"].as_u64() != Some(self.passes)
+            || !self.matches_tau(fitted.get("varloop_exit_tau"))
+            || !omega_matches
+        {
+            return Ok(false);
+        }
+        let Some(options) = fitted.get("varloop_options") else {
+            // Only old fits at the checkpoint defaults may omit active settings.
+            return Ok(!self.custom || self.options.is_null());
+        };
+        if arithmetic == CompactArithmetic::PUBLISHED {
+            return Ok(*options == self.options);
+        }
+        let mut expected = self.clone();
+        arithmetic.record(&mut expected)?;
+        Ok(*options == expected.options)
+    }
+
+    pub(crate) fn matches_compact_runtime(&self, execution: &Value) -> bool {
+        let online = self.options.get("expert_format").is_some() && execution["fused_rope"] == true;
+        execution.get("attention_kernel").and_then(Value::as_str) == online.then_some(EXPERT_ATTENTION_KERNEL)
+            && self.matches_execution(&execution["varloop"])
+    }
+}
+
 /// Published calibration defaults for native checkpoints. Runtime precision is selected by the backend.
 pub(crate) struct Profile<'a> {
     model: &'a str,
     engine: &'static str,
     pub(crate) varloop: Option<VarLoopPoint>,
+    pub(crate) fused_u1_default: bool,
 }
 
 impl<'a> Profile<'a> {
     pub(crate) fn thinking(model: &'a str) -> Self {
-        Self { model, engine: "think", varloop: None }
+        Self { model, engine: "think", varloop: None, fused_u1_default: false }
     }
 
     pub(crate) fn new(
         model: &'a str,
         llama_graph: bool,
         options: ModelLoadOptions<'_>,
-        gauge: Option<&Value>,
+        gauge: Option<&U1Gauge>,
         u1_host_mlp_layers: &[usize],
         mut varloop: Option<VarLoopPoint>,
     ) -> Self {
         let engine = if llama_graph {
             "llamagraph"
-        } else if options.row_fp8 || gauge.is_some_and(|g| g["physical_compact"] != true) {
+        } else if options.row_fp8 || gauge.is_some_and(|g| !g.physical_compact()) {
             "fp8"
         } else {
             "bf16"
         };
+        let fused_u1_default = gauge.is_some_and(U1Gauge::chunk_long);
         if let Some(point) = &mut varloop {
             let varloop_options = &mut point.options;
-            // Edge's published FP8 profile is distinct even from our default dequantized projections.
-            if engine == "fp8" || options.fused_u1 || !u1_host_mlp_layers.is_empty() {
+            // Max/Expert Compact ship a fused BF16 fit. Setting the same mode explicitly changes
+            // nothing. Edge, Ultra Compact with fused U1 and any host U1 MLP need a native fit.
+            if engine == "fp8" || (options.fused_u1 && !fused_u1_default) || !u1_host_mlp_layers.is_empty() {
                 varloop_options["basal_rs"] =
-                    serde_json::json!({"row_fp8": options.row_fp8, "fused_u1": options.fused_u1});
+                    serde_json::json!({"row_fp8": options.row_fp8, "fused_u1": fused_u1_default || options.fused_u1});
                 // Preserve existing fits and decision signatures when all U1 MLPs stay on CUDA.
                 if !u1_host_mlp_layers.is_empty() {
                     varloop_options["basal_rs"]["u1_host_mlp_layers"] = serde_json::json!(u1_host_mlp_layers);
@@ -453,7 +547,7 @@ impl<'a> Profile<'a> {
                 varloop_options["basal_rs"]["controller"] = controller.name().into();
             }
         }
-        Self { model, engine, varloop }
+        Self { model, engine, varloop, fused_u1_default }
     }
 
     /// A copied calibration can have the right file name but belong to another checkpoint or operating point.
@@ -478,11 +572,25 @@ impl<'a> Profile<'a> {
                 return Ok(Some("calibration was fitted on another engine or precision".into()));
             }
         }
-        // Only a fit bound to the checkpoint and this native projection mode can certify its thresholds.
-        if let Some(native) = self.varloop.as_ref().and_then(|v| v.options.get("basal_rs")) {
-            if fitted["model_content"].is_null() || fitted["varloop_options"].get("basal_rs") != Some(native) {
+        // Native profiles require explicit options and a binding to the checkpoint.
+        if let Some(point) = &self.varloop {
+            if (self.fused_u1_default || point.options.get("basal_rs").is_some())
+                && (fitted["model_content"].is_null() || fitted.get("varloop_options").is_none())
+            {
                 return Ok(Some("native execution options require a calibration fitted on this execution mode".into()));
             }
+            if ["varloop_passes", "varloop_exit_tau", "varloop_contrast_omega", "varloop_options"]
+                .iter()
+                .any(|k| fitted.get(k).is_some())
+            {
+                if !point.matches_fit(fitted, provenance.fitted_compact)? {
+                    return Ok(Some("calibration was fitted at another VarLoop operating point".into()));
+                }
+            } else if provenance.strict || point.custom {
+                return Ok(Some("calibration records no VarLoop operating point".into()));
+            }
+        } else if !fitted["varloop_passes"].is_null() {
+            return Ok(Some("calibration requires a VarLoop model".into()));
         }
         if bindings.iter().any(Option::is_some) {
             let content = provenance.model_content_id(dir)?;
@@ -507,31 +615,7 @@ impl<'a> Profile<'a> {
                 return Ok(Some("calibration has no verified checkpoint content binding".into()));
             }
         }
-        let Some(varloop) = &self.varloop else {
-            return Ok((!fitted["varloop_passes"].is_null()).then(|| "calibration requires a VarLoop model".into()));
-        };
-        if !["varloop_passes", "varloop_exit_tau", "varloop_contrast_omega", "varloop_options"]
-            .iter()
-            .any(|k| fitted.get(k).is_some())
-        {
-            // Legacy unmarked calibrations may describe the released defaults only.
-            return Ok(
-                (provenance.strict || varloop.custom).then(|| "calibration records no VarLoop operating point".into())
-            );
-        }
-        let omega = &fitted["varloop_contrast_omega"];
-        let omega_matches = if omega.is_null() {
-            varloop.contrast_omega == 0.0
-        } else {
-            omega.as_f64() == Some(varloop.contrast_omega)
-        };
-        let mismatch = fitted["varloop_passes"].as_u64() != Some(varloop.passes)
-            || !varloop.matches_tau(fitted.get("varloop_exit_tau"))
-            || !omega_matches
-            || fitted
-                .get("varloop_options")
-                .map_or(varloop.custom && !varloop.options.is_null(), |opts| *opts != varloop.options);
-        Ok(mismatch.then(|| "calibration was fitted at another VarLoop operating point".into()))
+        Ok(None)
     }
 }
 
@@ -599,6 +683,11 @@ pub(crate) fn load(
         fitted_model: fitted["model"].as_str().map(str::to_owned),
         fitted_revision: fitted["revision"].as_str().map(str::to_owned),
         equivalent_revision: equivalent_revision(dir, fitted, model_files.as_deref()),
+        fitted_compact: if profile.fused_u1_default {
+            CompactArithmetic::read(&fitted["varloop_options"]["basal_rs"]).unwrap_or(CompactArithmetic::PUBLISHED)
+        } else {
+            CompactArithmetic::PUBLISHED
+        },
         model_files,
         content_verified: false,
         model_content: OnceLock::new(),

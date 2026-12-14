@@ -24,7 +24,7 @@ Bez `--log-requests` w logu nadal mogą być wrażliwe identyfikatory, nazwy pyt
 
 W pliku `labels.jsonl` umieść po jednej etykiecie w wierszu, np.
 `{"id":"req_123","gold":{"kategoria":"zwrot"}}`. Identyfikator pochodzi z `request_id` albo `id`.
-Uruchom narzędzie upstream 3.0.5 poleceniem
+Uruchom narzędzie upstream 3.0.6 poleceniem
 `basal-feedback decisions.jsonl labels.jsonl -o labelled.jsonl`. Domyślnie wybiera konfigurację
 z ostatniego wiersza, zachowuje próbkę z zapisanym żądaniem i pomija media oraz powtórzenia.
 

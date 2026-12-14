@@ -1,7 +1,7 @@
-# Opcjonalne narzędzia Basal 3.0.5
+# Opcjonalne narzędzia Basal 3.0.6
 
 `basal serve` nadal uruchamia [silnik Rust](UPSTREAM_3.0.md). Nie wymaga Pythona.
-`basal serve-upstream` uruchamia [basal-engine 3.0.5](https://github.com/rkinas/basal/tree/88d443447eb8bdf759ba9cd68100082a95e9db10)
+`basal serve-upstream` uruchamia [basal-engine 3.0.6](https://github.com/rkinas/basal/tree/76042bdeda3c02fb42fc82f8148647edc0cc4ca0)
 z jego własnymi ustawieniami modelu, HTTP, bezpieczeństwa i kolejkowania.
 Żaden z serwerów nie przełącza się automatycznie na drugi. Konfiguracja YAML,
 konta i magazyn zadań serwera Rust nie konfigurują procesu Python.
@@ -14,24 +14,24 @@ zaufanego interpretera w tym środowisku. Przykład zakłada Linuksa, kartę
 NVIDIA i sterownik zgodny z CUDA 12.8.
 
 ```sh
-uv venv --python 3.12 "$HOME/basal-305"
-export BASAL_PYTHON="$HOME/basal-305/bin/python"
+uv venv --python 3.12 "$HOME/basal-306"
+export BASAL_PYTHON="$HOME/basal-306/bin/python"
 uv pip install --python "$BASAL_PYTHON" torch==2.11.0 torchvision==0.26.0 \
   --index-url https://download.pytorch.org/whl/cu128
 uv pip install --python "$BASAL_PYTHON" \
-  'basal-engine[fp8,media,finetune,gguf-export,navigate,pdf,mcp]==3.0.5'
+  'basal-engine[fp8,media,finetune,gguf-export,navigate,pdf,mcp]==3.0.6'
 uv pip check --python "$BASAL_PYTHON"
 basal navigate build --help
 ```
 
 Wybierz potrzebne dodatki w nawiasie. Do narzędzi HTTP wystarczy
-`basal-engine==3.0.5` z zależnościami, w tym `torch>=2.11,<2.15` (na CPU wybierz
-indeks `https://download.pytorch.org/whl/cpu`). Pakiet przypina `basal-sdk==3.0.5`
+`basal-engine==3.0.6` z zależnościami, w tym `torch>=2.11,<2.15` (na CPU wybierz
+indeks `https://download.pytorch.org/whl/cpu`). Pakiet przypina `basal-sdk==3.0.6`
 i `transformers==5.17.0`. Zapisz zestaw wersji także dla zależności pośrednich
-przez `uv pip freeze --python "$BASAL_PYTHON" > basal-305-requirements.txt`.
+przez `uv pip freeze --python "$BASAL_PYTHON" > basal-306-requirements.txt`.
 W nowym środowisku na takiej samej platformie zainstaluj najpierw te same
 wersje Torch i torchvision z tego samego indeksu, a potem resztę przez
-`uv pip install --python "$BASAL_PYTHON" -r basal-305-requirements.txt`.
+`uv pip install --python "$BASAL_PYTHON" -r basal-306-requirements.txt`.
 
 | Dodatek lub pakiet | Zastosowanie i warunki |
 |---|---|
@@ -41,7 +41,7 @@ wersje Torch i torchvision z tego samego indeksu, a potem resztę przez
 | `gguf-export`, `gguf` | Pierwszy służy do eksportu. Drugi instaluje llama-cpp-python do inferencji w trybie `gguf`. |
 | `navigate`, `pdf` | Klasteryzacja stron przez scikit-learn oraz czytanie PDF przez pypdf 6.21.2. |
 | `mcp` | Instaluje `mcp>=2.3,<3` dla `mcp-upstream` i `serve-upstream --mcp on`. |
-| `mlx`, `vllm`, `tpu` | Odpowiednio Apple Silicon z natywnym Pythonem 3.11+, vLLM z własnym zestawem zależności Torch i eksperymentalny TPU na Linuksie z Pythonem 3.12+. Zobacz [instalację dla danej platformy](https://github.com/rkinas/basal/blob/v3.0.5/docs/INSTALL.md). |
+| `mlx`, `vllm`, `tpu` | Odpowiednio Apple Silicon z natywnym Pythonem 3.11+, vLLM z własnym zestawem zależności Torch i eksperymentalny TPU na Linuksie z Pythonem 3.12+. Zobacz [instalację dla danej platformy](https://github.com/rkinas/basal/blob/v3.0.6/docs/INSTALL.md). |
 
 Wagi i pozostałe pliki pobierz osobno przed uruchomieniem. Poniższe polecenie
 pobiera Basal 3.0 Mini w [rewizji z katalogu Rust](../crates/basal-cli/src/models.rs).
@@ -62,7 +62,7 @@ Klienci HTTP, router i zewnętrzne usługi nadal mogą łączyć się z siecią.
 `basal help navigate` wyświetla lokalny opis. Po ustawieniu `BASAL_PYTHON`
 `basal navigate --help` i `basal navigate search --help` pokazują już pełną pomoc
 z pakietu. Ta sama zasada dotyczy innych poleceń z tej strony. CLI udostępnia
-[wszystkie 20 programów pakietu](https://github.com/rkinas/basal/blob/v3.0.5/pyproject.toml).
+[wszystkie 20 programów pakietu](https://github.com/rkinas/basal/blob/v3.0.6/pyproject.toml).
 W pomocy upstreamu `basal-NAME` odpowiada `basal NAME` z czterema wyjątkami.
 
 | Program Python | Wywołanie w CLI | Odrębne polecenie Rust |
@@ -87,7 +87,7 @@ Przykłady to osobne uruchomienia z lokalnymi wagami. Bez `--mode` upstream
 dobiera tryb na podstawie sprzętu i modelu. Listę trybów, w tym `int8`,
 `nvfp4`, `gguf`, `ollama`, `llamacpp`, `vllm`, `sglang`, `strix` i `tpu`,
 podaje `basal serve-upstream --help`. Sprawdź wymagania dla swoich wag
-w [instrukcji instalacji](https://github.com/rkinas/basal/blob/v3.0.5/docs/INSTALL.md#engines).
+w [instrukcji instalacji](https://github.com/rkinas/basal/blob/v3.0.6/docs/INSTALL.md#engines).
 
 ```sh
 basal serve-upstream --model ./models/basal-3.0-mini --mode fast \
@@ -137,7 +137,7 @@ próby audytowej (`--review-sample`).
 
 ### Odczyt dwukierunkowy, prefiks i izolacja opcji
 
-Sposób odczytu określają [metadane w `basal.json`](https://github.com/rkinas/basal/blob/v3.0.5/basal/prompt.py).
+Sposób odczytu określają [metadane w `basal.json`](https://github.com/rkinas/basal/blob/v3.0.6/basal/prompt.py).
 Katalogi `dual`, `prefix` i `isolated` poniżej oznaczają odpowiednio wytrenowane
 modele Gemma 4. Samo dopisanie pola do pliku nie wystarczy.
 
@@ -178,11 +178,29 @@ przebiegów, próg wyjścia i podstawowy LoopCD. Rozpoznaje też opcjonalne
 [kontrolery V6 i V7](UPSTREAM_3.0.md#kontrolery-v6-i-v7). Poniższe przykłady dotyczą
 serwera Python uruchamianego przez `serve-upstream`.
 
-[Basal Cortex 1.0](https://github.com/rkinas/basal/blob/v3.0.5/docs/RELEASE_NOTES_3_0_5.md)
-wymaga GPU NVIDIA i przyjmuje tekst. Dla Max, Expert, Ultra i Ultra Compact użyj
-`--mode fast`, dla wariantów Edge użyj `--mode fp8`. Domyślnie silnik czyta
-`default_passes` i `default_exit_tau` z `varloop.json`. Przy dwóch przebiegach
-osiągnięcie progu pewności po pierwszym pozwala pominąć drugi.
+[Basal Cortex 1.0](https://github.com/rkinas/basal/blob/v3.0.6/docs/INSTALL.md)
+wymaga GPU NVIDIA i przyjmuje tekst. Dla Max, Expert, Ultra i wszystkich
+wariantów Compact użyj `--mode fast`, dla Edge użyj `--mode fp8`.
+Domyślnie silnik czyta `default_passes` i `default_exit_tau` z `varloop.json`.
+Przy dwóch przebiegach osiągnięcie progu pewności po pierwszym pozwala pominąć drugi.
+
+[Max Compact i Expert Compact](https://github.com/rkinas/basal/blob/v3.0.6/docs/RELEASE_NOTES_3_0_6.md)
+wymagają BF16. Użyj oryginalnego `CALIBRATION.json` z wybranego checkpointu.
+Poniższe polecenia pobierają tę samą rewizję Expert Compact co
+[alias Rust](UPSTREAM_3.0.md#max-compact-i-expert-compact) i uruchamiają serwer Python.
+
+```sh
+hf download Remek/basal-cortex-1.0-expert-compact --revision 57ee4ce3a55f415017b7ed508f2f0b21018d29de \
+  --local-dir ./models/basal-cortex-1.0-expert-compact
+BASAL_TOKEN_BUDGET=4096 basal serve-upstream --model ./models/basal-cortex-1.0-expert-compact \
+  --mode fast --strict-calibration
+```
+
+W Pythonie `BASAL_DEVICE=cuda:1` wybiera drugą widoczną kartę, a
+`BASAL_TOKEN_BUDGET` steruje budżetem tokenów. W serwerze Rust kartę
+wybiera `--device 1`.
+
+Przykłady dla Edge i Max
 
 ```sh
 basal serve-upstream --model ./models/basal-cortex-1.0-edge --mode fp8
@@ -196,7 +214,7 @@ VARLOOP_CD_OUTLIER_THRESH=8.0 VARLOOP_CD_RMS_MATCH=1 \
 
 `--varloop-passes 1` ogranicza odczyt do jednego przebiegu. `--varloop-exit-tau`
 przyjmuje próg od 0 do 1 lub `off` do wyłączenia sondy. Osobny próg pewności
-P1 w Ultra Compact może wciąż zakończyć obliczenia wcześniej.
+P1 we wszystkich trzech wariantach Compact może wciąż zakończyć obliczenia wcześniej.
 Dodatnia wartość `--varloop-contrast-omega` włącza LoopCD. Silnik wzmacnia
 różnicę między stanem końcowym a pierwszym bez kolejnego przebiegu.
 W przykładzie zmienne środowiskowe wyłączają z tej korekty wartości
@@ -229,8 +247,8 @@ proces vLLM, zastąp `--chat-url` i `--chat-name` opcjami `--chat-model ./chat`
 i `--chat-python` ze ścieżką do Pythona z vLLM. Tryby z grafami CUDA wymagają
 także `--graph-memory-gb`. Nie łącz tego trybu z `--mode fast-exit`,
 `--chat-classify on` ani `--think auto`. Opcja `--chat-classify on` obsługuje na
-tej samej ścieżce [specjalny format klasyfikacji](https://github.com/rkinas/basal/blob/v3.0.5/docs/API.md).
-[`--think auto`](https://github.com/rkinas/basal/blob/v3.0.5/docs/THINKING.md)
+tej samej ścieżce [specjalny format klasyfikacji](https://github.com/rkinas/basal/blob/v3.0.6/docs/API.md).
+[`--think auto`](https://github.com/rkinas/basal/blob/v3.0.6/docs/THINKING.md)
 dotyczy tylko Basal 2.0 4.5B z wagami `think/`.
 
 ## Router i kaskady
@@ -242,7 +260,7 @@ Polityka `review` wymaga progu także na ostatnim poziomie. Poniżej tego
 progu zwraca propozycję do oceny przez człowieka. Przy awarii wymaganego
 poziomu całe żądanie kończy się błędem.
 
-Poniższe polecenia i reguły dotyczą **routera Python 3.0.5**.
+Poniższe polecenia i reguły dotyczą **routera Python 3.0.6**.
 `basal router` kieruje ruch do działających replik HTTP albo uruchamia procesy
 Python na wskazanych GPU. Po `--` przekaż opcje `serve-upstream`.
 Poniżej każde polecenie uruchamia osobną konfigurację routera.
@@ -282,11 +300,11 @@ router ocenia `ask_if` na końcowych odpowiedziach i odrzuca żądania
 z `decision_rule`. Z tymi opcjami lub `--route` wysyłaj JSON, bo router
 odrzuca multipart. Używaj zaufanych adresów. Repliki otrzymują treść żądania
 i klucz klienta, a czat fallback może otrzymać dokument, pytanie i opcje.
-Zobacz [opis routera i serwera](https://github.com/rkinas/basal/blob/v3.0.5/docs/SERVING.md).
+Zobacz [opis routera i serwera](https://github.com/rkinas/basal/blob/v3.0.6/docs/SERVING.md).
 
 ## Decyzje, kalibracja i etykiety
 
-[API 3.0.5](https://github.com/rkinas/basal/blob/v3.0.5/docs/QUESTION_TYPES.md)
+[API 3.0.6](https://github.com/rkinas/basal/blob/v3.0.6/docs/QUESTION_TYPES.md)
 przyjmuje `choice`, `noul`, `score`, `multi` oraz eksperymentalne `act`, `tool`
 i `rank`. Serwer odrzuca typy `classify`, `verify`, `compress`, `extract`
 oraz pole `facts` w żądaniu, także z wartością `"off"`. Wartości pochodne
@@ -344,8 +362,8 @@ Klienci przyjmują klucz przez `BASAL_API_KEY`. Używaj go tylko z zaufanym URL.
    basal fit-decisions evaluate RULES.json new.jsonl --url "$url" --report evaluation.json
    ```
 
-Zobacz [opis kalibracji](https://github.com/rkinas/basal/blob/v3.0.5/docs/CALIBRATION.md)
-i [reguł](https://github.com/rkinas/basal/blob/v3.0.5/docs/DECISION_RULES.md).
+Zobacz [opis kalibracji](https://github.com/rkinas/basal/blob/v3.0.6/docs/CALIBRATION.md)
+i [reguł](https://github.com/rkinas/basal/blob/v3.0.6/docs/DECISION_RULES.md).
 Dla obu narzędzi `--save-rows` zachowuje odczyty do późniejszego dopasowania
 przez `--from-rows`. Każde używa własnego formatu.
 
@@ -405,7 +423,7 @@ Skany wymagają wcześniejszego OCR. Zaszyfrowany plik musi otworzyć się bez h
 `search` korzysta z pytań `rank` serwera. Do serwera trafia treść zapytania
 i kandydatów. `calibrate` dobiera progi przeszukiwania na podstawie JSONL
 z polem `query` lub `turns` oraz listą poprawnych `pages` lub `passages`.
-Zobacz [formaty i limity](https://github.com/rkinas/basal/blob/v3.0.5/docs/NAVIGATE.md).
+Zobacz [formaty i limity](https://github.com/rkinas/basal/blob/v3.0.6/docs/NAVIGATE.md).
 
 ## Przygotowanie i konwersja modeli
 
@@ -433,6 +451,6 @@ basal export-gguf ./base ./fixed.gguf --gguf ./stock.gguf
 - `export-gguf` uruchamia zaufany lokalny konwerter llama.cpp i koryguje
   tokenizację. Z `--gguf` poprawia już istniejący plik. Do konwersji doinstaluj
   `'numpy~=2.2.6'`, `'sentencepiece>=0.1.98,<0.3.0'` i `'protobuf>=4.21,<5'`
-  według [instrukcji GGUF](https://github.com/rkinas/basal/blob/v3.0.5/docs/GGUF.md).
+  według [instrukcji GGUF](https://github.com/rkinas/basal/blob/v3.0.6/docs/GGUF.md).
   GGUF nie odwzorowuje pętli Cortex. Wymuszenie `--one-way` dla modelu
   dwukierunkowego zmienia sposób odczytu.

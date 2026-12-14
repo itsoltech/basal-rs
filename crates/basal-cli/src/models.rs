@@ -43,8 +43,10 @@ pub enum ModelId {
     Omni20Max,
     Cortex10Max,
     Cortex10Edge,
+    Cortex10MaxCompact,
     Cortex10Expert,
     Cortex10ExpertEdge,
+    Cortex10ExpertCompact,
     Cortex10Ultra,
     Cortex10UltraEdge,
     Cortex10UltraCompact,
@@ -69,6 +71,19 @@ impl CatalogEntry {
     /// The model name of its `basal.json` (the repository name).
     pub fn name(&self) -> &'static str {
         self.repo.rsplit('/').next().unwrap_or(self.repo)
+    }
+
+    /// The resident size of these models depends on their U1 gauge and execution settings.
+    pub(crate) fn requires_u1(&self) -> bool {
+        matches!(
+            self.id,
+            ModelId::Cortex10Edge
+                | ModelId::Cortex10ExpertEdge
+                | ModelId::Cortex10UltraEdge
+                | ModelId::Cortex10MaxCompact
+                | ModelId::Cortex10ExpertCompact
+                | ModelId::Cortex10UltraCompact
+        )
     }
 
     /// `dtype` of `--model NAME`: Gemma and Qwen3.5 resolve their architecture/device default (`auto`), Llama f16.
@@ -392,6 +407,10 @@ static GEMMA_TWO_WAY: Profile = gemma(
     },
 );
 
+// Separate the Expert Compact online attention plan from the shared two-way profile.
+static EXPERT_COMPACT: Profile =
+    Profile { id: "cortex-expert-compact.v1", kernel_set: KernelSet::GemmaExpertCompactV1, ..GEMMA_TWO_WAY };
+
 static OMNI_PICO: Profile = Profile {
     id: "basal-omni-pico.v4",
     kernel_set: KernelSet::Qwen35V4,
@@ -411,7 +430,7 @@ static QWEN35_GENERIC: Profile = Profile {
     ..OMNI_PICO
 };
 
-pub static CATALOG: [CatalogEntry; 24] = [
+pub static CATALOG: [CatalogEntry; 26] = [
     entry(
         ModelId::OmniPico,
         "pico",
@@ -565,6 +584,14 @@ pub static CATALOG: [CatalogEntry; 24] = [
         &GEMMA_TWO_WAY,
     ),
     entry(
+        ModelId::Cortex10MaxCompact,
+        "cortex-1.0-max-compact",
+        "Remek/basal-cortex-1.0-max-compact",
+        "0b06f55698322bbc20f687cde8c08c782058c0f1",
+        8.05,
+        &GEMMA_TWO_WAY,
+    ),
+    entry(
         ModelId::Cortex10Expert,
         "cortex-1.0-expert",
         "Remek/basal-cortex-1.0-expert",
@@ -579,6 +606,14 @@ pub static CATALOG: [CatalogEntry; 24] = [
         "10c56bec7e8966db0a95b7d072b36e3864547a34",
         51.01,
         &GEMMA_TWO_WAY,
+    ),
+    entry(
+        ModelId::Cortex10ExpertCompact,
+        "cortex-1.0-expert-compact",
+        "Remek/basal-cortex-1.0-expert-compact",
+        "57ee4ce3a55f415017b7ed508f2f0b21018d29de",
+        14.71,
+        &EXPERT_COMPACT,
     ),
     entry(
         ModelId::Cortex10Ultra,
@@ -642,10 +677,20 @@ pub fn by_repo(repo: &str) -> Option<&'static CatalogEntry> {
     CATALOG.iter().find(|m| m.repo == repo)
 }
 
+/// Match the exact name from `basal.json`, independently of the configured directory or repository.
+pub(crate) fn by_name(name: &str) -> Option<&'static CatalogEntry> {
+    CATALOG.iter().find(|m| m.name() == name)
+}
+
+/// These checkpoints require fused CUDA BF16 projections. Ultra Compact retains its optional fused mode.
+pub(crate) fn fused_compact(name: &str) -> Option<ModelId> {
+    by_name(name).map(|m| m.id).filter(|id| matches!(id, ModelId::Cortex10MaxCompact | ModelId::Cortex10ExpertCompact))
+}
+
 /// The profile of a loaded model: the catalog's for its `basal.json` name, else the generic one of its
 /// architecture.
 pub fn profile_for(manifest: &ModelManifest) -> &'static Profile {
-    if let Some(entry) = CATALOG.iter().find(|m| m.name() == manifest.name) {
+    if let Some(entry) = by_name(&manifest.name) {
         return entry.profile;
     }
     match manifest.config {

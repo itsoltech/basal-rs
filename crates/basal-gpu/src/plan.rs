@@ -42,6 +42,8 @@ pub enum KernelSet {
     /// The kernels of kernels.cu, kernels.metal, gemma_ops and the cuBLASLt GEMM path of this crate as measured
     /// before the execution plans were introduced (attention hi/lo, QK1, WGMMA, fused Gemma FP16 operations).
     V1,
+    /// Expert Compact with BF16 online attention in fused mode and FP32 accumulation.
+    GemmaExpertCompactV1,
     /// Opt-in CUDA Llama BF16 thinking: BF16 RoPE table and q/k stores (C1/C2), an f32 interior residual with
     /// layer-end rounding (C3'), BF16 readout (C4), f32 SiLU through multiply (K3), and GEMM bias epilogues (K4-E).
     /// Not a parity mode: GEMM/FA2/norm/readout reductions, transcendentals and other backends remain deferred.
@@ -52,6 +54,7 @@ impl KernelSet {
     /// The sets this build implements.
     pub const SUPPORTED: &'static [KernelSet] = &[
         KernelSet::V1,
+        KernelSet::GemmaExpertCompactV1,
         KernelSet::Qwen35V1,
         KernelSet::Qwen35V2,
         KernelSet::Qwen35V3,
@@ -62,6 +65,7 @@ impl KernelSet {
     pub fn id(self) -> &'static str {
         match self {
             Self::V1 => "basal-kernels.1",
+            Self::GemmaExpertCompactV1 => "basal-gemma-expert-compact.1",
             Self::LlamaThinkBf16V1 => "basal-llama-think-bf16-pointwise.1",
             Self::Qwen35V1 => "basal-qwen35-reference.1",
             Self::Qwen35V2 => "basal-qwen35.2",
@@ -854,6 +858,9 @@ impl ResolvedExecutionPlan {
             }
         }
         rule.check_family(arch)?;
+        if kernel_set == KernelSet::GemmaExpertCompactV1 && !matches!(rule, DispatchRule::GemmaTwoWayV1) {
+            return Err(PlanError::Option("Expert Compact requires Gemma two-way dispatch".into()));
+        }
         if matches!(arch, Architecture::Qwen35(_))
             != matches!(
                 kernel_set,

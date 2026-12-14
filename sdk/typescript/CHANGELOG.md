@@ -1,8 +1,6 @@
 # Changelog
 
-## Unreleased
-
-### 0.8.0 (local, unpublished)
+## 0.8.0 — 2026-12-14
 
 - **Breaking change**. Remove the experimental `classify`, `verify`, `compress`, `extract` tasks and the
   `facts` request option. Raw decision results now include skipped questions and question errors.
@@ -13,7 +11,7 @@
 - Add `capabilities(model?, signal?)` and online multipart uploads from image and audio Blobs.
   Keep inline media, thinking, API keys and Batch/Files. No dependency changes.
 
-### 0.7.0 (local, unpublished)
+### API keys, thinking and early exit
 
 - Restore optional `apiKey` in `BasalClientOptions`. When set, every inference and Batch/Files
   request sends `Authorization: Bearer <key>`; the key is opaque, explicit-only (no environment

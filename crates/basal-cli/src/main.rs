@@ -50,7 +50,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use basal_core::pack::Packed;
+use basal_core::engine::NoBackend;
 use basal_core::{Backend, DecideError, Engine, ModelManifest};
 use basal_gpu::RuntimeBackend as GpuBackend;
 use basal_gpu::{InferenceMode, Kernels, LayerSplit, Quantization, Readout};
@@ -336,7 +336,7 @@ enum Cmd {
     },
     /// Answer one System One request and print the response
     Decide {
-        /// Use the native 3.0.5 dialect of /v1/basal
+        /// Use the native 3.0.6 dialect of /v1/basal
         #[arg(long)]
         upstream: bool,
         #[command(flatten)]
@@ -650,16 +650,17 @@ enum Cmd {
         /// `ui.capture_requests` in YAML); needs --ui and --auth
         #[arg(long)]
         ui_capture_requests: bool,
-        /// `release_date` reported by GET /v1/models (default: the release date upstream basal v1.5.0 reports)
-        #[arg(long, default_value = "2026-10-05")]
+        /// `release_date` reported by GET /v1/models (default: the upstream engine release date)
+        #[arg(long, default_value = crate::upstream::RELEASE_DATE)]
         release_date: String,
     },
     /// CUDA: exhaustive cuBLASLt configuration search for the projection shapes; writes the table for --gemm-table
     GemmSearch {
         #[command(flatten)]
         m: ModelArgs,
-        #[arg(long, default_value = "f16")]
-        dtype: String,
+        /// Projection precision. Max Compact and Expert Compact require bf16. Other models default to f16.
+        #[arg(long, value_parser = ["f16", "bf16"])]
+        dtype: Option<String>,
         #[arg(long)]
         out: PathBuf,
         /// Largest M class (classes: multiples of 16 up to 512, then of 128)
@@ -716,18 +717,6 @@ enum Cmd {
     },
 }
 
-/// Backend for commands that only prepare inputs; any forward is an error (no silent fallback).
-struct NoBackend;
-
-impl Backend for NoBackend {
-    fn describe(&self) -> Value {
-        json!({"backend": "none"})
-    }
-    fn letter_logits(&mut self, _: &[&Packed], _: &[&[Vec<u32>]]) -> Result<Vec<Vec<Vec<f32>>>> {
-        bail!("this command does not load the model")
-    }
-}
-
 fn request_result<T>(result: Result<T, DecideError>, upstream: bool) -> Result<T> {
     match result {
         Ok(value) => Ok(value),
@@ -778,7 +767,7 @@ fn planning_engine(
     model.model_options = options.clone();
     let manifest = options.load_manifest(&config::model_dir(&model)?, orders, &model.source_name())?;
     let thinking = options.load_thinking(&manifest)?;
-    let mut engine = Engine::new(manifest, NoBackend)?;
+    let mut engine = Engine::for_planning(manifest)?;
     if let Some(t) = thinking {
         engine.set_thinking(basal_core::thinking::Thinking::new(
             t.manifest,
@@ -1374,6 +1363,7 @@ fn run() -> Result<()> {
             for model in &mut c.models {
                 model.model_options.apply_cli(&g.model_options);
                 model.model_options.validate()?;
+                model.media |= g.media;
                 model.orders = model.orders.clone().or_else(|| g.orders.clone());
             }
             match &source {
@@ -1556,6 +1546,7 @@ fn run() -> Result<()> {
             for ((mc, manifest), placement) in c.models.iter().zip(&manifests).zip(&placements) {
                 let quantization: Quantization =
                     mc.quantization.parse().with_context(|| format!("model {}", manifest.name))?;
+                mc.check_compact(&manifest.name, cfg!(feature = "cuda"))?;
                 config::check_architecture(manifest, quantization, placement.split().is_some())?;
                 if mc.model_options.exits_enabled() {
                     let readout = g.readout()?;
@@ -1612,7 +1603,7 @@ fn run() -> Result<()> {
                 for devices in instances {
                     let mg = GpuArgs {
                         model_options: mc.model_options.clone(),
-                        media: mc.media || g.media,
+                        media: mc.media,
                         orders: mc.orders.clone(),
                         dtype: mc.dtype.clone(),
                         inference_mode: if isolate { "accurate".into() } else { mc.inference_mode.clone() },
@@ -1697,6 +1688,12 @@ fn run() -> Result<()> {
         Cmd::GemmSearch { m, dtype, out, max_m, m_classes, invariant, device } => {
             #[cfg(feature = "cuda")]
             {
+                let dir = config::model_dir(&config::model_ref(&m.model)?)?;
+                let manifest = ModelManifest::load(&dir)?;
+                let compact = models::fused_compact(&manifest.name).is_some();
+                let dtype = dtype.as_deref().unwrap_or(if compact { "bf16" } else { "f16" });
+                anyhow::ensure!(!compact || dtype == "bf16", "{} requires --dtype bf16", manifest.name);
+                let shapes = gemm_artifact::projection_shapes(&manifest)?;
                 let classes: Vec<usize> = if !m_classes.is_empty() {
                     m_classes
                 } else if invariant {
@@ -1704,15 +1701,14 @@ fn run() -> Result<()> {
                 } else {
                     (16..=512).step_by(16).chain((640..=max_m).step_by(128)).collect()
                 };
-                let dir = config::model_dir(&config::model_ref(&m.model)?)?;
-                let shapes = gemm_artifact::projection_shapes(&ModelManifest::load(&dir)?)?;
-                let t = basal_gpu::gemm_search(&classes, &shapes, &dtype, invariant, device)?;
+                let t = basal_gpu::gemm_search(&classes, &shapes, dtype, invariant, device)?;
                 write_json(&out, &t)?;
             }
             #[cfg(not(feature = "cuda"))]
             bail!(
-                "gemm-search needs a CUDA build ({}, {dtype}, {}, {max_m}, {m_classes:?}, {invariant}, {device})",
+                "gemm-search needs a CUDA build ({}, {}, {}, {max_m}, {m_classes:?}, {invariant}, {device})",
                 m.model,
+                dtype.as_deref().unwrap_or("default"),
                 out.display()
             );
         }

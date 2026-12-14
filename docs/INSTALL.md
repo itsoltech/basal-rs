@@ -63,6 +63,7 @@ Bez instalacji na hoście: obraz `ghcr.io/itsoltech/basal-rs`
 | `--model` | model |
 |---|---|
 | `mini`, `4.5B`, `max` albo `basal-1.5-max` | `Remek/basal-1.5-…` w rewizji sprawdzonej z tym wydaniem |
+| `cortex-1.0-max-compact`, `cortex-1.0-expert-compact` | [Cortex Compact](UPSTREAM_3.0.md#max-compact-i-expert-compact) w przypiętej rewizji, tylko jedna karta CUDA z BF16, bez replik |
 | `basal-1.6-x` | `Remek/basal-1.6-x` (domyślny właściciel Remek), gałąź `main` |
 | `Remek/basal-1.5-max` | jak wyżej, pełna nazwa repozytorium |
 | `Remek/basal-1.5-max@REF` | gałąź, tag albo commit |

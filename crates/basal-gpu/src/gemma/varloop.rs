@@ -1,4 +1,4 @@
-//! Cortex's recurrent Gemma decoder (basal-engine 3.0.5, varloop.py and varloop_graph.py).
+//! Cortex's recurrent Gemma decoder (varloop.py, varloop_graph.py and varloop_graph_compact.py).
 
 use std::path::Path;
 
@@ -416,7 +416,7 @@ impl VarLoop {
         };
         let mut workset = Workset::new(self.runtime, &backend.cfg, start..end, x.dim(1)?);
         let anchor = (0..start).try_fold(x, |h, i| layer(i, 0, h, None, None))?;
-        let mut block2 = (start..mid).try_fold(anchor.clone(), |h, i| layer(i, 0, h, None, workset.as_mut()))?;
+        let block2 = (start..mid).try_fold(anchor.clone(), |h, i| layer(i, 0, h, None, workset.as_mut()))?;
         let mut state = (mid..end).try_fold(block2.clone(), |h, i| layer(i, 0, h, None, workset.as_mut()))?;
         let p_gate = if let (Some(probe), Some(tau)) = (&self.probe, self.exit_tau) {
             let p = probe.probability(&state)?;
@@ -461,7 +461,10 @@ impl VarLoop {
         let eps = self.config.rms_eps;
         let scale = 1.0 / (anchor.dim(D::Minus1)? as f64).sqrt();
         let scores = |v: &Tensor| -> Result<Tensor> { Ok((linear(v, &weights.readers)? * scale)?) };
-        for pass in 1..self.passes {
+        // The last recurrent pass can release the full prelude and block 2 after gathering.
+        // Earlier passes keep both for the next selection, which may revisit different rows.
+        let mut next = Some((1, anchor, block2));
+        while let Some((pass, raw, block2)) = next {
             let has_next_pass = pass + 1 < self.passes;
             let selection = workset.as_mut().map(|w| w.select(has_next_pass)).transpose()?;
             let select = |x: &Tensor| -> Result<Tensor> {
@@ -475,21 +478,24 @@ impl VarLoop {
             }
             // Recreate the previous pass's reference at the current positions. The shifts
             // always start from the raw prelude and never include the pass embedding.
-            let anchor = select(&anchor)?;
+            let mut anchor = select(&raw)?;
+            let b2 = select(&block2)?;
+            next = has_next_pass.then_some((pass + 1, raw, block2));
+            let last = select(&state)?;
+            let restore = selection.as_ref().map(|s| (s, state));
             let reference = match ctrl {
                 Some(c) if pass > 1 => c.mod_anchor(&anchor, pass - 1)?,
                 _ => anchor.clone(),
             };
-            let b2 = select(&block2)?;
             let v2 = norm(&(&b2 - reference)?, None, eps)?.to_dtype(DType::F32)?;
-            let v3 = norm(&(select(&state)? - b2)?, None, eps)?.to_dtype(DType::F32)?;
+            let v3 = norm(&(last - b2)?, None, eps)?.to_dtype(DType::F32)?;
             let logits = Tensor::stack(&[scores(&v2)?, scores(&v3)?], 3)?;
             let beta = candle_nn::ops::softmax_last_dim(&logits)?.to_dtype(anchor.dtype())?.to_dtype(DType::F32)?;
-            let anchor = match ctrl {
-                Some(c) => c.mod_anchor(&anchor, pass)?,
-                None => anchor,
-            };
+            if let Some(c) = ctrl {
+                anchor = c.mod_anchor(&anchor, pass)?;
+            }
             let mut h = anchor.broadcast_add(&weights.pass_embed.narrow(0, pass, 1)?)?;
+            drop((anchor, logits));
             for (j, core) in weights.layers.iter().enumerate() {
                 let feedback = Feedback {
                     core,
@@ -500,19 +506,29 @@ impl VarLoop {
                     selection: selection.as_ref().map(|s| (s, j)),
                 };
                 h = layer(start + j, pass, h, Some(&feedback), workset.as_mut())?;
-                if has_next_pass && j + 1 == self.config.n_block2 {
-                    block2 = match &selection {
-                        Some(s) => s.merge(&block2, &h)?,
-                        None => h.clone(),
-                    };
+                if j + 1 == self.config.n_block2 {
+                    if let Some((_, _, block2)) = &mut next {
+                        match &selection {
+                            Some(s) => s.replace(block2, &h)?,
+                            None => *block2 = h.clone(),
+                        }
+                    }
                 }
             }
-            state = match selection {
-                Some(s) => s.merge(&state, &h)?,
+            drop((v2, v3, beta));
+            state = match restore {
+                Some((s, mut full)) => {
+                    // Tensor clones share storage. Keep the original for the coda skip or LoopCD.
+                    if !history.is_empty() || (pass == 1 && p1_core.is_some()) {
+                        full = full.copy()?;
+                    }
+                    s.replace(&full, &h)?;
+                    full
+                }
                 None => h,
             };
         }
-        drop((workset, block2, anchor));
+        drop(workset);
         if let Some(first) = p1_core {
             // LoopCD covers the full prompt, including tokens that left the workset before the last pass.
             let delta = (&state - first)?;
@@ -579,13 +595,11 @@ impl Feedback<'_> {
         Ok(((keep * x.to_dtype(DType::F32)?)? + (gain * memory.to_dtype(DType::F32)?)?)?.to_dtype(dtype)?)
     }
 
-    pub(super) fn qkv(&self, x: &Tensor) -> Result<[Tensor; 3]> {
+    pub(super) fn qkv(&self, x: &Tensor, normalize: impl Fn(&Tensor) -> Result<Tensor>) -> Result<[Tensor; 3]> {
         let unit = norm(x, None, self.eps)?;
-        Ok([
-            self.mix(x, &unit, &self.core.q, 0)?,
-            self.mix(x, &unit, &self.core.k, 1)?,
-            self.mix(x, &unit, &self.core.v, 2)?,
-        ])
+        // Release each full-length mix once its normalized projection input is ready.
+        let input = |channel, i| normalize(&self.mix(x, &unit, channel, i)?);
+        Ok([input(&self.core.q, 0)?, input(&self.core.k, 1)?, input(&self.core.v, 2)?])
     }
 
     pub(super) fn feedforward(&self, x: &Tensor) -> Result<Tensor> {

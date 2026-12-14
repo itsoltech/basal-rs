@@ -214,7 +214,7 @@ pub(super) fn capabilities_for<B: Backend>(
     let state_cache =
         (cache.state_budget_bytes != 0).then(|| json!({"budget_bytes":cache.state_budget_bytes,"disk":disk}));
     json!({
-        "version":"3.0.5","engine_version":entry["engine_version"],"model":manifest.name,"mode":entry["mode"],"endpoints":endpoints,
+        "version":crate::upstream::VERSION,"engine_version":entry["engine_version"],"model":manifest.name,"mode":entry["mode"],"endpoints":endpoints,
         "question_types":["choice","noul","score","act","multi","tool","rank"],
         "decisions_question_types":["predicate","choice","score"],
         "options":{"min":2,"max":manifest.prompt_format.max_options()},

@@ -47,11 +47,15 @@ pub(crate) enum Command {
     FuseAdapter(Arguments),
     /// Fold a calibration temperature into a checkpoint (Python)
     FoldTemperature(Arguments),
-    /// Run basal-engine 3.0.5 directly (Python, including FP8, dual reading, LoopCD, adapters and reread)
+    /// Run basal-engine 3.0.6 directly (Python, including FP8, dual reading, LoopCD, adapters and reread)
     ServeUpstream(Arguments),
 }
 
-const SETUP: &str = "Set BASAL_PYTHON to the absolute path of a Python interpreter with basal-engine==3.0.5. \
+pub(crate) const VERSION: &str = "3.0.6";
+pub(crate) const RELEASE_DATE: &str = "2026-12-14";
+
+const SETUP: &str =
+    "Set BASAL_PYTHON to the absolute path of a Python interpreter with basal-engine==3.0.6 and basal-sdk==3.0.6. \
                      Then use --help for the upstream options. See docs/TOOLS.md.";
 
 #[derive(clap::Args)]
@@ -100,7 +104,7 @@ impl Command {
 
         let mut cmd = process::Command::new(python);
         let script = name.strip_suffix("-upstream").unwrap_or(name);
-        cmd.args(["-I", "-c", LAUNCH])
+        cmd.args(["-I", "-c", LAUNCH, VERSION])
             .arg(format!("basal-{script}"))
             .env("HF_HUB_OFFLINE", "1")
             .env("TRANSFORMERS_OFFLINE", "1")
@@ -153,7 +157,7 @@ const LAUNCH: &str = r#"
 import sys
 from importlib import import_module, metadata
 
-required = "3.0.5"
+required = sys.argv.pop(1)
 
 def checked(package, module):
     try:
