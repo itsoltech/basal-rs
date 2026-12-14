@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::manifest::{read_json, ModelLoadOptions};
+use crate::manifest::{read_json, ModelLoadOptions, U1Gauge};
 use crate::prompt::{OptionOrders, PromptLayout};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -416,16 +416,38 @@ pub struct VarLoopPoint {
     pub options: Value,
 }
 
+impl VarLoopPoint {
+    /// Older fits may omit the options. Native FP8/U1 profiles and decision rules require them separately.
+    pub(crate) fn matches(&self, recorded: &Value) -> bool {
+        let omega = &recorded["varloop_contrast_omega"];
+        recorded["varloop_passes"].as_u64() == Some(self.passes)
+            && recorded["varloop_exit_tau"].as_f64() == Some(self.exit_tau)
+            && (omega.is_null() || omega.as_f64() == Some(0.0))
+            && recorded.get("varloop_options").is_none_or(|opts| *opts == self.options)
+    }
+
+    /// The Gemma decoder stores the exit and confidence thresholds as f32.
+    pub(crate) fn matches_compact_runtime(&self, runtime: &Value) -> bool {
+        let threshold = |value: &Value| value.as_f64().map(|n| n as f32);
+        runtime["passes"] == self.passes
+            && threshold(&runtime["exit_tau"]) == Some(self.exit_tau as f32)
+            && threshold(&runtime["p1_conf_guard"]) == threshold(&self.options["p1_conf_guard"])
+            && runtime["workset"] == self.options["workset"]
+            && runtime["postcoda_clean_cd"] == self.options["postcoda_clean_cd"]
+    }
+}
+
 /// Published calibration defaults for native checkpoints. Runtime precision is selected by the backend.
 pub(crate) struct Profile<'a> {
     model: &'a str,
     engine: &'static str,
     pub(crate) varloop: Option<VarLoopPoint>,
+    pub(crate) fused_u1_default: bool,
 }
 
 impl<'a> Profile<'a> {
     pub(crate) fn thinking(model: &'a str) -> Self {
-        Self { model, engine: "think", varloop: None }
+        Self { model, engine: "think", varloop: None, fused_u1_default: false }
     }
 
     pub(crate) fn new(
@@ -433,24 +455,26 @@ impl<'a> Profile<'a> {
         model: &'a str,
         llama_graph: bool,
         options: ModelLoadOptions<'_>,
-        gauge: Option<&Value>,
+        gauge: Option<&U1Gauge>,
         u1_host_mlp_layers: &[usize],
     ) -> Result<Self> {
         let engine = if llama_graph {
             "llamagraph"
-        } else if options.row_fp8 || gauge.is_some_and(|g| g["physical_compact"] != true) {
+        } else if options.row_fp8 || gauge.is_some_and(|g| !g.physical_compact()) {
             "fp8"
         } else {
             "bf16"
         };
+        let fused_u1_default = gauge.is_some_and(U1Gauge::chunk_long);
         let path = dir.join("varloop.json");
         let varloop = if path.try_exists()? {
             let config = read_json(&path)?;
-            let mut varloop_options = Self::varloop_options(gauge);
-            // Edge's published FP8 profile is distinct even from our default dequantized projections.
-            if engine == "fp8" || options.fused_u1 || !u1_host_mlp_layers.is_empty() {
+            let mut varloop_options = gauge.map_or(Value::Null, U1Gauge::varloop_options);
+            // Max/Expert Compact ship a fused BF16 fit. Setting the same mode explicitly changes
+            // nothing. Edge, Ultra Compact with fused U1 and any host U1 MLP need a native fit.
+            if engine == "fp8" || (options.fused_u1 && !fused_u1_default) || !u1_host_mlp_layers.is_empty() {
                 varloop_options["basal_rs"] =
-                    serde_json::json!({"row_fp8": options.row_fp8, "fused_u1": options.fused_u1});
+                    serde_json::json!({"row_fp8": options.row_fp8, "fused_u1": fused_u1_default || options.fused_u1});
                 // Preserve existing fits and decision signatures when all U1 MLPs stay on CUDA.
                 if !u1_host_mlp_layers.is_empty() {
                     varloop_options["basal_rs"]["u1_host_mlp_layers"] = serde_json::json!(u1_host_mlp_layers);
@@ -464,32 +488,7 @@ impl<'a> Profile<'a> {
         } else {
             None
         };
-        Ok(Self { model, engine, varloop })
-    }
-
-    /// The VarLoop options recorded by the released Edge and Compact checkpoints.
-    fn varloop_options(gauge: Option<&Value>) -> Value {
-        let Some(gauge) = gauge else {
-            return Value::Null;
-        };
-        let workset = gauge["workset"] == true;
-        let mut options = serde_json::json!({
-            "workset": workset,
-            "postcoda_clean_cd": gauge["postcoda_clean_cd"].as_f64().unwrap_or(0.0),
-            "p1_conf_guard": gauge["p1_conf_guard"].as_f64().unwrap_or(0.0),
-            "u1_a16_layers": gauge["spec"],
-            "u1_a16_embed": gauge["u1_embed"] == true,
-            "fp8_experts": gauge["fp8_experts"] == true,
-            "fast_kernels": gauge["fast_kernels"] == true,
-            "skip_pad": false,
-        });
-        if workset {
-            options["workset_v2"] = true.into();
-            options["workset_suffix"] = 192.into();
-            options["workset_topk"] = 128.into();
-            options["workset_coda"] = false.into();
-        }
-        options
+        Ok(Self { model, engine, varloop, fused_u1_default })
     }
 
     /// A copied calibration can have the right file name but belong to another checkpoint or operating point.
@@ -515,8 +514,10 @@ impl<'a> Profile<'a> {
             }
         }
         // Only a fit bound to the checkpoint and this native projection mode can certify its thresholds.
-        if let Some(native) = self.varloop.as_ref().and_then(|v| v.options.get("basal_rs")) {
-            if fitted["model_content"].is_null() || fitted["varloop_options"].get("basal_rs") != Some(native) {
+        if let Some(point) = &self.varloop {
+            if (self.fused_u1_default || point.options.get("basal_rs").is_some())
+                && (fitted["model_content"].is_null() || fitted["varloop_options"] != point.options)
+            {
                 return Ok(Some(
                     "native FP8/U1 projections require a calibration fitted on this execution mode".into(),
                 ));
@@ -554,12 +555,7 @@ impl<'a> Profile<'a> {
         {
             return Ok(provenance.strict.then(|| "calibration records no VarLoop operating point".into()));
         }
-        let omega = &fitted["varloop_contrast_omega"];
-        let mismatch = fitted["varloop_passes"].as_u64() != Some(varloop.passes)
-            || fitted["varloop_exit_tau"].as_f64() != Some(varloop.exit_tau)
-            || !(omega.is_null() || omega.as_f64() == Some(0.0))
-            || fitted.get("varloop_options").is_some_and(|opts| *opts != varloop.options);
-        Ok(mismatch.then(|| "calibration was fitted at another VarLoop operating point".into()))
+        Ok((!varloop.matches(fitted)).then(|| "calibration was fitted at another VarLoop operating point".into()))
     }
 }
 

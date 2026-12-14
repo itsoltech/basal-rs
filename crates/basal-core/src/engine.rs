@@ -362,17 +362,9 @@ impl<B: Backend> Engine<B> {
     pub fn new(mut manifest: ModelManifest, backend: B) -> Result<Self> {
         // A library caller can load a generic manifest before choosing a CUDA implementation.
         if manifest.two_way.is_some()
-            && manifest.calibration_provenance.content_sha256.is_some()
-            && manifest.calibration_unvalidated.is_none()
+            && (manifest.fused_u1_default || manifest.calibration_provenance.content_sha256.is_some())
         {
-            let execution = backend.describe();
-            if !manifest.matches_projection_mode(&execution) {
-                ensure!(
-                    !manifest.calibration_provenance.strict,
-                    "native FP8/U1 is not certified by the supplied calibration"
-                );
-                manifest.invalidate_limits("native FP8/U1 execution is not certified, only temperatures retained");
-            }
+            manifest.bind_projection_mode(&backend.describe())?;
         }
         let tok = BasalTokenizer::load_for(&manifest.dir.join("tokenizer.json"), manifest.chat_style)?;
         if manifest.chat_style != ChatStyle::Qwen35 && tok.token_id(&manifest.bos_token).is_none() {

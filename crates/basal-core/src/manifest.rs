@@ -11,6 +11,9 @@ use crate::calibration::{CalibrationProvenance, CalibrationSource, ServedIdentit
 use crate::prompt::{ChatStyle, Lang, OptionOrders, PromptFormat, PromptLayout, CHAT_TEMPLATE, LETTERS, PREFILL};
 use crate::request::QType;
 
+mod u1;
+pub use u1::U1Gauge;
+
 #[derive(Clone, Debug)]
 pub struct LlamaConfig {
     pub num_layers: usize,
@@ -101,6 +104,8 @@ pub struct ModelManifest {
     pub layout: PromptLayout,
     pub calibration_provenance: CalibrationProvenance,
     pub varloop: Option<VarLoopPoint>,
+    /// Max and Expert Compact use fused BF16 even when no override is set.
+    pub(crate) fused_u1_default: bool,
     /// Identity of the resolved numerical plan, set by the application when loading a backend.
     pub execution_plan_sha256: Option<String>,
     pub orders: OptionOrders,
@@ -128,7 +133,7 @@ pub struct ModelLoadOptions<'a> {
     pub strict_calibration: bool,
     /// Select the FP8 temperature file for dense Cortex as well as Edge.
     pub row_fp8: bool,
-    /// Fused U1 projections require thresholds fitted with the same arithmetic.
+    /// Request fused U1 on Edge and Ultra Compact. Max and Expert Compact already require it.
     pub fused_u1: bool,
     /// Number of leading Gemma layers with MLP or expert weights on the host.
     pub gemma_host_layers: usize,
@@ -438,17 +443,22 @@ impl ModelManifest {
             );
         }
         let required = cortex && (name.ends_with("-edge") || name.ends_with("-compact"));
-        let gauge_path = dir.join("u1a16_gauge_meta.json");
-        let gauge = if required || (two_way.is_some() && gauge_path.try_exists()?) {
-            let value = read_json(&gauge_path)?;
-            ensure!(!required || value["name"] == name, "U1 metadata does not match the Cortex checkpoint");
-            Some(value)
-        } else {
-            None
+        let gauge = match &config {
+            crate::architecture::Architecture::Gemma4(cfg) if two_way.is_some() => U1Gauge::load(dir, cfg)?,
+            _ => None,
         };
+        ensure!(!required || gauge.is_some(), "Cortex Edge or Compact requires u1a16_gauge_meta.json");
+        if let Some(gauge) = &gauge {
+            ensure!(gauge.name() == name, "U1 metadata does not match the Cortex checkpoint");
+            ensure!(options.gemma_host_layers <= config.num_layers(), "gemma_host_layers exceeds the layer count");
+            ensure!(
+                !gauge.packed_experts() || options.gemma_host_layers == 0,
+                "Expert Compact requires all experts on CUDA, use gemma_host_layers=0"
+            );
+        }
         if options.row_fp8 {
             ensure!(
-                cortex && gauge.as_ref().is_none_or(|v| v["physical_compact"] != true),
+                cortex && gauge.as_ref().is_none_or(|v| !v.physical_compact()),
                 "row FP8 requires Cortex without physical Compact"
             );
         }
@@ -458,20 +468,17 @@ impl ModelManifest {
         } else {
             let model = options.served_identity.map_or(name, |identity| identity.model);
             let llama_graph = two_way.is_some() && chat_style == ChatStyle::Llama;
-            let u1_host_mlp_layers = match (&gauge, &config) {
+            let u1_host_mlp_layers: &[usize] = match (&gauge, &config) {
                 // MoE offloads the experts only. Its shared U1 MLP stays on CUDA.
                 (Some(gauge), crate::architecture::Architecture::Gemma4(cfg))
                     if options.gemma_host_layers > 0 && cfg.moe.is_none() =>
                 {
-                    use serde::Deserialize;
-                    let mut layers = Vec::<usize>::deserialize(&gauge["u1_layers"])
-                        .context("u1a16_gauge_meta.json: invalid u1_layers")?;
-                    layers.retain(|&i| i < options.gemma_host_layers);
-                    layers
+                    let layers = gauge.u1_layers();
+                    &layers[..layers.partition_point(|&i| i < options.gemma_host_layers)]
                 }
-                _ => Vec::new(),
+                _ => &[],
             };
-            crate::calibration::Profile::new(dir, model, llama_graph, options, gauge.as_ref(), &u1_host_mlp_layers)?
+            crate::calibration::Profile::new(dir, model, llama_graph, options, gauge.as_ref(), u1_host_mlp_layers)?
         };
         let (mut calibration, calibration_provenance, calibration_unvalidated) =
             crate::calibration::load(dir, options, layout, orders, &profile)?;
@@ -537,6 +544,7 @@ impl ModelManifest {
             layout,
             calibration_provenance,
             varloop: profile.varloop,
+            fused_u1_default: profile.fused_u1_default,
             execution_plan_sha256: None,
             orders,
             temperature_buckets,
@@ -549,9 +557,46 @@ impl ModelManifest {
     /// Compare the projection mode used to validate thresholds with the backend's effective mode.
     pub fn matches_projection_mode(&self, execution: &Value) -> bool {
         let native = self.varloop.as_ref().map(|point| &point.options["basal_rs"]);
+        if native.and_then(|mode| mode.get("u1_host_mlp_layers")) != execution.get("u1_host_mlp_layers") {
+            return false;
+        }
+        if self.fused_u1_default {
+            return execution["backend"] == "cuda"
+                && execution["precision"] == "Bf16"
+                && execution["u1_gemm"] == "fused"
+                && execution["gemma_fp8"].is_null()
+                && self.varloop.as_ref().is_some_and(|point| point.matches_compact_runtime(&execution["varloop"]));
+        }
         native.is_some_and(|mode| mode["row_fp8"] == true) == (execution["gemma_fp8"] == "row")
             && native.is_some_and(|mode| mode["fused_u1"] == true) == (execution["u1_gemm"] == "fused")
-            && native.and_then(|mode| mode.get("u1_host_mlp_layers")) == execution.get("u1_host_mlp_layers")
+    }
+
+    pub(crate) fn bind_projection_mode(&mut self, execution: &Value) -> Result<()> {
+        let compatible = self.matches_projection_mode(execution);
+        let rounded = execution["readout_bf16_rounded"] == true;
+        let diagnostic = self.fused_u1_default
+            && compatible
+            && (rounded || execution["fused_rope"] != true || execution["attention_products"] != "F32");
+        if diagnostic {
+            // A fit obtained via --no-calibration must not look like the released BF16 profile
+            // after a restart. Keep any host MLP binding alongside the diagnostic settings.
+            let point = self.varloop.as_mut().context("missing Compact VarLoop operating point")?;
+            let options = point.options.as_object_mut().context("invalid Compact VarLoop options")?;
+            let native =
+                options.entry("basal_rs").or_insert_with(|| serde_json::json!({"fused_u1":true, "row_fp8":false}));
+            ensure!(native.is_object(), "invalid native projection mode");
+            native["readout_bf16_rounded"] = rounded.into();
+            native["fused_rope"] = execution["fused_rope"].clone();
+            native["attention_products"] = execution["attention_products"].clone();
+        }
+        if (diagnostic || !compatible)
+            && self.calibration_provenance.content_sha256.is_some()
+            && self.calibration_unvalidated.is_none()
+        {
+            ensure!(!self.calibration_provenance.strict, "native FP8/U1 is not certified by the supplied calibration");
+            self.invalidate_limits("native FP8/U1 execution is not certified, only temperatures retained");
+        }
+        Ok(())
     }
 
     /// Read and cache the current native checkpoint's identity. Call during startup, before serving requests.
