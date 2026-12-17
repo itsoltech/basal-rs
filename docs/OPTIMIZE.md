@@ -2,9 +2,10 @@
 
 `basal optimize` uruchamia lokalny serwer HTTP kolejno z kilkoma ustawieniami
 jednego modelu. Mierzy p99, przepustowość, pamięć i, gdy jest dostępny licznik,
-energię GPU. Sprawdza zgodność odpowiedzi z przebiegiem bazowym. Dla najlepszego
-wariantu ponawia cały pomiar po ponownym załadowaniu modelu. Po potwierdzeniu
-zwraca YAML do uruchomienia przez `basal serve --config`.
+energię GPU. Sprawdza zgodność odpowiedzi z przebiegiem bazowym. Najlepszą alternatywę
+porównuje z bazą w dwóch parach przy odwróconej kolejności. Tylko powtarzalna
+poprawa daje YAML do uruchomienia przez `basal serve --config`. Gdy baza
+wygrywa lub pomiar nie rozstrzyga wyboru, pozostaje raport bez nowego YAML.
 
 ```sh
 basal optimize --model cortex-1.0-max-compact --workload requests.jsonl --target-p99 100
@@ -97,8 +98,8 @@ basal optimize --model mini --workload "$run/requests.jsonl" \
 
 Punktem wyjścia są opcje modelu z CLI i domyślne limity `serve`. Każdy
 kandydat zmienia jeden parametr względem bazy. `--max-candidates` (2–12,
-domyślnie 12) ogranicza liczbę konfiguracji wraz z bazą. Próba potwierdzająca
-jest dodatkowa. Poniżej kolejność po pominięciu wariantów bez zastosowania.
+domyślnie 12) ogranicza liczbę konfiguracji wraz z bazą. Cztery przebiegi
+potwierdzające są dodatkowe. Poniżej kolejność po pominięciu wariantów bez zastosowania.
 
 | Wariant | Zmiana |
 | --- | --- |
@@ -138,8 +139,8 @@ partie mogą się różnić. Ładowanie, rozgrzewka i porównanie odpowiedzi są
 poza czasem pomiaru. Opóźnienie żądania obejmuje wysłanie i odczyt całego
 ciała odpowiedzi. p99 to element o numerze `ceil(0.99 × n)` w rosnącej
 próbce, licząc od 1. Przy mniej niż 100 próbkach jest to maksimum.
-Raport zaznacza wtedy `p99_is_sample_maximum: true`, a CLI ostrzega o małej
-próbie. Do oceny ogona rozkładu zbierz więcej żądań.
+Raport oznacza taki przebieg polem `p99_is_sample_maximum: true`. CLI ostrzega o małej
+próbie wstępnej. Do oceny ogona rozkładu zbierz więcej żądań.
 
 Referencją dla każdego unikatowego ciała jest jego pierwsza odpowiedź
 w kolejności wejścia na pierwszym poziomie bazy. Kluczem jest SHA-256
@@ -162,9 +163,45 @@ Nie jest to porównanie logitów z FP32 upstream. Do takiej oceny służą
 Energia to przyrost sprzętowego licznika NVML całej fizycznej karty CUDA,
 włącznie z innymi procesami. Dla podziału warstw wynik obejmuje wszystkie
 karty, każdą raz. Brak lub zatrzymanie licznika dla jednej z nich oznacza
-`null` dla fazy i całego wariantu. Wydłuż zbyt krótki pomiar, dodając
-reprezentatywne wiersze. W trybie `energy` bez kompletu odczytów nie można
-wygrać. Pozostałe tryby działają również bez telemetrii energii.
+`null` dla fazy i całego wariantu. Gdy wszystkie liczniki ruszyły, ale w krótkiej
+próbie bazowej nie ma dodatniego odczytu, program jeden raz wydłuża pomiar
+bazowy i stosuje tę samą liczbę powtórzeń dla wariantów. Pierwszą próbę
+oznacza jako `energy_probe: true`. Brak pomiaru dla bazy wyklucza wybór według
+energii. Pozostałe tryby działają również bez telemetrii energii.
+
+## Kiedy powstaje rekomendacja
+
+1. **Wybór do porównania.** Najpierw każda konfiguracja dostaje cały plik.
+   Jeśli baza spełnia warunki i ma najlepszy wynik lub remis, program kończy
+   z `inconclusive` i powodem `baseline_best`. Nie zaleca wtedy zmiany.
+   Jeśli baza przekracza limit p99, do dalszej oceny może przejść najlepsza
+   alternatywa spełniająca limit. Nadal musi poprawić cel wybrany przez operatora.
+2. **Dobór długości.** Dla potwierdzenia potrzeba co najmniej 200 odpowiedzi na
+   każdym poziomie oraz co najmniej 5 s mierzonego ruchu HTTP na poziom
+   (10 s dla `energy`). Z czasu najkrótszej fazy obu ustawień program wyznacza
+   liczbę powtórzeń całego pliku z zapasem do 25% czasu. Liczba powtórzeń jest
+   wspólna dla wszystkich poziomów i obu konfiguracji. Powtórzenie tych samych
+   danych wydłuża pomiar, ale nie zwiększa różnorodności próby.
+3. **Dwie pary.** A to baza, B to wybrana alternatywa. Program od nowa ładuje
+   model i rozgrzewa serwer w kolejności A, B, B, A. Porównuje pierwsze A
+   z pierwszym B oraz drugie A z drugim B. Wyniki wstępne służą wyłącznie
+   do wyboru wariantu i zaplanowania potwierdzenia. Program ponownie sprawdza
+   rzeczywiste czasy, liczbę żądań, odpowiedzi, kalibrację, ustawienia i plan.
+4. **Warunki decyzji.** W każdej parze B musi poprawić wybrany wskaźnik
+   o co najmniej 3% względem A. W żadnej parze na żadnym poziomie
+   przepustowość nie może spaść o więcej niż 3%. Kandydat musi spełnić limit
+   p99 w obu przebiegach. Baza musi pozostać po tej samej stronie limitu,
+   co podczas wyboru do porównania. To kryteria powtarzalności, bez gwarancji
+   istotności statystycznej.
+
+Program przewiduje do 100 000 żądań na poziom w jednym przebiegu i do 600 s
+łącznego czasu mierzonego HTTP we wszystkich czterech przebiegach.
+To limit prognozy. Faktyczny czas może być dłuższy, zwłaszcza po doliczeniu
+ładowania modelu, rozgrzewki i sprawdzania odpowiedzi. Każda automatycznie
+wydłużona faza ma limit 64 MiB treści odpowiedzi HTTP. Program sprawdza
+prognozę i liczy odebrane bajty w trakcie pracy. Zdekodowany JSON zajmuje
+dodatkowy RAM. Gdy minima przekraczają budżet, spróbuj ograniczyć liczbę
+poziomów lub wybrać mniejszy reprezentatywny zestaw.
 
 ## Odczyt i wdrożenie
 
@@ -174,24 +211,29 @@ skrót kolejnych ciał w `workloads.mixed.ordered_payloads_sha256`, próbki
 zagregowane według poziomu w `phases` i stan pamięci w `resources`.
 `phases[].verification` podaje liczbę sprawdzonych odpowiedzi i zmian
 oraz największą różnicę liczbową. `summary` zawiera wynik dla wszystkich
-poziomów łącznie. Dodatkowy wpis `confirmation: true` dotyczy powtórzenia.
+poziomów łącznie. W formacie `schema_version: 2`
+każdy przebieg podaje `workload_repeats` i `p99_is_sample_maximum`.
+Skrót wejścia dotyczy jednego pliku. Cztery wpisy z `confirmation: true`
+pokazują świeże pomiary. Pole `confirmation.pairs` zawiera względne zmiany
+w procentach. Wartość dodatnia oznacza poprawę. Tablica
+`throughput_gain_pct_by_level` odpowiada kolejności `methodology.concurrency`.
 
 | `status` | Interpretacja |
 | --- | --- |
-| `confirmed` | `recommendation` i `config_yaml` wskazują ustawienia, które przeszły także drugą próbę. |
+| `confirmed` | Obie pary potwierdziły zmianę. Dostępne są `recommendation` i `config_yaml`. |
+| `inconclusive` | Brak wystarczających podstaw do zmiany ustawień. Szczegóły podaje `reason`. |
 | `target_unmet` | Żaden zgodny wariant nie zmieścił się w limicie na wszystkich poziomach. |
-| `verification_failed` | Wszystkie warianty różniły się od referencji ponad dopuszczalne granice. |
-| `energy_unavailable` | Osiągnięto cel p99, ale dla celu energetycznego zabrakło pełnego pomiaru. |
-| `confirmation_failed` | Zwycięzca nie spełnił warunków przy powtórzeniu. |
-| `unstable` | Alternatywa spełnia limit, lecz przy powtórzeniu traci przewagę nad zakwalifikowaną bazą. |
-| `aborted` | Przerwano pomiar, np. po błędzie HTTP, przekroczeniu rezerwy lub wykryciu żądania ponad kontekst. Szczegóły zawiera `reason`. |
+| `verification_failed` | Nie udało się potwierdzić zgodności odpowiedzi lub kalibracji bazy albo potwierdzanego wariantu. |
+| `energy_unavailable` | Do oceny celu energetycznego brakuje wymaganych odczytów. |
+| `confirmation_failed` | W potwierdzeniu kandydat przekroczył limit p99. |
+| `aborted` | Pomiar przerwany, np. po błędzie HTTP, przekroczeniu budżetu pamięci lub zmianie planu. Szczegóły zawiera `reason`. |
 
-Pole `confirmation` porównuje wynik celu z pierwszym pomiarem zakwalifikowanej
-bazy (`baseline_objective`), pierwszą próbą zwycięzcy (`screening_objective`)
-i jego powtórzeniem (`repeated_objective`). Wartość `null` oznacza brak
-kwalifikacji w danej próbie. Gdy wygrywa alternatywa, remis z bazą przy
-powtórzeniu również oznacza `unstable`. Nie jest to analiza istotności
-statystycznej. Warto powtórzyć pomiar na dłuższej próbce.
+Przy `inconclusive` możliwe są brak lepszej alternatywy dla bazy
+(`baseline_best`, `no_eligible_alternative`), przekroczenie prognozowanego
+budżetu (`replay_budget_exceeded`), zbyt krótka faza (`phase_too_short`),
+zmiana kwalifikacji bazy (`baseline_target_changed`), spadek przepustowości
+(`throughput_regression`) lub zbyt mała bądź niepowtarzalna przewaga
+(`insufficient_gain`).
 
 Tylko `confirmed` daje kod wyjścia 0 i pozwala zapisać `--config-out`.
 Brak rekomendacji pozostawia raport i kończy polecenie błędem.
@@ -204,7 +246,7 @@ identyfikatorów klienta ani odrzuconych wartości pól. Do odczytu JSON
 możesz użyć `jq`.
 
 ```sh
-jq '{status, target_met, recommendation, trials: [.candidates[] | {name, confirmation, summary}]}' "$run/report.json"
+jq '{status, reason, target_met, recommendation, confirmation, trials: [.candidates[] | {name, confirmation, summary}]}' "$run/report.json"
 if jq -e '.status == "confirmed"' "$run/report.json" >/dev/null; then
   basal serve --config "$run/serve.yml"
 fi
