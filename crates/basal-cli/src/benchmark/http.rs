@@ -13,6 +13,9 @@ use tokio::task::JoinSet;
 use super::workload::{Request, Workload};
 use crate::serve::telemetry::EnergyMeter;
 
+/// Wire bytes for one expanded phase. Parsed JSON and allocator overhead are additional.
+pub(super) const MAX_EXPANDED_BYTES: u64 = 64 << 20;
+
 #[derive(Serialize)]
 pub(super) struct Sample {
     pub id: String,
@@ -45,6 +48,8 @@ pub(super) struct Phase {
     verification: Value,
     gpu_wh: Option<f64>,
     meters_started: bool,
+    expanded: bool,
+    response_bytes: u64,
 }
 
 impl Phase {
@@ -62,6 +67,8 @@ impl Phase {
             verification: Value::Null,
             gpu_wh: None,
             meters_started: false,
+            expanded: false,
+            response_bytes: 0,
         }
     }
 
@@ -103,7 +110,7 @@ impl Phase {
             r["verification"] = self.verification.clone();
             r["gpu_wh"] = json!(self.gpu_wh);
             r["meters_started"] = json!(self.meters_started);
-            r["response_bytes"] = json!(self.samples.iter().map(|s| s.response_bytes as u64).sum::<u64>());
+            r["response_bytes"] = json!(self.response_bytes);
             r["successful_questions"] = json!(questions);
             if let Some(sample) = self.samples.iter().find(|s| s.error.is_some()) {
                 r["first_error"] = json!({"row": sample.id, "status": sample.status, "category": sample.error});
@@ -206,6 +213,10 @@ async fn run_phase(
             tokio::select! {
                 row = jobs.join_next() => {
                     let (index, key, (mut sample, reply)) = row.context("no HTTP client result")?.context("HTTP client task panicked")?;
+                    phase.response_bytes += sample.response_bytes as u64;
+                    if phase.expanded && phase.response_bytes > MAX_EXPANDED_BYTES {
+                        bail!("optimize: powtórzona faza przekroczyła 64 MiB odpowiedzi HTTP");
+                    }
                     if let Some(mut reply) = reply {
                         if let Some(slot) = phase.replies.get_mut(index) {
                             *slot = reply;
@@ -317,6 +328,7 @@ pub(super) async fn phases(
             phases.push(Phase::new(name, concurrency, workload.len()));
             let phase = phases.last_mut().context("benchmark phase")?;
             let meters = trial.as_ref().map(|trial| {
+                phase.expanded = trial.repeats > 1;
                 phase.replies = vec![Value::Null; workload.len()];
                 let meters = tokio::task::block_in_place(|| start_meters(&trial.devices));
                 phase.meters_started = !meters.is_empty() && meters.iter().all(Option::is_some);

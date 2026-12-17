@@ -3,6 +3,7 @@
 
 use serde_json::{json, Value};
 
+use super::super::http::MAX_EXPANDED_BYTES;
 use super::{Metrics, Objective};
 
 const MIN_REQUESTS: usize = 200;
@@ -10,7 +11,6 @@ const MAX_REQUESTS: usize = 100_000;
 const MIN_GAIN_PCT: f64 = 3.0;
 const MAX_THROUGHPUT_LOSS_PCT: f64 = 3.0;
 const MAX_HTTP_SECONDS: f64 = 600.0;
-const MAX_RESPONSE_BYTES: u64 = 64 << 20;
 
 pub(super) fn min_seconds(objective: Objective) -> f64 {
     match objective {
@@ -24,7 +24,7 @@ pub(super) fn methodology(objective: Objective) -> Value {
         "order": ["baseline", "candidate", "candidate", "baseline"],
         "min_requests_per_level": MIN_REQUESTS, "min_seconds_per_level": min_seconds(objective),
         "max_requests_per_level": MAX_REQUESTS, "max_estimated_http_seconds": MAX_HTTP_SECONDS,
-        "max_expanded_response_bytes_per_level": MAX_RESPONSE_BYTES,
+        "max_expanded_response_bytes_per_level": MAX_EXPANDED_BYTES,
         "min_gain_pct_per_pair": MIN_GAIN_PCT, "max_throughput_loss_pct_per_pair": MAX_THROUGHPUT_LOSS_PCT,
     })
 }
@@ -51,7 +51,7 @@ pub(super) fn repetitions(
     let bytes = baseline.largest_response_batch_bytes.max(candidate.largest_response_batch_bytes).max(1);
     let limit = (MAX_REQUESTS / requests)
         .min((MAX_HTTP_SECONDS / seconds) as usize)
-        .min((MAX_RESPONSE_BYTES / bytes).max(1) as usize);
+        .min((MAX_EXPANDED_BYTES / bytes).max(1) as usize);
     (minimum <= limit).then(|| ((time * 1.25).ceil() as usize).clamp(minimum, limit))
 }
 

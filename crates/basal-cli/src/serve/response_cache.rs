@@ -252,6 +252,11 @@ fn prefix(parts: &Parts) -> Option<Sha256> {
     hash.update(b"\0");
     hash.update(parts.uri.path());
     hash.update(b"\0");
+    // A cached decision log also carries replay eligibility. Never share that
+    // record between an original native call and a replay of the same body.
+    if parts.uri.path() == "/v1/basal" {
+        hash.update([u8::from(parts.headers.contains_key("x-basal-replay"))]);
+    }
     // These headers can change validation or interpretation of identical body bytes on TypeSafe routes.
     for name in ["content-encoding", "typesafe-danger-zone-images"] {
         let values = parts.headers.get_all(name);

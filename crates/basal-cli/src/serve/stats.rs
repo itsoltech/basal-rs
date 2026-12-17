@@ -7,7 +7,7 @@
 //! (engine lane), and reading the `usage` of each successful answer up to 64 KiB. Larger local responses carry
 //! just the decision count in an extension. Percentiles, history and telemetry are computed by the sampler thread.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -185,16 +185,10 @@ pub(super) struct DecisionCount(u64);
 /// Cascade `usage.questions` describes only the first plan. A later model can reject an escalated question.
 fn cascade_decisions(v: &Value) -> Option<DecisionCount> {
     let answers = v["answers"].as_object().filter(|answers| !answers.is_empty())?;
-    let mut excluded = BTreeSet::new();
-    for field in ["errors", "skipped"] {
-        let Some(ids) = v["usage"].get(field) else { continue };
-        for id in ids.as_array()? {
-            excluded.insert(id.as_str()?);
-        }
-    }
+    // Session::finish derives usage.errors from these same final objects.
     let mut count = 0;
-    for (id, answer) in answers {
-        if !answer.is_null() && !answer.as_object()?.contains_key("error") && !excluded.contains(id.as_str()) {
+    for answer in answers.values() {
+        if !answer.is_null() && !answer.as_object()?.contains_key("error") {
             count += 1;
         }
     }
