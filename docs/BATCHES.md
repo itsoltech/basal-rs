@@ -25,6 +25,10 @@ batcha i obejmuje walidację oraz oczekiwanie w kolejce. To termin wygaśnięcia
 nie bezwarunkowa gwarancja ukończenia. Przy stałym obciążeniu online batch może
 wygasnąć z częściowymi wynikami.
 
+Opcjonalny [regulator p99 ruchu online](ADAPTIVE_BATCH.md) wstrzymuje i wznawia
+przyjmowanie pracy GPU w tle. Obserwuj go w **System health → Batch API** lub
+przez `GET /health/batches`. Samo ustawienie celu nie kwalifikuje modelu do pracy w tle.
+
 Implementacja jest w trakcie kwalifikacji. Włączenie API nie włącza wykonywania
 GPU: model wymaga osobnego `batch_profile` popartego pomiarami. Bez niego można
 obsługiwać pliki i lifecycle, ale żądania nie uzyskają wyników inferencji w tle.

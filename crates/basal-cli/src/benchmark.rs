@@ -1,8 +1,11 @@
 //! Hardware characterization through the production HTTP router, batching scheduler and long-request lane.
 
 mod http;
+mod optimize;
 mod resources;
 mod workload;
+
+pub(crate) use optimize::{optimize, OptimizeOptions};
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -30,7 +33,7 @@ enum Scenario {
     Mixed,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub(crate) struct Options {
     /// Replay your traffic: JSONL lines {id?, class?, request}. Replaces both workloads embedded in the binary
     #[arg(long)]
@@ -275,7 +278,7 @@ pub(crate) fn run(model: &ModelArgs, gpu_options: &GpuArgs, options: &Options) -
             "Load generator and server share this host and process; CPU/RSS include both.",
             "Memory is sampled, not a true allocation peak; reserve checks cannot prevent an OOM inside a forward.",
             "No sustained thermal/power guarantee. Answer consistency is not upstream FP32 quality validation."]});
-    let result = execute(model, gpu_options, quantization, options, raw, &mut report);
+    let result = execute(model, gpu_options, quantization, options, raw, &mut report, None);
     if let Err(e) = &result {
         report["reason"] = json!(format!("{e:#}"));
     }
@@ -406,7 +409,9 @@ fn execute(
     options: &Options,
     raw: workload::RawWorkload,
     report: &mut Value,
+    trial: Option<&mut optimize::Trial<'_>>,
 ) -> Result<()> {
+    let tuning = trial.is_some();
     // The guards' host baseline (host counters only, no device) precedes the model files, so swap growth during a
     // download still counts; the later checks sample the host again.
     let host = host_memory()?;
@@ -574,6 +579,13 @@ fn execute(
     // Same automatic / bundled GEMM selection as serve, without ambient server configuration; a layer split resolves
     // it on its first device and checks it on every device before loading.
     let mut config = crate::config::model_ref(&model.model)?;
+    if tuning {
+        if let Some((repo, revision)) = basal_core::calibration::snapshot_identity(&dir) {
+            if config.repo.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&repo)) {
+                config.revision = Some(revision.to_owned());
+            }
+        }
+    }
     report["model"]["resolved_revision"] = json!(config.revision);
     if let Some(table) = &g.gemm_table {
         config.gemm_table = table.to_string_lossy().into_owned();
@@ -602,7 +614,7 @@ fn execute(
         pool.reset("reset before load");
     }
     let planned = crate::planned_engine_from_manifest(manifest.clone(), thinking, &gpu_settings)?;
-    let scheduling = planned.scheduling();
+    let scheduling = planned.scheduling_with_window(trial.as_ref().and_then(|t| t.batch_window_ms));
     report["execution_plan"] = planned.plan.identity();
     let engine = planned.engine;
     // The prefix precomputation queues its temporaries' stream-ordered frees without a final synchronisation:
@@ -664,7 +676,14 @@ fn execute(
         monitored.push((d, other, probe));
     }
     // Hash the checkpoint before monitoring and the HTTP readiness deadline.
-    engine.manifest.model_content_id()?;
+    let content = engine.manifest.model_content_sha256()?;
+    if tuning {
+        report["model"]["content_sha256"] = json!(content.context("missing model content hash")?);
+        report["settings"]["effective_batch_window_ms"] = match scheduling {
+            crate::models::SchedulingPolicy::Immediate => json!(0),
+            crate::models::SchedulingPolicy::CoalesceReturning { window, .. } => json!(window.as_millis()),
+        };
+    }
     // runtime watermarks: from here through the drained shutdown of every phase
     for pool in &mut pools {
         pool.reset("reset before the workloads");
@@ -678,12 +697,13 @@ fn execute(
     let mut workloads = Vec::new();
     report["workloads"] = json!({});
     if options.scenario != Scenario::Mixed {
-        let (work, description) = workload::prepare(raw.sequential, &engine, false)?;
+        let (work, description) = workload::prepare(raw.sequential, &engine, workload::Mode::Sequential)?;
         report["workloads"]["sequential"] = description;
         workloads.push(("sequential", work, vec![1]));
     }
     if options.scenario != Scenario::Sequential {
-        let (work, description) = workload::prepare(raw.mixed, &engine, true)?;
+        let mode = if tuning { workload::Mode::Optimize } else { workload::Mode::Mixed };
+        let (work, description) = workload::prepare(raw.mixed, &engine, mode)?;
         report["workloads"]["mixed"] = description;
         workloads.push(("mixed", work, options.concurrency.clone()));
     }
@@ -696,7 +716,7 @@ fn execute(
     report["status"] = json!("running");
     let measured = runtime.block_on(async {
         tokio::select! {
-            result = http::phases(&server.url, &workloads, options, &mut phases, &monitor.abort, &server.done) => result,
+            result = http::phases(&server.url, &workloads, options, &mut phases, &monitor.abort, &server.done, trial) => result,
             signal = tokio::signal::ctrl_c() => { signal.context("Ctrl-C handler")?; anyhow::bail!("benchmark interrupted"); }
         }
     });
@@ -731,7 +751,7 @@ fn execute(
     report["phases"] = json!(phases
         .iter()
         .map(|p| {
-            let mut r = p.report();
+            let mut r = p.report(tuning);
             r["resources"] = resources.window(p.started, p.ended.unwrap_or(now));
             r
         })

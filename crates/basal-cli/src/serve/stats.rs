@@ -4,19 +4,20 @@
 //! resets them, a restart starts them from zero. Independent of the Prometheus registry, whose counters never reset.
 //!
 //! Cost on the request path: one uncontended lock per finished inference request (HTTP) and per executed batch
-//! (engine lane), and reading the `usage` of each successful answer up to 64 KiB. Percentiles, history and telemetry
-//! are computed by the sampler thread once a second.
+//! (engine lane), and reading the `usage` of each successful answer up to 64 KiB. Larger local responses carry
+//! just the decision count in an extension. Percentiles, history and telemetry are computed by the sampler thread.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::body::{Body, Bytes};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use basal_core::CacheStats;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -99,6 +100,10 @@ struct Endpoint {
 struct Window {
     requests: usize,
     failed: u32,
+    /// Only local HTTP 200 answers. Missing usage is never counted as zero decisions.
+    successful: u64,
+    decisions: u64,
+    missing_decisions: u64,
     /// Of the requests answered (not cancelled).
     latencies: Vec<f64>,
 }
@@ -165,7 +170,7 @@ impl Timing {
     }
 }
 
-/// Usage of a successful answer: `usage.questions` (the Decisions API: its number of answers), input tokens, lane.
+/// Usage of a successful answer: questions, input tokens, lane.
 #[derive(Default)]
 struct Usage {
     questions: Option<u64>,
@@ -173,16 +178,38 @@ struct Usage {
     lane: Option<String>,
 }
 
-impl Usage {
-    fn of(body: &[u8]) -> Self {
-        let Ok(v) = serde_json::from_slice::<Value>(body) else { return Self::default() };
-        let usage = &v["usage"];
-        Self {
-            questions: usage["questions"].as_u64().or_else(|| v["answers"].as_array().map(|a| a.len() as u64)),
-            input_tokens: usage["input_tokens"].as_u64(),
-            lane: usage["lane"].as_str().map(str::to_owned),
-        }
+/// Internal response metadata, also preserved by the response cache. Never sent to the client.
+#[derive(Clone, Copy)]
+pub(super) struct DecisionCount(u64);
+
+/// Keep the engine's question count intact. An ask_if gate can leave an answer null after inference.
+fn questions_and_decisions(v: &Value) -> (Option<u64>, Option<DecisionCount>) {
+    let usage = &v["usage"];
+    let questions = usage["questions"]
+        .as_u64()
+        .or_else(|| v["answers"].as_array().map(|a| a.len() as u64))
+        .or_else(|| (v["object"] == "chat.completion" && v["basal"].is_object()).then_some(1));
+    let skipped = match usage.get("skipped") {
+        None => 0,
+        Some(Value::Array(ids)) => ids.len() as u64,
+        Some(_) => return (questions, None),
+    };
+    (questions, questions.and_then(|n| n.checked_sub(skipped)).map(DecisionCount))
+}
+
+pub(super) fn counted_json(value: Value) -> Response {
+    counted_response(&value, Json(&value).into_response())
+}
+
+/// Large answers bypass the stats body buffer. Count directly on the original JSON without parsing it again.
+pub(super) fn counted_response(value: &Value, mut response: Response) -> Response {
+    if response.body().size_hint().exact().is_some_and(|size| size <= CAPTURE_BYTES as u64) {
+        return response;
     }
+    if let (_, Some(count)) = questions_and_decisions(value) {
+        response.extensions_mut().insert(count);
+    }
+    response
 }
 
 #[derive(Default)]
@@ -200,6 +227,8 @@ struct Point {
     at: u64,
     requests: usize,
     failed: u32,
+    decisions_per_second: Option<f64>,
+    energy_wh: Option<f64>,
     p50: Option<f64>,
     p90: Option<f64>,
     p99: Option<f64>,
@@ -213,20 +242,125 @@ struct Point {
     state_cache_bytes: u64,
 }
 
-#[derive(Default)]
 struct History {
     points: VecDeque<Point>,
     seq: u64,
+    /// Start of this set of statistics, and wall time of the last explicit reset.
+    started: Instant,
+    reset_at: Option<u64>,
+    sampled: Option<Instant>,
+    telemetry: Telemetry,
+    energy: Energy,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            points: VecDeque::new(),
+            seq: 0,
+            started: Instant::now(),
+            reset_at: None,
+            sampled: None,
+            telemetry: Telemetry::default(),
+            energy: Energy::default(),
+        }
+    }
+}
+
+impl History {
+    /// Close one HTTP window. Only pairs of readings from the same reset period can measure energy.
+    fn measure(&mut self, now: Instant, window: &Window, telemetry: &mut Telemetry) -> (Option<f64>, Option<f64>) {
+        let previous = self.sampled.replace(now);
+        let seconds = now.duration_since(previous.unwrap_or(self.started)).as_secs_f64();
+        let rate = decisions_per_second(window.decisions, window.missing_decisions, seconds);
+        let e = &mut self.energy;
+        e.seconds += seconds;
+        e.decisions += window.decisions;
+        e.missing_decisions += window.missing_decisions;
+        let wh = previous.and_then(|_| telemetry.energy_since(&self.telemetry, seconds));
+        if let Some(wh) = wh {
+            e.wh += wh;
+            e.measured_seconds += seconds;
+            e.measured_requests += window.successful;
+            e.measured_decisions += window.decisions;
+            if window.requests == 0 && self.telemetry.idle() && telemetry.idle() {
+                e.idle_wh += wh;
+                e.idle_seconds += seconds;
+            }
+        } else if previous.is_some() || window.requests > 0 {
+            // An empty first window is just the baseline. Count any traffic preceding it as unmeasured.
+            e.gaps += 1;
+        }
+        (rate, wh)
+    }
+}
+
+fn decisions_per_second(decisions: u64, missing: u64, seconds: f64) -> Option<f64> {
+    (missing == 0 && seconds > 0.0).then(|| decisions as f64 / seconds)
+}
+
+/// All HTTP windows for throughput. Efficiency uses the same subset of windows for both decisions and energy.
+#[derive(Default)]
+struct Energy {
+    seconds: f64,
+    decisions: u64,
+    missing_decisions: u64,
+    measured_seconds: f64,
+    measured_requests: u64,
+    measured_decisions: u64,
+    gaps: u64,
+    wh: f64,
+    idle_seconds: f64,
+    idle_wh: f64,
+}
+
+impl Energy {
+    fn json(&self) -> Value {
+        let measured = self.measured_seconds > 0.0;
+        let idle = self.idle_seconds > 0.0;
+        let efficiency = self.missing_decisions == 0 && self.measured_decisions > 0 && self.wh > 0.0;
+        json!({
+            "seconds": self.seconds, "decisions": self.decisions, "missing_decisions": self.missing_decisions,
+            "decisions_per_second": decisions_per_second(self.decisions, self.missing_decisions, self.seconds),
+            "measured_seconds": self.measured_seconds, "gaps": self.gaps,
+            "measured_requests": self.measured_requests, "measured_decisions": self.measured_decisions,
+            "energy_wh": measured.then_some(self.wh),
+            "avg_power_w": measured.then(|| self.wh * 3600.0 / self.measured_seconds),
+            "decisions_per_joule": efficiency.then(|| self.measured_decisions as f64 / (self.wh * 3600.0)),
+            "wh_per_1000_decisions": efficiency.then(|| self.wh * 1000.0 / self.measured_decisions as f64),
+            "wh_per_1000_requests": (self.measured_requests > 0).then(|| self.wh * 1000.0 / self.measured_requests as f64),
+            "idle_seconds": self.idle_seconds, "idle_wh": idle.then_some(self.idle_wh),
+            "idle_power_w": idle.then(|| self.idle_wh * 3600.0 / self.idle_seconds),
+        })
+    }
 }
 
 /// Latest hardware readings, replaced by the sampler.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Telemetry {
     pub(super) at: u64,
     /// Running and queued requests of `/health`.
     pub(super) load: (usize, usize),
     pub(super) gpus: Vec<GpuSample>,
     pub(super) host: HostSample,
+}
+
+impl Telemetry {
+    fn idle(&self) -> bool {
+        self.load == (0, 0) && self.gpus.iter().all(|gpu| gpu.utilization_pct == Some(0))
+    }
+
+    fn energy_since(&mut self, previous: &Self, seconds: f64) -> Option<f64> {
+        // The sampler's device list and order are fixed. Update every board, even after an earlier gap.
+        let mut total = Some(0.0);
+        for (gpu, before) in self.gpus.iter_mut().zip(&previous.gpus) {
+            if gpu.energy_shared_with.is_none() {
+                let delta = gpu.add_energy(before, seconds);
+                total = total.zip(delta).map(|(sum, wh)| sum + wh);
+            }
+        }
+        total.filter(|wh| *wh > 0.0)
+    }
 }
 
 /// Counters of one engine lane (the main or long lane of one instance of a model), written by its GPU thread.
@@ -334,14 +468,12 @@ pub(super) struct Stats {
     /// Bodies of the recent requests are kept (`ui.capture_requests`).
     capture: bool,
     started_at: u64,
-    /// Last reset (`None`: counting since the start) and when counting started.
-    reset_at: Mutex<(Option<u64>, Instant)>,
     /// Static description of the server and its models (`docs/UI.md`).
     config: Value,
     http: Mutex<Http>,
     lanes: Mutex<Vec<Arc<LaneStats>>>,
+    /// Serializes samples with reset. When needed, lock before HTTP and lane counters.
     history: Mutex<History>,
-    telemetry: Mutex<Telemetry>,
 }
 
 impl Stats {
@@ -351,12 +483,10 @@ impl Stats {
         Self {
             capture,
             started_at: unix_ms(started),
-            reset_at: Mutex::new((None, Instant::now())),
             config,
             http: Mutex::default(),
             lanes: Mutex::default(),
             history: Mutex::default(),
-            telemetry: Mutex::default(),
         }
     }
 
@@ -375,18 +505,28 @@ impl Stats {
         stats
     }
 
+    /// All lanes have registered by the time the sampler starts.
+    pub(super) fn devices(&self) -> Vec<usize> {
+        lock(&self.lanes).iter().flat_map(|lane| lane.devices.iter().copied()).collect()
+    }
+
     /// Zero the counters, the history and the recent requests (the Prometheus registry is untouched). Request ids
     /// keep counting, so an id never names two requests.
     pub(super) fn reset(&self) {
+        let mut history = lock(&self.history);
+        let mut telemetry = std::mem::take(&mut history.telemetry);
+        for gpu in &mut telemetry.gpus {
+            gpu.reset_energy();
+        }
+        *history =
+            History { seq: history.seq, reset_at: Some(unix_ms(SystemTime::now())), telemetry, ..History::default() };
         {
             let mut http = lock(&self.http);
             *http = Http { next_id: http.next_id, ..Http::default() };
         }
-        lock(&self.history).points.clear();
         for lane in lock(&self.lanes).iter() {
             lane.reset();
         }
-        *lock(&self.reset_at) = (Some(unix_ms(SystemTime::now())), Instant::now());
     }
 
     fn finish(&self, endpoint: usize, model: String, status: Option<StatusCode>, latency_ms: f64, recent: Partial) {
@@ -400,6 +540,13 @@ impl Stats {
         if status.is_some() {
             e.latency.record(latency_ms);
             http.window.latencies.push(latency_ms);
+        }
+        if status == Some(StatusCode::OK) && !recent.sidecar {
+            http.window.successful += 1;
+            match recent.decisions {
+                Some(DecisionCount(n)) => http.window.decisions += n,
+                None => http.window.missing_decisions += 1,
+            }
         }
         http.window.requests += 1;
         http.window.failed += u32::from(failed);
@@ -425,21 +572,36 @@ impl Stats {
     }
 
     /// Store a telemetry reading and close the current second of the history (the sampler, once a second).
-    pub(super) fn tick(&self, telemetry: Telemetry) {
-        let window = std::mem::take(&mut lock(&self.http).window);
-        let mut latencies = window.latencies;
-        latencies.sort_by(f64::total_cmp);
+    pub(super) fn tick(&self, started: Instant, mut telemetry: Telemetry) {
+        let (mut window, sampled) = {
+            let history = lock(&self.history);
+            // A reset during the hardware reads invalidates this sample. Keep the new HTTP window intact.
+            if started < history.started {
+                return;
+            }
+            let mut http = lock(&self.http);
+            (std::mem::take(&mut http.window), Instant::now())
+        };
+        window.latencies.sort_by(f64::total_cmp);
+        let latencies = &window.latencies;
         let at = |q: f64| {
             (!latencies.is_empty()).then(|| latencies[((q * latencies.len() as f64).ceil() as usize).max(1) - 1])
         };
         let state_cache_bytes = lock(&self.lanes).iter().map(|l| l.state_cache_bytes()).sum();
         let mut history = lock(&self.history);
+        // Sorting is outside all locks. A reset during it must also discard this window.
+        if started < history.started {
+            return;
+        }
+        let (decisions_per_second, energy_wh) = history.measure(sampled, &window, &mut telemetry);
         history.seq += 1;
         let point = Point {
             seq: history.seq,
             at: telemetry.at,
             requests: window.requests,
             failed: window.failed,
+            decisions_per_second,
+            energy_wh,
             p50: at(0.5),
             p90: at(0.9),
             p99: at(0.99),
@@ -455,15 +617,15 @@ impl Stats {
             history.points.pop_front();
         }
         history.points.push_back(point);
-        drop(history);
-        *lock(&self.telemetry) = telemetry;
+        history.telemetry = telemetry;
     }
 
     /// The view's snapshot: counters since the last reset, the history after point `since`, the latest telemetry,
     /// and with `since == 0` the static configuration.
     pub(super) fn snapshot(&self, since: u64) -> Value {
-        let (reset_at, reset_instant) = *lock(&self.reset_at);
-        let elapsed = reset_instant.elapsed().as_secs_f64();
+        let history = lock(&self.history);
+        let reset_at = history.reset_at;
+        let elapsed = history.started.elapsed().as_secs_f64();
         let (endpoints, total, failed, overall) = {
             let http = lock(&self.http);
             let mut overall = Histogram::default();
@@ -486,11 +648,11 @@ impl Stats {
             (endpoints, total, failed, overall)
         };
         let lanes: Vec<Value> = lock(&self.lanes).iter().map(|l| l.json()).collect();
-        let (series, seq) = {
-            let history = lock(&self.history);
-            (history.points.iter().filter(|p| p.seq > since).cloned().collect::<Vec<_>>(), history.seq)
-        };
-        let telemetry = lock(&self.telemetry);
+        let series = history.points.iter().filter(|p| p.seq > since).cloned().collect::<Vec<_>>();
+        let seq = history.seq;
+        let telemetry = history.telemetry.clone();
+        let energy = history.energy.json();
+        drop(history);
         let mut v = json!({
             "now": unix_ms(SystemTime::now()), "started_at": self.started_at, "reset_at": reset_at,
             "capture_requests": self.capture,
@@ -499,6 +661,7 @@ impl Stats {
                          "latency_ms": overall.summary()},
             "load": {"running": telemetry.load.0, "queued": telemetry.load.1},
             "endpoints": endpoints, "lanes": lanes,
+            "energy": energy,
             "telemetry": {"at": telemetry.at, "gpus": telemetry.gpus, "host": telemetry.host},
             "seq": seq, "series": series,
         });
@@ -535,8 +698,19 @@ impl Stats {
 struct Partial {
     timing: Timing,
     usage: Usage,
+    sidecar: bool,
+    decisions: Option<DecisionCount>,
     request: Option<Captured>,
     response: Option<Captured>,
+}
+
+impl Partial {
+    fn read_usage(&mut self, body: &[u8]) {
+        let Ok(v) = serde_json::from_slice::<Value>(body) else { return };
+        (self.usage.questions, self.decisions) = questions_and_decisions(&v);
+        self.usage.input_tokens = v["usage"]["input_tokens"].as_u64();
+        self.usage.lane = v["usage"]["lane"].as_str().map(str::to_owned);
+    }
 }
 
 /// Records the request as cancelled when the handler future is dropped before it answered.
@@ -580,7 +754,11 @@ async fn buffer(body: Body, size: Option<u64>) -> Buffered {
 
 /// Installed on the inference routes (inside the Prometheus middleware, sharing its model label): counts every
 /// request with its status and latency, from entry to the built response, like `basal_http_*`.
-pub(super) async fn observe(State(stats): State<Arc<Stats>>, mut req: Request, next: Next) -> Response {
+pub(super) async fn observe(
+    State((stats, local_chat)): State<(Arc<Stats>, bool)>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let endpoint = ENDPOINTS.iter().position(|e| *e == req.uri().path()).unwrap_or(1);
     let model = match req.extensions().get::<RequestModel>() {
         Some(model) => model.clone(),
@@ -591,7 +769,8 @@ pub(super) async fn observe(State(stats): State<Arc<Stats>>, mut req: Request, n
         }
     };
     let mut pending = Pending { stats: &stats, endpoint, model, started: Instant::now(), done: false };
-    let mut partial = Partial::default();
+    let sidecar = !local_chat && req.uri().path() == "/v1/chat/completions";
+    let mut partial = Partial { sidecar, ..Partial::default() };
     let response = if stats.capture {
         let (parts, body) = req.into_parts();
         let size = parts.headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
@@ -621,16 +800,17 @@ pub(super) async fn observe(State(stats): State<Arc<Stats>>, mut req: Request, n
     let response = if read_usage || stats.capture {
         partial.timing = Timing::of(response.headers());
         let (parts, body) = response.into_parts();
-        let size = axum::body::HttpBody::size_hint(&body).exact();
+        let size = body.size_hint().exact();
         let body = match buffer(body, size).await {
             Buffered::Kept(bytes) => {
                 if read_usage {
-                    partial.usage = Usage::of(&bytes);
+                    partial.read_usage(&bytes);
                 }
                 partial.response = Some(Captured::Body(bytes.clone()));
                 Body::from(bytes)
             }
             Buffered::Skipped(why, body) => {
+                partial.decisions = parts.extensions.get::<DecisionCount>().copied();
                 partial.response = Some(Captured::Omitted(why));
                 body
             }

@@ -114,8 +114,10 @@ state zeruje statystyki procesu (bez wpływu na `/metrics`).
 |---|---|
 | Overview | model, status (Ready, Serving albo status `/health`), wersja, czas działania; żądania i błędy, żądania/s z ostatnich 10 s i średnia od startu, p90 opóźnienia, żądania w toku, GPU; wykresy przepustowości i opóźnień (p90, p99, średnia z 10 s); tabela endpointów; state cache; GPU; host |
 | Profile | tory silnika (`main`, `long`) każdej repliki: partie, żądania, średnia wielkość i czas partii, średni czas w kolejce, tokeny wejściowe, pytania, oczekujące, nieudane partie; wykres żądań w toku |
+| [Energy](ENERGY.md) | energia GPU, decyzje na sekundę i na dżul, zużycie na 1000 decyzji oraz wycena według lokalnej stawki za kWh |
+| [Migration](MIGRATION.md) | otwiera raport JSON z `basal migration --out` (do 32 MiB) w przeglądarce. Plik nie trafia do serwera. Zmiana zakładki usuwa podgląd |
 | Telemetry | każdy GPU: wykorzystanie, obciążenie szyny pamięci, pamięć całkowita, zajęta i zajęta przez ten proces, moc i limit, temperatura, zegar SM, wykresy; host: CPU, RAM, load 1/5/15, RSS, CPU i wątki procesu |
-| Configuration | czas startu, urządzenia, limity i funkcje serwera; dla modeli instancje, `max_batch_tokens`, `schedule`, `long_tokens` i opis silnika (`Backend::describe`, jak w raportach) |
+| Configuration | czas startu, urządzenia, limity i funkcje serwera; dla modeli instancje, `max_batch_tokens`, efektywne `batch_window_ms` każdej instancji, `schedule`, `long_tokens` i opis silnika (`Backend::describe`, jak w raportach) |
 | Requests | ostatnie 200 żądań: czas, endpoint, model, status, opóźnienie, pytania, tokeny wejściowe, wielkość partii; po kliknięciu panel z zakładkami JSON i Metrics |
 
 ### Źródła danych

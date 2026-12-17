@@ -110,6 +110,8 @@ pub struct GemmPin {
 /// What a plan must provide for a scheduling feature to apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanFeature {
+    /// The operator selected an explicit window independently of the model profile.
+    Explicit,
     /// The first stage computes Gemma attention products in FP16.
     F16AttentionProducts,
     /// The two-way Gemma profile can batch short rows without a table.
@@ -138,6 +140,7 @@ impl SchedulingPolicy {
     /// The policy for an instance with `plan`: features the plan lacks fall back to [`Self::Immediate`].
     pub fn resolve(self, plan: &ResolvedExecutionPlan) -> Self {
         match self {
+            Self::CoalesceReturning { requires: PlanFeature::Explicit, .. } => self,
             Self::CoalesceReturning { requires: PlanFeature::F16AttentionProducts, .. }
                 if plan.first_stage_attention_products() == Some(AttentionProducts::F16) =>
             {

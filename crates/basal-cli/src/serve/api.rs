@@ -34,6 +34,9 @@ pub(crate) struct Options {
     /// Include the original request in the decision log (may contain personal data)
     #[arg(long)]
     log_requests: bool,
+    /// Keep a sample of /v1/basal text requests for migration replay (may contain personal data)
+    #[arg(long, conflicts_with_all = ["log_requests", "response_cache_mb"])]
+    log_request_sample: Option<f64>,
     /// Probability of selecting a request for review
     #[arg(long)]
     review_sample: Option<f64>,
@@ -48,13 +51,20 @@ pub(crate) struct Options {
     response_cache_ttl: Option<f64>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RequestLog {
+    Omit,
+    All,
+    Migration(f64),
+}
+
 pub(crate) struct Features {
     pub(super) chat: Option<chat::Chat>,
     pub(super) navigation: Option<crate::mcp::Navigation>,
     pub(super) rank_max_candidates: usize,
     pub(crate) decision_rules: Option<PathBuf>,
     pub(crate) reread: Option<basal_core::reread::Settings>,
-    pub(super) log_requests: bool,
+    pub(super) log_requests: RequestLog,
     pub(super) review_sample: Option<f64>,
     pub(super) review_secret: Option<PathBuf>,
     pub(super) cache: Option<response_cache::ResponseCache>,
@@ -68,7 +78,7 @@ impl Default for Features {
             rank_max_candidates: basal_core::rank::MAX_CANDIDATES,
             decision_rules: None,
             reread: None,
-            log_requests: false,
+            log_requests: RequestLog::Omit,
             review_sample: None,
             review_secret: None,
             cache: None,
@@ -83,6 +93,15 @@ impl Options {
         );
         ensure!(self.decision_rules.is_none() || models == 1, "--decision-rules requires a single model");
         ensure!(!self.log_requests || log.is_some(), "--log-requests needs --log-decisions");
+        let log_requests = if let Some(p) = self.log_request_sample {
+            ensure!(log.is_some(), "--log-request-sample needs --log-decisions");
+            ensure!(p > 0.0 && p <= 1.0, "--log-request-sample must be in (0, 1]");
+            RequestLog::Migration(p)
+        } else if self.log_requests {
+            RequestLog::All
+        } else {
+            RequestLog::Omit
+        };
         ensure!(self.review_secret.is_none() || self.review_sample.is_some(), "--review-secret needs --review-sample");
         ensure!(
             self.review_sample.is_none() || self.response_cache_mb.is_none(),
@@ -101,7 +120,7 @@ impl Options {
                 self.reread_max_tokens,
                 self.reread_image,
             )?,
-            log_requests: self.log_requests,
+            log_requests,
             review_sample: self.review_sample,
             review_secret: self.review_secret,
             cache: response_cache::ResponseCache::new(self.response_cache_mb, self.response_cache_ttl)?,

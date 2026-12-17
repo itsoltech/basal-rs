@@ -1,6 +1,6 @@
 //! Bounded closed-loop HTTP clients. Each slot sends its next request only after the preceding one finishes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tokio::task::JoinSet;
 
 use super::workload::{Request, Workload};
+use crate::serve::telemetry::EnergyMeter;
 
 #[derive(Serialize)]
 pub(super) struct Sample {
@@ -37,6 +38,10 @@ pub(super) struct Phase {
     pub ended: Option<Instant>,
     pub samples: Vec<Sample>,
     pub failure: Option<String>,
+    // Only optimize collects full replies, in submission order, until the end of one phase.
+    replies: Vec<Value>,
+    verification: Value,
+    gpu_wh: Option<f64>,
 }
 
 impl Phase {
@@ -50,10 +55,13 @@ impl Phase {
             ended: None,
             samples: Vec::with_capacity(planned),
             failure: None,
+            replies: Vec::new(),
+            verification: Value::Null,
+            gpu_wh: None,
         }
     }
 
-    pub fn report(&self) -> Value {
+    pub fn report(&self, tuning: bool) -> Value {
         let wall = (self.ended.unwrap_or_else(Instant::now) - self.started).as_secs_f64();
         let success: Vec<&Sample> = self.samples.iter().filter(|s| s.error.is_none()).collect();
         let stats = |rows: &[&Sample]| {
@@ -75,10 +83,6 @@ impl Phase {
                 "batch_requests": super::latency(&rows.iter().filter_map(|s| s.batch_requests.map(|v| v as f64)).collect::<Vec<_>>()),
                 "payload_bytes": super::latency(&rows.iter().map(|s| s.payload_bytes as f64).collect::<Vec<_>>()), "statuses": statuses, "error_kinds": error_kinds})
         };
-        let mut classes: BTreeMap<&str, Vec<&Sample>> = BTreeMap::new();
-        for s in &self.samples {
-            classes.entry(&s.class).or_default().push(s);
-        }
         let mut r = stats(&self.samples.iter().collect::<Vec<_>>());
         r["name"] = json!(self.name);
         r["concurrency"] = json!(self.concurrency);
@@ -89,8 +93,21 @@ impl Phase {
         r["reason"] = json!(self.failure);
         r["wall_s"] = json!(wall);
         r["successful_requests_per_second"] = json!(success.len() as f64 / wall.max(f64::MIN_POSITIVE));
-        r["successful_questions_per_second"] =
-            json!(success.iter().map(|s| s.questions).sum::<usize>() as f64 / wall.max(f64::MIN_POSITIVE));
+        let questions = success.iter().map(|s| s.questions).sum::<usize>();
+        r["successful_questions_per_second"] = json!(questions as f64 / wall.max(f64::MIN_POSITIVE));
+        if tuning {
+            r["verification"] = self.verification.clone();
+            r["gpu_wh"] = json!(self.gpu_wh);
+            r["successful_questions"] = json!(questions);
+            if let Some(sample) = self.samples.iter().find(|s| s.error.is_some()) {
+                r["first_error"] = json!({"row": sample.id, "status": sample.status, "category": sample.error});
+            }
+            return r;
+        }
+        let mut classes: BTreeMap<&str, Vec<&Sample>> = BTreeMap::new();
+        for s in &self.samples {
+            classes.entry(&s.class).or_default().push(s);
+        }
         r["answer_changes_vs_first_success"] = json!(self.samples.iter().filter(|s| s.answer_changed).count());
         r["classes"] = json!(classes.into_iter().map(|(k, rows)| (k, stats(&rows))).collect::<BTreeMap<_, _>>());
         r["per_request"] = json!(self.samples);
@@ -138,7 +155,7 @@ async fn request(client: reqwest::Client, url: String, r: Arc<Request>) -> (Samp
                     } else {
                         match serde_json::from_slice::<Value>(&bytes) {
                             Ok(v) if v["answers"].as_object().is_some_and(|a| a.len() == r.questions) => {
-                                answer = Some(v["answers"].clone());
+                                answer = Some(v);
                             }
                             _ => sample.error = Some("invalid_response"),
                         }
@@ -173,16 +190,21 @@ async fn run_phase(
                 let key = r.key;
                 let client = client.clone();
                 let url = url.to_owned();
-                jobs.spawn(async move { (key, request(client, url, r).await) });
+                jobs.spawn(async move { (next, key, request(client, url, r).await) });
                 phase.submitted += 1;
                 next += 1;
             }
             tokio::select! {
                 row = jobs.join_next() => {
-                    let (key, (mut sample, answer)) = row.context("no HTTP client result")?.context("HTTP client task panicked")?;
-                    if let Some(answer) = answer {
-                        if let Some(first) = seen.get(&key) { sample.answer_changed = first != &answer; }
-                        else { seen.insert(key, answer); }
+                    let (index, key, (mut sample, reply)) = row.context("no HTTP client result")?.context("HTTP client task panicked")?;
+                    if let Some(mut reply) = reply {
+                        if let Some(slot) = phase.replies.get_mut(index) {
+                            *slot = reply;
+                        } else if let Some(first) = seen.get(&key) {
+                            sample.answer_changed = first != &reply["answers"];
+                        } else {
+                            seen.insert(key, reply["answers"].take());
+                        }
                     }
                     phase.samples.push(sample);
                     if phase.samples.last().is_some_and(|s| matches!(s.error, Some("timeout" | "transport" | "response_body" | "invalid_response"))
@@ -205,6 +227,25 @@ async fn run_phase(
     outcome
 }
 
+/// NVML measures the board. Count multiple logical devices on the same board only once.
+fn start_meters(devices: &[usize]) -> Vec<Option<EnergyMeter>> {
+    let mut boards = BTreeSet::new();
+    let mut meters = Vec::new();
+    for &device in devices {
+        if devices.len() > 1 {
+            let Ok(Some(board)) = basal_gpu::pci_bus_id(device) else {
+                meters.push(None);
+                continue;
+            };
+            if !boards.insert(board) {
+                continue;
+            }
+        }
+        meters.push(EnergyMeter::start(device));
+    }
+    meters
+}
+
 pub(super) async fn phases(
     url: &str,
     workloads: &[(&str, Workload, Vec<usize>)],
@@ -212,6 +253,7 @@ pub(super) async fn phases(
     phases: &mut Vec<Phase>,
     abort: &AtomicBool,
     server_done: &AtomicBool,
+    mut trial: Option<&mut super::optimize::Trial<'_>>,
 ) -> Result<()> {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -244,20 +286,46 @@ pub(super) async fn phases(
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     for (name, workload, levels) in workloads {
-        let mut representatives = BTreeMap::new();
-        for r in workload {
-            representatives.entry(&r.class).or_insert(r.clone());
+        {
+            let mut representatives = BTreeMap::new();
+            for r in workload {
+                representatives.entry(&r.class).or_insert(r);
+            }
+            let warm = representatives
+                .into_values()
+                .flat_map(|r| std::iter::repeat_n(r.clone(), options.warmup))
+                .collect::<Workload>();
+            let mut phase = Phase::new(&format!("{name}-warmup"), 1, warm.len());
+            let result = run_phase(&client, url, &warm, &mut phase, &mut seen, abort, server_done).await;
+            ensure_warmup(&phase)?;
+            result?;
         }
-        let warm =
-            representatives.values().flat_map(|r| std::iter::repeat_n(r.clone(), options.warmup)).collect::<Workload>();
-        let mut warm_phase = Phase::new(&format!("{name}-warmup"), 1, warm.len());
-        run_phase(&client, url, &warm, &mut warm_phase, &mut seen, abort, server_done).await?;
-        ensure_warmup(&warm_phase)?;
+        if trial.is_some() {
+            seen.clear();
+        }
         for &concurrency in levels {
             crate::progress!("benchmark {name}: {} requests, concurrency {concurrency}", workload.len());
             phases.push(Phase::new(name, concurrency, workload.len()));
             let phase = phases.last_mut().context("benchmark phase")?;
-            run_phase(&client, url, workload, phase, &mut seen, abort, server_done).await?;
+            let meters = trial.as_ref().map(|trial| {
+                phase.replies = vec![Value::Null; workload.len()];
+                let meters = tokio::task::block_in_place(|| start_meters(&trial.devices));
+                phase.started = Instant::now();
+                meters
+            });
+            let result = run_phase(&client, url, workload, phase, &mut seen, abort, server_done).await;
+            if let Some(meters) = meters {
+                // Finish every meter, even if a reading failed on another device.
+                let readings: Vec<_> = tokio::task::block_in_place(|| {
+                    meters.into_iter().map(|m| m.and_then(EnergyMeter::finish)).collect()
+                });
+                phase.gpu_wh = readings.into_iter().sum::<Option<f64>>().filter(|v| v.is_finite() && *v > 0.0);
+            }
+            result?;
+            if let Some(trial) = trial.as_deref_mut() {
+                let replies = std::mem::take(&mut phase.replies);
+                phase.verification = tokio::task::block_in_place(|| trial.check(workload, replies))?;
+            }
         }
     }
     Ok(())
