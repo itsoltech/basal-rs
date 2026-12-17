@@ -134,13 +134,23 @@ obsługi mogą trafić do sąsiednich punktów.
   dwie kolejne poprawne próbki. Po zatrzymaniu licznika pierwszy skok wyznacza nową bazę.
   Wynik częściowy zachowuje tylko pokryte przedziały. Liczniki poszczególnych
   kart zachowują własne pokrycie, więc ich suma może być większa.
-- W odpowiedziach HTTP 200 na `/v1/basal` i `/v1/systemone` liczba decyzji to
-  `usage.questions` pomniejszone o długość listy `usage.skipped`. Pytania
-  pominięte przez [warunek `ask_if`](SYSTEM_ONE.md#v1basal) mają wynik `null`.
+- Dla pojedynczego modelu w odpowiedziach HTTP 200 na `/v1/basal` i
+  `/v1/systemone` serwer odejmuje od `usage.questions` długość listy
+  `usage.skipped`. Pytania pominięte przez [warunek `ask_if`](SYSTEM_ONE.md#v1basal)
+  mają wynik `null`.
   W `/v1/decisions` serwer liczy elementy tablicy `answers`, a w natywnym
   trybie klasyfikacji `/v1/chat/completions` jedną decyzję na odpowiedź.
   Trafienia w cache i propozycje do oceny przez człowieka także się liczą.
-  Kolejne etapy kaskady nie zwiększają liczby odpowiedzi klienta.
+- Dla [kaskady](ROUTING.md) serwer liczy raz każdą końcową odpowiedź
+  w `answers`, także propozycję do oceny przez człowieka. Pomija błędy
+  z `usage.errors` i wyniki `answers[id] = null`. Wewnątrz poprawnej
+  odpowiedzi `choice: null` może oznaczać wybrany klucz i liczy się jako
+  decyzja. Kaskada v1 nie obsługuje `ask_if`.
+  Przykładowo przy `errors: "per_question"` pierwszy model przyjął dwa
+  pytania. Na jedno odpowiedział, a drugie przekazał do modelu, który
+  odrzucił je z powodu krótszego kontekstu. Panel zliczy jeden dokument
+  (HTTP 200) i jedną decyzję. `usage.questions` nadal wynosi 2, bo opisuje
+  pierwszy plan.
 - Zewnętrzny [serwer czatu](CHAT.md) w trybie `--chat sidecar` pozostaje
   w statystykach HTTP. Jego odpowiedzi nie zwiększają liczby dokumentów,
   decyzji ani braków danych w `energy`. Anulowania, błędy HTTP, Batch API i MCP
