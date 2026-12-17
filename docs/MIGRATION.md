@@ -126,9 +126,9 @@ kluczem odpowiedzi.
 | `choice` | Klucz `choice` z zachowaniem typu JSON. |
 | `noul` | `true` lub `false`. Etykieta dopuszcza też napisy `"true"` i `"false"`. Remis rozstrzyga `true`. |
 | `score` | Tekstowy klucz najbardziej prawdopodobnego poziomu. W remisie wygrywa pierwszy. Porównanie nie zaokrągla średniej `score`. |
-| `multi` | Zbiór `selected` jako lista kluczy. Kolejność nie wpływa na zgodność. |
+| `multi` | Zbiór `selected` jako lista kluczy bez powtórzeń. Kolejność nie wpływa na zgodność. |
 | `act` | Końcowa `action`, również akcja odroczenia. |
-| `tool` | Wybrany `tool` lub zbiór `tools`. |
+| `tool` | Wybrany `tool` lub, przy `multi: true`, zbiór nazw w `tools`. |
 | `rank` | Zwycięzca `top` w pełnej odpowiedzi. |
 
 W pytaniach `noul` i `score` reguła `decision` ma pierwszeństwo. Porównanie
@@ -139,6 +139,15 @@ reguła mogła zmienić wybór. Wyjątkiem jest kaskada, która nie obsługuje r
 Przy pełnych odpowiedziach zachowaj rozkład, oryginalną kolejność opcji,
 pewność i pozostałe pola wyniku natywnego. Niespójność wyboru, rozkładu
 lub pewności może wyłączyć pytanie z porównania.
+
+W `multi` zachowaj typ klucza z listy `criteria` w odpowiedzi i etykiecie.
+Na przykład dla `[2,false,null,"inne"]` wybór `[false,2]` jest zgodny z
+`[2,false]`. Wybór `["false","2"]` zawiera obce klucze. Dla liczb zmiennoprzecinkowych
+równoważne zapisy, np. `2.0` i `2e0`, wskazują tę samą etykietę. Klucze mapy
+`probabilities` są zawsze tekstem. Gdy dostępne jest pytanie, rozkład musi
+obejmować dokładnie wszystkie etykiety, również niewybrane. Przy wielokrotnym
+wyborze narzędzi obejmuje ich nazwy i podane opcje `extra`. Brakujący lub obcy
+klucz oraz niespójna pewność zbioru to błędy oznaczane jako `invalid_answer`.
 
 Do oceny klasyfikacji `act` przygotuj etykiety
 oczekiwanych akcji. Sam wynik porównania nie mierzy jakości prognozy stanu świata.
@@ -252,15 +261,24 @@ wyłącznie odpowiedź serwera bazowego.
   Próg jest włączny (`confidence >= threshold`, domyślnie 0,90). W pełnej
   odpowiedzi dla `choice`, `noul` i `score` pole `confidence` musi zgadzać się
   z maksimum rozkładu. Dla reguły próg odnosi się do wybranego klucza.
-  Przy zbiorze wymagana jest pewność całego zbioru `set_confidence`.
+  Przy zbiorze próg dotyczy `set_confidence`. Dla `{"A":0.95,"B":0.20}`
+  i wyboru `["A"]` pewność wynosi `0,95 × (1 − 0,20) = 0,76`. W skróconym
+  logu bez pytania lub bez `set_confidence` można porównać wybory, lecz
+  pewność zbioru pozostaje nieznana.
 - `automated: false`, `abstain: true`, `deferred: true`, obecność `refused`
   lub wybór akcji odroczenia blokują automatyzację. W mapie `automated`
   wystarczy jedna wartość `false`. Przy kaskadzie wymagane są dwie spójne
-  flagi `automated` i `abstain`. W starszym rejestrze `review_p: 1` wskazuje
-  odmowę przy prawdopodobieństwie losowania poniżej 1. Samo `review: true`
-  oznacza losowanie do audytu. Gdy odmowy lub pewności nie można ustalić,
-  `automated` może mieć wartość `null`. Wtedy raport zlicza `unknown`
-  i nie wnioskuje o przejściu między trybami.
+  flagi `automated` i `abstain`. Samo `review: true` oznacza losowanie do audytu.
+- Dla `act` akcję odroczenia określa `defer_action` lub pierwsza z nazw
+  `defer`, `human` obecna w `costs`. Przy `"costs":{"wrong":1}` obie nazwy
+  mogą być zwykłymi opcjami. W logu bez pytania i jawnych flag rozstrzyga
+  `review_p`. Wartość 1 przy losowaniu poniżej 100% oznacza odmowę. Wartość
+  równa `review_sample.p` poniżej 1 (zero przy wyłączonym losowaniu) oznacza
+  brak odmowy. Gdy audyt obejmuje wszystkie sprawy lub brakuje `review_p`,
+  sama nazwa akcji nie wystarcza do ustalenia trybu obsługi.
+- Jeśli dostępne dane nie rozstrzygają o automatyzacji, `automated` ma wartość
+  `null`. Raport zlicza wtedy `unknown` i pomija przejście między trybami.
+  Pewność poniżej progu sama wystarcza do ustalenia obsługi ręcznej.
 - `baseline` i `candidate` podają m.in. `automatic`, `manual`, `unknown`,
   `errors`, `missing`, `skipped`, nazwy modeli i dostępne skróty konfiguracji.
   Błąd całego żądania liczy się raz, błędy poszczególnych pytań osobno.

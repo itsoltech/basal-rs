@@ -1,9 +1,11 @@
 //! Reduce a capture to decisions and measurements. No state, instructions or error text survives this step.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 
+use basal_core::prompt::PromptFormat;
+use basal_core::request::{parse_request_for_format, Dialect};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(tag = "status", content = "http_status", rename_all = "snake_case")]
@@ -64,8 +66,22 @@ fn scalar(value: &Value) -> bool {
     !value.is_array() && !value.is_object()
 }
 
+// Match the engine's typed label identity. Equivalent floats (including both signs of zero)
+// denote one label. Integers, even beyond the exact range of f64, retain their own type.
+fn canonical_label(value: &Value) -> Option<Value> {
+    match value {
+        Value::Number(n) if n.as_str().contains(['.', 'e', 'E']) => {
+            let f = n.as_f64()?;
+            Some(Value::from(if f == 0.0 { 0.0 } else { f }))
+        }
+        Value::Number(n) if n.as_str() == "-0" => Some(0.into()),
+        Value::Array(_) | Value::Object(_) => None,
+        _ => Some(value.clone()),
+    }
+}
+
 fn selection(value: &Value) -> Option<Value> {
-    let mut keys = value.as_array().filter(|keys| keys.iter().all(scalar))?.clone();
+    let mut keys = value.as_array()?.iter().map(canonical_label).collect::<Option<Vec<_>>>()?;
     keys.sort_by_cached_key(Value::to_string);
     (!keys.windows(2).any(|w| w[0] == w[1])).then_some(Value::Array(keys))
 }
@@ -118,9 +134,8 @@ fn refusal(question: &Value, answer: &Value, body: &Value) -> Result<Option<bool
         .as_str()
         .filter(|s| !s.is_empty())
         .or_else(|| ["defer", "human"].into_iter().find(|&name| question["costs"].get(name).is_some()));
-    let deferred = answer["type"] == "act"
-        && (action.is_some_and(|name| answer["action"] == name)
-            || (question.is_null() && matches!(answer["action"].as_str(), Some("defer" | "human"))));
+    // Even "human" and "defer" can be ordinary outcomes under the short cost form.
+    let deferred = answer["type"] == "act" && action.is_some_and(|name| answer["action"] == name);
     if automated == Some(false)
         || answer["abstain"] == true
         || answer["deferred"] == true
@@ -133,16 +148,22 @@ fn refusal(question: &Value, answer: &Value, body: &Value) -> Result<Option<bool
     if answer.get("abstain").is_some() || automated.is_some() || answer.get("deferred").is_some() {
         return Ok(Some(false));
     }
+    let missing_policy = answer["type"] == "act" && !question["costs"].is_object();
+    let needs_flags = missing_policy || !question["max_error"].is_null();
     if let Some(review) = answer.get("review_p") {
         let p = probability(review).ok_or(invalid)?;
-        let sample = body["review_sample"].get("p").map_or(Some(0.0), probability).ok_or(invalid)?;
+        let sample = match body.get("review_sample") {
+            None => 0.0,
+            Some(s) => probability(&s["p"]).ok_or(invalid)?,
+        };
         if p == 1.0 && sample < 1.0 {
             return Ok(Some(true));
         }
-        if sample == 1.0 && (question.is_null() || !question["max_error"].is_null()) {
+        // A non-deferred answer must carry exactly the configured sampling probability.
+        if p != sample || (sample == 1.0 && (question.is_null() || needs_flags)) {
             return Ok(None);
         }
-    } else if !question["max_error"].is_null() {
+    } else if needs_flags {
         return Ok(None);
     }
     Ok(Some(false))
@@ -163,6 +184,14 @@ fn decision(question: &Value, answer: &Value, body: &Value, threshold: f64) -> R
     }
     let refused = refusal(question, answer, body)?;
     let multiple = kind == "multi" || (kind == "tool" && answer.get("tools").is_some());
+    // Logs retain tool/tools, but omit the multi flag even for migration samples.
+    if kind == "tool"
+        && ((multiple && answer.get("tool").is_some())
+            || answer.get("multi").is_some_and(|v| v.as_bool() != Some(multiple))
+            || !question.is_null() && question.get("multi").map_or(Some(false), Value::as_bool) != Some(multiple))
+    {
+        return Err(invalid);
+    }
     let mut probabilities = BTreeMap::new();
     let mut top = None;
     if let Some(probs) = answer.get("probabilities") {
@@ -213,7 +242,7 @@ fn decision(question: &Value, answer: &Value, body: &Value, threshold: f64) -> R
         }
         "act" => answer.get("action").filter(|v| scalar(v)).ok_or(invalid)?.clone(),
         "multi" => selection(&answer["selected"]).ok_or(invalid)?,
-        "tool" if answer.get("tools").is_some() => selection(&answer["tools"]).ok_or(invalid)?,
+        "tool" if multiple => selection(&answer["tools"]).ok_or(invalid)?,
         "tool" => {
             let tool = answer.get("tool").filter(|v| v.is_string() || v.is_null()).ok_or(invalid)?;
             if !tool.is_null() && tool.as_str() != top.map(|(key, _)| key.as_str()) {
@@ -234,7 +263,11 @@ fn decision(question: &Value, answer: &Value, body: &Value, threshold: f64) -> R
         "score" => key.and_then(Value::as_str).or_else(|| top.map(|(key, _)| key.as_str())).ok_or(invalid)?.into(),
         _ => return Err(invalid),
     };
-    let confidence = confidence(answer, &chosen, &probabilities, strict)?;
+    let confidence = if let Some(keys) = chosen.as_array() {
+        set_confidence(question, answer, keys, &probabilities, strict)?
+    } else {
+        confidence(answer, &probabilities)?
+    };
     let automated = match (refused, confidence) {
         (Some(true), _) => Some(false),
         (_, Some(p)) if p < threshold => Some(false),
@@ -244,13 +277,65 @@ fn decision(question: &Value, answer: &Value, body: &Value, threshold: f64) -> R
     Ok(Decision { kind: kind.into(), answer: chosen, confidence, refused, automated, probabilities })
 }
 
-/// Use a decision rule's selected probability or the probability of the entire selected set.
-fn confidence(
+/// A selected set also depends on every omitted label. Recover the exact probability keys and
+/// their scalar types from the native parser, including nested function names and tool extras.
+fn set_confidence(
+    question: &Value,
     answer: &Value,
-    chosen: &Value,
+    keys: &[Value],
     probabilities: &BTreeMap<String, f64>,
     strict: bool,
 ) -> Result<Option<f64>, Issue> {
+    let invalid = Issue::InvalidAnswer;
+    let confidence = answer.get("set_confidence").map(|v| probability(v).ok_or(invalid)).transpose()?;
+    if probabilities.is_empty() || (strict && confidence.is_none()) {
+        return Err(invalid);
+    }
+    if question.is_null() {
+        // The abbreviated log cannot prove completeness. Check the original spelling here,
+        // before normalization of signed zero, but never infer a set confidence from the log.
+        let tool = answer["type"] == "tool";
+        let raw = answer[if tool { "tools" } else { "selected" }].as_array().ok_or(invalid)?;
+        let selected: HashSet<_> = raw.iter().map(basal_core::pyjson::text).collect();
+        if (tool && !raw.iter().all(Value::is_string))
+            || selected.len() != raw.len()
+            || !selected.iter().all(|key| probabilities.contains_key(key))
+        {
+            return Err(invalid);
+        }
+        return Ok(None);
+    }
+
+    let mut body = json!({"state": "", "questions": {"q": {}}});
+    for field in ["type", "criteria", "tools", "multi", "extra"] {
+        if let Some(value) = question.get(field) {
+            body["questions"]["q"][field] = value.clone();
+        }
+    }
+    let parsed = parse_request_for_format(&body, Dialect::Upstream, PromptFormat::Two).map_err(|_| invalid)?;
+    let item = parsed.items.into_iter().next().ok_or(invalid)?;
+    if item.multi_spec().is_none() || item.keys.len() != probabilities.len() {
+        return Err(invalid);
+    }
+    let mut remaining: HashSet<_> = keys.iter().collect();
+    let mut expected = 1.0;
+    for (i, key) in item.keys.into_iter().enumerate() {
+        let &p = probabilities.get(&key).ok_or(invalid)?;
+        let typed = match &item.scalar_keys {
+            Some(values) => values.get(i).and_then(canonical_label).ok_or(invalid)?,
+            None => Value::String(key),
+        };
+        expected *= if remaining.remove(&typed) { p } else { 1.0 - p };
+    }
+    let tolerance = (probabilities.len() + 2) as f64 * f64::EPSILON;
+    if !remaining.is_empty() || confidence.is_some_and(|p| (p - expected).abs() > tolerance) {
+        return Err(invalid);
+    }
+    Ok(confidence)
+}
+
+/// Use the probability of the selected key when a decision rule overrides argmax.
+fn confidence(answer: &Value, probabilities: &BTreeMap<String, f64>) -> Result<Option<f64>, Issue> {
     let invalid = Issue::InvalidAnswer;
     let rule = &answer["decision"];
     let confidence = if let Some(key) = rule.get("key") {
@@ -266,23 +351,6 @@ fn confidence(
             }
         }
         Some(selected)
-    } else if let Some(keys) = chosen.as_array() {
-        let confidence = answer.get("set_confidence").map(|v| probability(v).ok_or(invalid)).transpose()?;
-        if strict {
-            let selected: BTreeSet<_> = keys.iter().map(basal_core::pyjson::text).collect();
-            if probabilities.is_empty()
-                || selected.len() != keys.len()
-                || !selected.iter().all(|key| probabilities.contains_key(key))
-            {
-                return Err(invalid);
-            }
-            let expected: f64 =
-                probabilities.iter().map(|(key, &p)| if selected.contains(key) { p } else { 1.0 - p }).product();
-            if (confidence.ok_or(invalid)? - expected).abs() > (probabilities.len() + 2) as f64 * f64::EPSILON {
-                return Err(invalid);
-            }
-        }
-        confidence
     } else if let Some(c) = answer.get("confidence") {
         if c.is_null() {
             None
