@@ -9,6 +9,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::adaptive::Controller;
 use super::artifacts::{ArtifactError, ArtifactStore};
 use super::budget::HostPool;
 use super::config::{BackgroundQualification, BatchSettings, ConfigError, Profile};
@@ -78,6 +79,7 @@ struct Health {
 /// State shared by the routes and the supervisors.
 pub(super) struct Shared {
     pub(super) settings: BatchSettings,
+    adaptive: Option<Arc<Controller>>,
     /// The process database; its schema is migrated (when configured) before the store connects.
     database: Arc<Database>,
     pub(super) store_settings: StoreSettings,
@@ -228,11 +230,12 @@ impl BatchService {
     /// service degraded: the new routes answer 503 until it connects. The database's automatic schema migration
     /// (`database.auto_migrate`, [`Database::prepare`]) finishes before the store is published to workers. There is
     /// never a fallback to another database.
-    pub(crate) async fn start(
+    pub(in crate::serve) async fn start(
         settings: BatchSettings,
         database: Arc<Database>,
         profiles: Vec<ModelProfile>,
         default_model: String,
+        adaptive: Option<Arc<Controller>>,
     ) -> Result<Arc<Self>, StartError> {
         // Both rustls providers are in the dependency graph; the drivers need one process default.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -252,6 +255,7 @@ impl BatchService {
         };
         let shared = Arc::new(Shared {
             database,
+            adaptive,
             store_settings: settings.store_settings(),
             policy_spec,
             default_model,
@@ -355,6 +359,10 @@ impl BatchService {
         self.shared.processing_open()
     }
 
+    pub(super) fn adaptive(&self) -> Option<&Controller> {
+        self.shared.adaptive.as_deref()
+    }
+
     pub(crate) fn host_pool(&self) -> &Arc<HostPool> {
         &self.shared.host_pool
     }
@@ -371,6 +379,7 @@ impl BatchService {
 }
 
 pub(super) fn health(shared: &Shared) -> Value {
+    let adaptive = shared.adaptive.as_ref().map(|controller| controller.health());
     let h = shared.health.lock().unwrap_or_else(PoisonError::into_inner);
     let component = |c: &Component| json!({"available": c.available, "reason": c.reason});
     let profiles: Vec<Value> = shared
@@ -410,7 +419,7 @@ pub(super) fn health(shared: &Shared) -> Value {
     } else {
         "unavailable"
     };
-    json!({
+    let mut body = json!({
         "status": status,
         "profile": match shared.settings.profile { Profile::Local => "local", Profile::Production => "production" },
         "storage": {"engine": shared.database.settings().engine_label(), "available": h.storage.available, "reason": h.storage.reason},
@@ -436,7 +445,11 @@ pub(super) fn health(shared: &Shared) -> Value {
             "pause_limit_ms": shared.settings.execution.pause_limit_ms,
         },
         "execution": h.execution,
-    })
+    });
+    if let Some(adaptive) = adaptive {
+        body["adaptive"] = adaptive;
+    }
+    body
 }
 
 /// Startup task: fingerprint the profiles, connect the store (retrying with backoff), bootstrap or check the

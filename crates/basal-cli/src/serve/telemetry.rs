@@ -1,9 +1,10 @@
 //! Hardware readings for the UI's server view, taken once a second on the stats sampler thread, never on a request
-//! path. GPUs: on CUDA from NVML (`libnvidia-ml.so.1`, part of the driver: utilisation, memory, power, temperature,
-//! SM clock, this process's memory), found by PCI address so the server's device ordinals match; without NVML, and on
-//! Metal and Vulkan, the memory the backend's own probe reports ([`basal_gpu::GpuMemoryProbe`]). Host: Linux `/proc`
-//! and POSIX calls; what a platform does not report stays `None`.
+//! path. GPUs: on CUDA from NVML (`libnvidia-ml.so.1`, part of the driver: utilisation, memory, power, energy,
+//! temperature, SM clock, this process's memory), found by PCI address so the server's device ordinals match.
+//! Without NVML, and on Metal and Vulkan, the memory the backend's own probe reports ([`basal_gpu::GpuMemoryProbe`]).
+//! Host: Linux `/proc` and POSIX calls; what a platform does not report stays `None`.
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -13,6 +14,48 @@ use serde::Serialize;
 
 use super::stats::{Stats, Telemetry};
 use super::LoadCounts;
+
+const SAMPLE_PERIOD: Duration = Duration::from_secs(1);
+
+/// Difference of two NVML board counters in Wh. An unmoved counter cannot resolve the interval.
+fn energy_wh(start_mj: u64, end_mj: u64) -> Option<f64> {
+    (end_mj > start_mj).then(|| (end_mj - start_mj) as f64 / 3_600_000.0)
+}
+
+/// Two synchronous reads of the same physical GPU, including any other processes using it.
+pub(crate) struct EnergyMeter {
+    #[cfg(feature = "cuda")]
+    gpu: nvml::Device,
+    #[cfg(feature = "cuda")]
+    start_mj: u64,
+}
+
+impl EnergyMeter {
+    /// Begin a measurement on a CUDA ordinal. No estimate from power or TDP when the counter is unavailable.
+    pub(crate) fn start(device: usize) -> Option<Self> {
+        #[cfg(feature = "cuda")]
+        {
+            let gpu = nvml::API.as_ref().ok()?.device(device).ok()?;
+            let start_mj = gpu.energy_mj()?;
+            Some(Self { gpu, start_mj })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = device;
+            None
+        }
+    }
+
+    /// Wh consumed during this window, or `None` if the counter failed, stalled or reset.
+    pub(crate) fn finish(self) -> Option<f64> {
+        #[cfg(feature = "cuda")]
+        {
+            energy_wh(self.start_mj, self.gpu.energy_mj()?)
+        }
+        #[cfg(not(feature = "cuda"))]
+        None
+    }
+}
 
 /// One GPU of the server. `None`: not reported by its source.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -35,12 +78,47 @@ pub(super) struct GpuSample {
     pub(super) process_memory_bytes: Option<u64>,
     pub(super) power_w: Option<f64>,
     pub(super) power_limit_w: Option<f64>,
+    /// Board totals over valid intervals since reset, independently of other GPUs' coverage.
+    energy_wh: Option<f64>,
+    energy_seconds: f64,
+    /// Another logical device already accounts for this PCI board (e.g. MIG).
+    pub(super) energy_shared_with: Option<usize>,
+    #[serde(skip)]
+    energy_mj: Option<u64>,
+    #[serde(skip)]
+    stalled: bool,
     pub(super) temperature_c: Option<u32>,
     pub(super) sm_clock_mhz: Option<u32>,
     /// The GPU shares host RAM.
     pub(super) unified: bool,
     /// Why nothing could be read.
     pub(super) error: Option<String>,
+}
+
+impl GpuSample {
+    /// Reset the energy baseline and counters without losing the latest live hardware readings.
+    pub(super) fn reset_energy(&mut self) {
+        self.energy_wh = None;
+        self.energy_seconds = 0.0;
+        self.energy_mj = None;
+        self.stalled = false;
+    }
+
+    /// Carry forward this board's totals even when another device or this interval is missing.
+    pub(super) fn add_energy(&mut self, previous: &Self, seconds: f64) -> Option<f64> {
+        self.energy_wh = previous.energy_wh;
+        self.energy_seconds = previous.energy_seconds;
+        let (start, end) = (previous.energy_mj?, self.energy_mj?);
+        self.stalled = end == start;
+        // The first jump after a stall could span more than one interval. Use it as the new baseline.
+        if previous.stalled || seconds <= 0.0 || seconds > 3.0 * SAMPLE_PERIOD.as_secs_f64() {
+            return None;
+        }
+        let wh = energy_wh(start, end)?;
+        self.energy_wh = Some(previous.energy_wh.unwrap_or_default() + wh);
+        self.energy_seconds += seconds;
+        Some(wh)
+    }
 }
 
 /// The host and this process.
@@ -72,7 +150,7 @@ const BACKEND: &str = if cfg!(feature = "cuda") {
 
 struct Gpu {
     device: usize,
-    probe: GpuMemoryProbe,
+    probe: Option<GpuMemoryProbe>,
     #[cfg(feature = "cuda")]
     nvml: Option<nvml::Device>,
 }
@@ -85,7 +163,7 @@ pub(super) fn start(
     stop: Receiver<()>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name("ui-stats".into()).spawn(move || {
-        let mut sampler = Sampler::new(probes);
+        let mut sampler = Sampler::new(probes, stats.devices());
         loop {
             let started = Instant::now();
             let mut telemetry = sampler.sample();
@@ -93,8 +171,14 @@ pub(super) fn start(
                 let c = load.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 (c.inflight - c.queued, c.queued)
             };
-            stats.tick(telemetry);
-            match stop.recv_timeout(Duration::from_secs(1).saturating_sub(started.elapsed())) {
+            // A whole period spent reading devices would pair an old counter with a much later HTTP window.
+            if started.elapsed() >= SAMPLE_PERIOD {
+                for gpu in &mut telemetry.gpus {
+                    gpu.energy_mj = None;
+                }
+            }
+            stats.tick(started, telemetry);
+            match stop.recv_timeout(SAMPLE_PERIOD.saturating_sub(started.elapsed())) {
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -108,23 +192,33 @@ struct Sampler {
 }
 
 impl Sampler {
-    fn new(mut probes: Vec<(usize, GpuMemoryProbe)>) -> Self {
-        probes.sort_by_key(|(device, _)| *device);
-        probes.dedup_by_key(|(device, _)| *device);
+    fn new(probes: Vec<(usize, GpuMemoryProbe)>, devices: Vec<usize>) -> Self {
+        // Some split backends only expose a memory probe for their first stage. Include all lane devices,
+        // so an unobserved board can never silently reduce the total energy.
+        let mut by_device: BTreeMap<_, _> = devices.into_iter().map(|d| (d, None)).collect();
+        for (device, probe) in probes {
+            by_device.entry(device).or_default().get_or_insert(probe);
+        }
         #[cfg(feature = "cuda")]
-        let api = nvml::Api::load()
+        let api = nvml::API
+            .as_ref()
             .inspect_err(|e| crate::warn!("ui stats: NVML unavailable, GPU readings limited to memory: {e:#}"))
             .ok();
-        let gpus = probes
+        #[cfg(feature = "cuda")]
+        let mut boards = BTreeMap::new();
+        let gpus = by_device
             .into_iter()
             .map(|(device, probe)| Gpu {
                 device,
                 #[cfg(feature = "cuda")]
                 nvml: api.and_then(|api| {
-                    basal_gpu::pci_bus_id(device)
-                        .and_then(|id| api.device(&id.unwrap_or_default()))
+                    let mut gpu = api
+                        .device(device)
                         .inspect_err(|e| crate::warn!("ui stats: NVML has no GPU {device}: {e:#}"))
-                        .ok()
+                        .ok()?;
+                    let first = *boards.entry(gpu.pci.clone()).or_insert(device);
+                    gpu.energy_shared_with = (first != device).then_some(first);
+                    Some(gpu)
                 }),
                 probe,
             })
@@ -147,7 +241,11 @@ impl Gpu {
             device.sample(&mut s);
             return s;
         }
-        match self.probe.snapshot() {
+        let Some(probe) = &self.probe else {
+            s.error = Some("no memory probe or NVML device".into());
+            return s;
+        };
+        match probe.snapshot() {
             Ok(m) => {
                 s.source = BACKEND;
                 s.name = Some(m.name);
@@ -274,6 +372,7 @@ fn macos_memory_bytes() -> Option<u64> {
 #[cfg(feature = "cuda")]
 mod nvml {
     use std::ffi::{c_char, c_uint, c_ulonglong, c_void, CStr, CString};
+    use std::sync::LazyLock;
 
     use anyhow::{Context, Result};
 
@@ -311,14 +410,17 @@ mod nvml {
         compute_instance_id: c_uint,
     }
 
-    /// The functions used here; the library stays loaded for the rest of the process.
-    #[derive(Clone, Copy)]
+    /// Once per process, including when many tuning runs each open a meter.
+    pub(super) static API: LazyLock<Result<Api>> = LazyLock::new(Api::load);
+
     pub(super) struct Api {
+        _library: libloading::Library,
         by_pci: unsafe extern "C" fn(*const c_char, *mut Handle) -> Ret,
         name: unsafe extern "C" fn(Handle, *mut c_char, c_uint) -> Ret,
         utilization: unsafe extern "C" fn(Handle, *mut Utilization) -> Ret,
         memory: unsafe extern "C" fn(Handle, *mut Memory) -> Ret,
         power: unsafe extern "C" fn(Handle, *mut c_uint) -> Ret,
+        energy: Option<unsafe extern "C" fn(Handle, *mut c_ulonglong) -> Ret>,
         power_limit: unsafe extern "C" fn(Handle, *mut c_uint) -> Ret,
         temperature: unsafe extern "C" fn(Handle, c_uint, *mut c_uint) -> Ret,
         clock: unsafe extern "C" fn(Handle, c_uint, *mut c_uint) -> Ret,
@@ -327,36 +429,38 @@ mod nvml {
     }
 
     impl Api {
-        pub(super) fn load() -> Result<Self> {
-            // SAFETY: loads the NVIDIA driver's management library by its fixed name. The handle is leaked: NVML
-            // keeps state for the rest of the process, so the library must stay mapped.
-            let lib: &'static libloading::Library = Box::leak(Box::new(
-                unsafe { libloading::Library::new("libnvidia-ml.so.1") }.context("loading libnvidia-ml.so.1")?,
-            ));
+        fn load() -> Result<Self> {
+            // SAFETY: loads the NVIDIA driver's management library by its fixed name. The process-wide API
+            // owns it, so it remains mapped for the lifetime of all initialized devices.
+            let lib = unsafe { libloading::Library::new("libnvidia-ml.so.1") }.context("loading libnvidia-ml.so.1")?;
             // SAFETY: the signatures of the NVML API (nvml.h, a stable C ABI; the `_v2`/`_v3` names are those nvml.h
             // maps the plain names to). The library stays loaded (above), so the functions stay valid.
             let api = unsafe {
                 let init = *lib.get::<unsafe extern "C" fn() -> Ret>(b"nvmlInit_v2\0")?;
-                let res = init();
-                anyhow::ensure!(res == SUCCESS, "nvmlInit: NVML error {res}");
-                Self {
+                let api = Self {
                     by_pci: *lib.get(b"nvmlDeviceGetHandleByPciBusId_v2\0")?,
                     name: *lib.get(b"nvmlDeviceGetName\0")?,
                     utilization: *lib.get(b"nvmlDeviceGetUtilizationRates\0")?,
                     memory: *lib.get(b"nvmlDeviceGetMemoryInfo\0")?,
                     power: *lib.get(b"nvmlDeviceGetPowerUsage\0")?,
+                    energy: lib.get(b"nvmlDeviceGetTotalEnergyConsumption\0").ok().map(|f| *f),
                     power_limit: *lib.get(b"nvmlDeviceGetEnforcedPowerLimit\0")?,
                     temperature: *lib.get(b"nvmlDeviceGetTemperature\0")?,
                     clock: *lib.get(b"nvmlDeviceGetClockInfo\0")?,
                     processes: lib.get(b"nvmlDeviceGetComputeRunningProcesses_v3\0").ok().map(|f| *f),
-                }
+                    _library: lib,
+                };
+                let res = init();
+                anyhow::ensure!(res == SUCCESS, "nvmlInit: NVML error {res}");
+                api
             };
             Ok(api)
         }
 
-        /// The GPU at PCI address `pci` (`domain:bus:device.function`).
-        pub(super) fn device(self, pci: &str) -> Result<Device> {
-            let id = CString::new(pci)?;
+        /// Match the CUDA ordinal by PCI address, including with CUDA_VISIBLE_DEVICES.
+        pub(super) fn device(&'static self, ordinal: usize) -> Result<Device> {
+            let pci = basal_gpu::pci_bus_id(ordinal)?.context("missing CUDA PCI address")?;
+            let id = CString::new(pci.as_str())?;
             let mut handle: Handle = std::ptr::null_mut();
             // SAFETY: NVML is initialised (`load`); `id` is NUL-terminated and alive during the call; `handle` is a
             // valid out-pointer.
@@ -368,18 +472,30 @@ mod nvml {
             let name = (unsafe { (self.name)(handle, buf.as_mut_ptr().cast(), 96) } == SUCCESS)
                 .then(|| CStr::from_bytes_until_nul(&buf).ok().map(|s| s.to_string_lossy().into_owned()))
                 .flatten();
-            Ok(Device { api: self, handle, name })
+            Ok(Device { api: self, handle, name, pci, energy_shared_with: None })
         }
     }
 
     /// One GPU. NVML handles stay valid while the library is initialised (never shut down here).
     pub(super) struct Device {
-        api: Api,
+        api: &'static Api,
         handle: Handle,
         name: Option<String>,
+        pub(super) pci: String,
+        pub(super) energy_shared_with: Option<usize>,
     }
 
     impl Device {
+        /// Board counter in millijoules since driver load. Optional even with a working power sensor.
+        pub(super) fn energy_mj(&self) -> Option<u64> {
+            let energy = self.api.energy?;
+            let mut mj: c_ulonglong = 0;
+            // SAFETY: the initialized, thread-safe NVML API owns this handle for the process lifetime.
+            // The lone output points to an exclusively borrowed unsigned long long for the synchronous call.
+            let result = unsafe { energy(self.handle, &mut mj) };
+            (result == SUCCESS && mj != NOT_AVAILABLE).then_some(mj)
+        }
+
         /// Read one `c_uint` query; `None` when not supported or failing.
         fn uint(&self, f: impl FnOnce(Handle, *mut c_uint) -> Ret) -> Option<u32> {
             let mut v: c_uint = 0;
@@ -387,9 +503,13 @@ mod nvml {
         }
 
         pub(super) fn sample(&self, s: &mut super::GpuSample) {
-            let api = &self.api;
+            let api = self.api;
             s.source = "nvml";
             s.name.clone_from(&self.name);
+            s.energy_shared_with = self.energy_shared_with;
+            if self.energy_shared_with.is_none() {
+                s.energy_mj = self.energy_mj();
+            }
             let mut u = Utilization::default();
             // SAFETY: `handle` is a device handle of the initialised library; the out-pointer refers to a live local
             // of the type nvml.h declares for it. The same holds for the reads below.

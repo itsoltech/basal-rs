@@ -237,6 +237,10 @@ struct Feeder {
 }
 
 impl Feeder {
+    fn paused(&self) -> bool {
+        self.service.adaptive().is_some_and(|controller| controller.paused())
+    }
+
     async fn idle(&self, duration: Duration) {
         tokio::select! { _ = self.stop.cancelled() => {}, _ = tokio::time::sleep(duration) => {} }
     }
@@ -249,6 +253,12 @@ impl Feeder {
         let mut retry_delay = Duration::from_secs(1);
         let mut reserved = None;
         while !self.stop.is_cancelled() {
+            if self.paused() {
+                // A permit acquired after NeedsHostBudget must not sit idle through a pause.
+                drop(reserved.take());
+                self.idle(Duration::from_millis(250)).await;
+                continue;
+            }
             if !self.service.processing_open() {
                 self.idle(max_poll).await;
                 continue;
@@ -402,7 +412,7 @@ impl Feeder {
         let mut ready = Vec::new();
         let key = ArtifactKey::parse(claim.input.artifact.as_str())?;
         for record in &claim.items {
-            if stop.reason().is_some() {
+            if stop.reason().is_some() || self.paused() {
                 return Ok(true);
             }
             let (Some(end), Ok(max)) = (record.offset.checked_add(record.length), usize::try_from(record.length))
@@ -483,6 +493,11 @@ impl Feeder {
         };
         while !ready.is_empty() && stop.reason().is_none() {
             let selected = scheduler::take(&mut ready, packing);
+            // Return unstarted work via process_claim's normal cost-aware release. Never park on a lease,
+            // interrupt an active GPU call or discard its reply to enforce the adaptive cooldown.
+            if self.paused() {
+                return Ok(true);
+            }
             let bytes = selected.iter().try_fold(0usize, |total, item| {
                 usize::try_from(item.record.host_bound).ok().and_then(|bytes| total.checked_add(bytes))
             });
@@ -745,6 +760,18 @@ impl Feeder {
                 Ok(report) => {
                     self.counters.commits.fetch_add(1, Ordering::Relaxed);
                     self.counters.replays.fetch_add(u64::from(report.replayed), Ordering::Relaxed);
+                    if let Some(controller) = self.service.adaptive() {
+                        // The store returns line order, which can differ from packing order. Accepted also
+                        // includes terminal errors. Count only successful outputs (at most 32 per commit).
+                        let outputs = results
+                            .iter()
+                            .filter(|r| {
+                                r.disposition == ResultDisposition::Output
+                                    && report.items.contains(&(r.line_no, store::ItemCommitOutcome::Accepted))
+                            })
+                            .count();
+                        controller.count_outputs(outputs);
+                    }
                     let mut rejected = false;
                     for (_, outcome) in report.items {
                         match outcome {

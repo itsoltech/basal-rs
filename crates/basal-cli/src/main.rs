@@ -33,10 +33,12 @@ mod gemm_share;
 mod keys;
 mod large_eval;
 mod mcp;
+mod migration;
 mod model_options;
 mod models;
 mod native_input;
 mod paths;
+mod policy;
 mod reference;
 mod serve;
 mod setup;
@@ -103,6 +105,7 @@ fn delegate_gpu_command(cmd: &Cmd) {
             | Cmd::GemmShare { .. }
             | Cmd::Bench { .. }
             | Cmd::Benchmark { .. }
+            | Cmd::Optimize { .. }
     ) {
         return;
     }
@@ -341,6 +344,19 @@ enum Cmd {
         #[command(flatten)]
         options: benchmark::Options,
     },
+    /// Measure serving configurations on this hardware and recommend one for a workload
+    Optimize {
+        #[command(flatten)]
+        m: ModelArgs,
+        #[command(flatten)]
+        g: GpuArgs,
+        #[command(flatten)]
+        options: Box<benchmark::OptimizeOptions>,
+    },
+    /// Compare answers and changes in automation before switching serving configurations
+    Migration(migration::Options),
+    /// Fit cascade thresholds under error, review and latency budgets on labeled scores
+    OptimizePolicy(policy::Options),
     /// Answer one System One request and print the response
     Decide {
         /// Use the native 3.0.6 dialect of /v1/basal
@@ -808,8 +824,18 @@ pub(crate) struct PlannedEngine {
 
 impl PlannedEngine {
     /// The scheduling policy of `basal serve` for this instance: the profile's, with the features of the plan.
-    pub fn scheduling(&self) -> models::SchedulingPolicy {
-        self.profile.scheduling.resolve(&self.plan)
+    pub fn scheduling_with_window(&self, ms: Option<u64>) -> models::SchedulingPolicy {
+        use models::{PlanFeature, SchedulingPolicy};
+        use std::time::Duration;
+        match ms {
+            None => self.profile.scheduling.resolve(&self.plan),
+            Some(0) => SchedulingPolicy::Immediate,
+            Some(ms) => SchedulingPolicy::CoalesceReturning {
+                window: Duration::from_millis(ms),
+                idle: Duration::from_millis(50),
+                requires: PlanFeature::Explicit,
+            },
+        }
     }
 }
 
@@ -1137,6 +1163,9 @@ fn run() -> Result<()> {
             }
         }
         Cmd::Benchmark { m, g, options } => benchmark::run(&m, &g, &options)?,
+        Cmd::Optimize { m, g, options } => benchmark::optimize(&m, &g, &options)?,
+        Cmd::Migration(options) => migration::run(&options)?,
+        Cmd::OptimizePolicy(options) => policy::run(&options)?,
         Cmd::Decide { m, g, request, timing, upstream } => {
             let body = read_request(&request, upstream)?;
             let mut engine = gpu_engine(&m, &g)?;
@@ -1625,7 +1654,7 @@ fn run() -> Result<()> {
                         layer_split: placement.split().cloned(),
                     };
                     let planned = planned_engine_from_manifest(manifest.clone(), thinking.clone(), &mg)?;
-                    let scheduling = planned.scheduling();
+                    let scheduling = planned.scheduling_with_window(mc.batch_window_ms);
                     let mut engine = planned.engine;
                     engine.forward_max_tokens = mc.max_batch_tokens;
                     engine.set_reread(api.reread)?;

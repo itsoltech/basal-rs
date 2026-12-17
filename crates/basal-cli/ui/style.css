@@ -282,7 +282,7 @@ summary { cursor: pointer; color: var(--muted); font-weight: 600; font-size: 12.
 .type-card-title { font-weight: 650; }
 .type-card-blurb { color: var(--muted); font-size: 12.5px; }
 
-.tablist { display: flex; gap: 2px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }
+.tablist { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }
 .tab { font: inherit; font-weight: 600; padding: 8px 14px; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--muted); cursor: pointer; margin-bottom: -1px; }
 .tab[aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); }
 .tabpanel { outline: none; }
@@ -333,7 +333,7 @@ summary { cursor: pointer; color: var(--muted); font-weight: 600; font-size: 12.
 .spark { width: 100%; height: 28px; margin-top: 6px; }
 .block { display: block; }
 .server-view .table code { white-space: nowrap; }
-.chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
+.chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr)); gap: 16px; }
 .chart { margin: 0; display: flex; flex-direction: column; gap: 6px; }
 .card .chart + .chart, .kv + .chart { margin-top: 14px; }
 .chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }

@@ -1,6 +1,7 @@
 //! Reproducible HTTP workloads; original public questions and synthetic mixed traffic stay distinct.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,13 +22,15 @@ const SEQUENTIAL_SHA256: &str = "81756119f5fe3a4e44aefa1c1cc56e5cd3153001141fb71
 const MIXED: &str = include_str!("../../benchmark-data/v3/mixed.jsonl");
 const MIXED_SHA256: &str = "bbc5137d3a667dbd45ca7c3a63bfe98fd25e444d41e20d8fe3b1c20401ee7f37";
 
+#[derive(Clone)]
 pub(super) struct RawRequest {
     id: String,
-    class: String,
-    auto_class: bool,
-    body: Value,
+    class: Option<String>,
+    // Replay trials share the parsed input. Only the row being prepared needs a mutable model field.
+    body: Arc<Value>,
 }
 
+#[derive(Clone)]
 pub(super) struct RawWorkload {
     pub source: Value,
     pub sequential: Vec<RawRequest>,
@@ -45,6 +48,13 @@ pub(super) struct Request {
 
 pub(super) type Workload = Vec<Arc<Request>>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Sequential,
+    Mixed,
+    Optimize,
+}
+
 fn records(s: &str) -> Result<Vec<Value>> {
     s.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).context("request JSONL")).collect()
 }
@@ -57,37 +67,72 @@ fn size_class(bytes: usize) -> &'static str {
     }
 }
 
-fn replay(records: Vec<Value>) -> Result<Vec<RawRequest>> {
-    records
-        .into_iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let body = r.get("request").context("each line needs request")?.clone();
-            ensure!(body.is_object(), "request {i}: request must be an object");
-            let class = r["class"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| size_class(body.to_string().len()).to_string());
-            Ok(RawRequest {
-                id: r["id"].as_str().map(str::to_owned).unwrap_or_else(|| format!("request-{i}")),
-                class,
-                auto_class: r["class"].as_str().is_none(),
-                body,
-            })
-        })
-        .collect()
+fn replay_row(mut row: Value, index: usize, tuning: bool) -> Result<RawRequest> {
+    let (body, class) = if let Some(request) = row.get_mut("request") {
+        (request.take(), row["class"].as_str().map(str::to_owned))
+    } else {
+        ensure!(tuning, "each line needs request");
+        (row.take(), None)
+    };
+    let id = if tuning {
+        // IDs can contain customer data. All diagnostics of optimize use the physical line number instead.
+        ensure!(
+            body["questions"].as_object().is_some_and(|questions| !questions.is_empty()),
+            "--workload: wiersz {index}, HTTP 422, wymagany niepusty obiekt questions"
+        );
+        ensure!(body.get("assets").is_none(), "--workload: wiersz {index}, nieobsługiwane assets");
+        format!("wiersz {index}")
+    } else {
+        ensure!(body.is_object(), "request {index}: request must be an object");
+        row["id"].as_str().map(str::to_owned).unwrap_or_else(|| format!("request-{index}"))
+    };
+    Ok(RawRequest { id, class, body: Arc::new(body) })
+}
+
+pub(super) fn load_replay(path: &Path, tuning: bool) -> Result<RawWorkload> {
+    const MAX_BYTES: u64 = 64 << 20;
+    let data = if tuning {
+        // Bound the read itself, including streams and files that grow after open.
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .with_context(|| format!("otwieranie {}", path.display()))?
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .context("odczyt --workload")?;
+        ensure!(bytes.len() as u64 <= MAX_BYTES, "--workload: limit 64 MiB");
+        bytes
+    } else {
+        std::fs::read(path).with_context(|| format!("reading {}", path.display()))?
+    };
+    let option = if tuning { "--workload" } else { "--requests" };
+    let mut mixed = Vec::new();
+    for (i, line) in std::str::from_utf8(&data)?.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let number = i + 1;
+        ensure!(mixed.len() < 100_000, "{option} needs 1..100000 requests");
+        let row = serde_json::from_str(line).map_err(|e| {
+            if tuning {
+                anyhow::anyhow!("{option}: JSONL, wiersz {number}, kolumna {}", e.column())
+            } else {
+                anyhow::Error::new(e).context("request JSONL")
+            }
+        })?;
+        let index = if tuning { number } else { mixed.len() };
+        mixed.push(replay_row(row, index, tuning)?);
+    }
+    ensure!(!mixed.is_empty(), "{option} needs 1..100000 requests");
+    Ok(RawWorkload {
+        source: json!({"kind": "request_replay", "sha256": format!("{:x}", Sha256::digest(&data)), "requests": mixed.len()}),
+        sequential: if tuning { Vec::new() } else { mixed.clone() },
+        mixed,
+    })
 }
 
 pub(super) fn load(requests: Option<&Path>) -> Result<RawWorkload> {
     if let Some(path) = requests {
-        let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let records = records(std::str::from_utf8(&data)?)?;
-        ensure!(!records.is_empty() && records.len() <= 100_000, "--requests needs 1..100000 requests");
-        return Ok(RawWorkload {
-            source: json!({"kind": "request_replay", "sha256": format!("{:x}", Sha256::digest(&data)), "requests": records.len()}),
-            sequential: replay(records.clone())?,
-            mixed: replay(records)?,
-        });
+        return load_replay(path, false);
     }
     let hash = format!("{:x}", Sha256::digest(MANIFEST));
     ensure!(hash == MANIFEST_SHA256, "embedded benchmark manifest SHA-256 {hash}; expected {MANIFEST_SHA256}");
@@ -127,75 +172,88 @@ fn embedded(manifest: &Value, name: &str, data: &str, sha256: &str) -> Result<Ve
             && expected["classes"] == json!(classes),
         "embedded {name}: requests, IDs, questions or classes differ from the manifest"
     );
-    replay(records)
+    records.into_iter().enumerate().map(|(i, row)| replay_row(row, i, false)).collect()
 }
 
-pub(super) fn prepare<B: Backend>(
-    raw: Vec<RawRequest>,
-    engine: &Engine<B>,
-    shuffle: bool,
-) -> Result<(Workload, Value)> {
+pub(super) fn prepare<B: Backend>(raw: Vec<RawRequest>, engine: &Engine<B>, mode: Mode) -> Result<(Workload, Value)> {
     // Repeated synthetic requests share their encoded payload and token metadata.
     let mut pool: BTreeMap<[u8; 32], Arc<Request>> = BTreeMap::new();
     let mut out = Vec::with_capacity(raw.len());
     let mut skipped = Vec::new();
-    for mut r in raw {
-        r.body["model"] = json!(engine.manifest.name);
-        let body = serde_json::to_vec(&r.body)?;
-        if r.auto_class {
-            r.class = size_class(body.len()).to_string();
-        }
+    for r in raw {
+        let mut request_body = Arc::unwrap_or_clone(r.body);
+        request_body["model"] = json!(engine.manifest.name);
+        let body = serde_json::to_vec(&request_body)?;
+        let class = r.class.unwrap_or_else(|| size_class(body.len()).to_owned());
         let key: [u8; 32] = Sha256::digest(&body).into();
         let request = if let Some(p) = pool.get(&key) {
             ensure!(p.body.as_ref() == &body, "request digest collision");
             Arc::new(Request {
                 id: r.id,
-                class: r.class,
+                class,
                 body: p.body.clone(),
                 key: p.key,
                 questions: p.questions,
                 input_tokens: p.input_tokens,
             })
         } else {
-            let plan = match engine.plan_request(&r.body) {
+            let plan = match engine.plan_request(&request_body) {
                 Ok(plan) => plan,
+                // DecideError's Display includes FieldError.input, IDs and user-supplied values.
+                Err(error) if mode == Mode::Optimize => {
+                    let category = match error {
+                        DecideError::Validation(_) => "HTTP 422, validation",
+                        DecideError::Usage(_) => "HTTP 400, usage",
+                        DecideError::Unsupported(errors)
+                            if errors.iter().any(|e| e.kind == "context_length_exceeded") =>
+                        {
+                            "HTTP 422, context_length_exceeded"
+                        }
+                        DecideError::Unsupported(_) => "HTTP 422, unsupported",
+                        DecideError::Internal(_) => "HTTP 500, internal",
+                    };
+                    anyhow::bail!("optimize: {}, {category}", r.id);
+                }
                 Err(DecideError::Unsupported(errors))
                     if !errors.is_empty() && errors.iter().all(|e| e.kind == "context_length_exceeded") =>
                 {
                     // Keep the whole request intact: removing individual questions would change the workload.
-                    skipped.push(json!({"id": r.id, "class": r.class, "detail": errors}));
+                    skipped.push(json!({"id": r.id, "class": class, "detail": errors}));
                     continue;
                 }
                 Err(error) => return Err(error).with_context(|| format!("planning benchmark request {}", r.id)),
             };
             let input_tokens = plan.prepared.iter().flat_map(|p| &p.orders).map(|o| o.input_ids.len()).sum();
-            let questions = r.body["questions"].as_object().context("questions object")?.len();
-            let p = Arc::new(Request { id: r.id, class: r.class, body: Arc::new(body), key, questions, input_tokens });
+            let questions = request_body["questions"].as_object().context("questions object")?.len();
+            let p = Arc::new(Request { id: r.id, class, body: Arc::new(body), key, questions, input_tokens });
             pool.insert(key, p.clone());
             p
         };
         out.push(request);
     }
-    if shuffle {
+    if mode == Mode::Mixed {
         out.sort_by_cached_key(|r| Sha256::digest(format!("mixed-v1/7/{}", r.id)).to_vec());
     }
-    let description = description(&out, &skipped);
+    let description = description(&out, &skipped, pool.len(), mode);
     Ok((out, description))
 }
 
-fn description(requests: &Workload, skipped: &[Value]) -> Value {
-    let mut classes: BTreeMap<&str, usize> = BTreeMap::new();
-    for r in requests {
-        *classes.entry(&r.class).or_default() += 1;
-    }
+fn description(requests: &Workload, skipped: &[Value], unique: usize, mode: Mode) -> Value {
     let mut hash = Sha256::new();
-    let unique = requests.iter().map(|r| r.key).collect::<std::collections::BTreeSet<_>>().len();
     for r in requests {
         hash.update(r.key);
     }
-    json!({"source_requests": requests.len() + skipped.len(), "requests": requests.len(),
-        "skipped_requests": skipped.len(), "skipped": skipped,
-        "unique_payloads": unique, "classes": classes, "ordered_payloads_sha256": format!("{:x}", hash.finalize()),
+    let mut result = json!({"source_requests": requests.len() + skipped.len(), "requests": requests.len(),
+        "skipped_requests": skipped.len(), "unique_payloads": unique, "ordered_payloads_sha256": format!("{:x}", hash.finalize()),
         "payload_bytes": super::latency(&requests.iter().map(|r| r.body.len() as f64).collect::<Vec<_>>()),
-        "input_tokens_both_orders": super::latency(&requests.iter().map(|r| r.input_tokens as f64).collect::<Vec<_>>())})
+        "input_tokens_both_orders": super::latency(&requests.iter().map(|r| r.input_tokens as f64).collect::<Vec<_>>())});
+    if mode != Mode::Optimize {
+        let mut classes: BTreeMap<&str, usize> = BTreeMap::new();
+        for r in requests {
+            *classes.entry(&r.class).or_default() += 1;
+        }
+        result["skipped"] = json!(skipped);
+        result["classes"] = json!(classes);
+    }
+    result
 }

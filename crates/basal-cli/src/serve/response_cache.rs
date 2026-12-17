@@ -105,6 +105,7 @@ struct Cached {
     body: Bytes,
     lines: Arc<[Bytes]>,
     model: Option<Arc<str>>,
+    decisions: Option<super::stats::DecisionCount>,
     limits: BodyLimits,
 }
 
@@ -178,14 +179,21 @@ impl ResponseCache {
         None
     }
 
-    async fn put(&self, key: Key, body: Bytes, mut pending: Pending, model: Option<Arc<str>>) {
+    async fn put(
+        &self,
+        key: Key,
+        body: Bytes,
+        mut pending: Pending,
+        model: Option<Arc<str>>,
+        decisions: Option<super::stats::DecisionCount>,
+    ) {
         let Some(limits) = pending.limits else { return };
         let payload = body.len() + model.as_deref().map_or(0, str::len);
         if payload > pending.remaining {
             return;
         }
         let size = self.max_bytes - pending.remaining + payload;
-        let response = Cached { body, lines: std::mem::take(&mut pending.lines).into(), model, limits };
+        let response = Cached { body, lines: std::mem::take(&mut pending.lines).into(), model, limits, decisions };
         // A single large response may displace many small entries. Yield between short critical sections.
         loop {
             {
@@ -244,6 +252,11 @@ fn prefix(parts: &Parts) -> Option<Sha256> {
     hash.update(b"\0");
     hash.update(parts.uri.path());
     hash.update(b"\0");
+    // A cached decision log also carries replay eligibility. Never share that
+    // record between an original native call and a replay of the same body.
+    if parts.uri.path() == "/v1/basal" {
+        hash.update([u8::from(parts.headers.contains_key("x-basal-replay"))]);
+    }
     // These headers can change validation or interpretation of identical body bytes on TypeSafe routes.
     for name in ["content-encoding", "typesafe-danger-zone-images"] {
         let values = parts.headers.get_all(name);
@@ -371,8 +384,12 @@ pub(super) async fn serve(State(app): State<Arc<App>>, request: Request, next: N
                 }
             }
         }
-        return ([(header::CONTENT_TYPE.as_str(), "application/json"), ("x-basal-cache", "hit")], hit.body)
-            .into_response();
+        let mut response =
+            ([(header::CONTENT_TYPE.as_str(), "application/json"), ("x-basal-cache", "hit")], hit.body).into_response();
+        if let Some(count) = hit.decisions {
+            response.extensions_mut().insert(count);
+        }
+        return response;
     }
     let request = Request::from_parts(parts, raw.into());
     let pending = Pending {
@@ -403,6 +420,7 @@ pub(super) async fn serve(State(app): State<Arc<App>>, request: Request, next: N
     let Ok(bytes) = to_bytes(body, usize::MAX).await else { return internal() };
     let body = Bytes::from(Vec::from(bytes).into_boxed_slice());
     let model = label.and_then(|m| m.0.get().map(|s| Arc::from(s.as_str())));
-    cache.put(key, body.clone(), pending, model).await;
+    let decisions = parts.extensions.get::<super::stats::DecisionCount>().copied();
+    cache.put(key, body.clone(), pending, model, decisions).await;
     Response::from_parts(parts, body.into())
 }

@@ -27,7 +27,7 @@ database:
 
 auth:
   enabled: true                      # domyślnie false
-  protect_metrics: false             # true: GET /metrics wymaga zakresu metrics
+  protect_metrics: false             # true: /metrics i /metrics/batches wymagają zakresu metrics
 ```
 
 `basal serve --auth` włącza klucze tak samo jak `auth.enabled: true`.
@@ -127,7 +127,7 @@ rozpoznać wyciek. Serwer porównuje SHA-256 całego tokenu w stałym czasie.
 | `inference` | `/v1/basal`, `/v1/systemone`, `/v1/decisions`, `/v1/models` |
 | `batches` | `/v1/files…`, `/v1/batches…` |
 | `mcp` | `/mcp`; narzędzia MCP wykonują inferencję, więc ten zakres też do niej uprawnia |
-| `metrics` | `/metrics`, tylko z `auth.protect_metrics: true` |
+| `metrics` | `/metrics` oraz [`/metrics/batches`](ADAPTIVE_BATCH.md#ochrona-metryk) dla aktywnego regulatora, przy `auth.protect_metrics: true` |
 
 Domyślne zakresy nowego klucza to `inference,batches`. Inne ścieżki wymagają
 dowolnego ważnego klucza, więc bez klucza nie da się sprawdzić, które trasy istnieją.

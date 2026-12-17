@@ -9,7 +9,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{rejection::BytesRejection, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json};
+use axum::Extension;
 use basal_core::prompt::{lang_of, Lang, PromptFormat};
 use basal_core::request::Dialect;
 use futures_util::stream;
@@ -147,6 +147,10 @@ impl Options {
 }
 
 impl Chat {
+    pub(super) fn uses_local_model(&self) -> bool {
+        matches!(&self.0, Mode::Classify(_))
+    }
+
     pub(super) fn status(&self) -> Option<Value> {
         let Mode::Sidecar(chat) = &self.0 else { return None };
         Some(json!({"model":chat.name, "ready":chat.ready(), "requests":chat.limit - chat.slots.available_permits(),
@@ -200,7 +204,7 @@ pub(super) async fn completions(
     let model = app.default_model.clone();
     match dispatch(app, pick.request, Dialect::Upstream, arrived, label.map(|Extension(l)| l), large).await {
         Ok((result, timing)) => match completion(result, pick.options, pick.logprobs, &model) {
-            Some(reply) => (super::timing_headers(timing), Json(reply)).into_response(),
+            Some(reply) => (super::timing_headers(timing), super::stats::counted_json(reply)).into_response(),
             None => openai::Error::internal("invalid choice answer").into_response(),
         },
         Err(DispatchError::Api(e)) => {
