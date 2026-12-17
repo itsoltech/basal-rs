@@ -481,6 +481,11 @@ impl DecisionLog {
                 fields = json!({"request_sha256":content,"request_key":key,"id":own,"group":body_id(&body["group"]),
                     "reviewed":null});
                 if let Some(request) = request {
+                    // Only direct, non-replay HTTP requests can be sent to a migration candidate.
+                    // Other handlers also log transformed bodies that look like /v1/basal.
+                    if since.is_some() {
+                        fields["url"] = "/v1/basal".into();
+                    }
                     fields["request"] = request;
                 }
                 if let Some(s) = &sample {

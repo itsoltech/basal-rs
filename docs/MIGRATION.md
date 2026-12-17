@@ -151,6 +151,13 @@ Druga flaga zapisuje jawny stan i pytania dla całego ruchu. Przed włączeniem
 ustal zasady dostępu i retencji. Do odtworzenia wybierz wyłącznie żądania
 `/v1/basal` z danymi, które wolno przekazać wskazanemu serwerowi.
 
+Wymagane jest pole `"url":"/v1/basal"` w wierszu obok `request`. Serwer
+dodaje je do zapisanej treści bezpośrednich wywołań tej trasy. Wpisy bez
+potwierdzonej trasy, w tym starsze logi, są pomijane jako `not_replayable`.
+Nie dopisuj trasy zbiorczo. Log może obejmować przetworzone dane czatu,
+rankingu lub innych interfejsów. Porównanie dwóch plików bez wysyłania
+żądań nadal działa bez tego pola.
+
 ```sh
 basal migration --baseline wejscie.jsonl --candidate-url http://127.0.0.1:8001 \
   --timeout 30 --threshold 0.90 --out odtworzenie.json

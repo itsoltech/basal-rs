@@ -63,7 +63,7 @@ impl Candidate {
 
     pub fn replay(&self, row: &mut Value, options: &Options, deadline: Option<Instant>) -> Reply {
         let request = &row["request"];
-        if !super::replayable(request) || row.get("url").is_some_and(|url| url != "/v1/basal") {
+        if row["url"] != "/v1/basal" || !super::replayable(request) {
             return Err(Issue::NotReplayable);
         }
         if let Some(model) = &options.candidate_model {

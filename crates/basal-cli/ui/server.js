@@ -410,9 +410,12 @@ function migration() {
     try {
       const text = await selected.text();
       if (file.files[0] !== selected) return;
-      const report = JSON.parse(text, (_, value, context) =>
-        Number.isInteger(value) && !Number.isSafeInteger(value)
-          ? context?.source ?? 'See original number in file' : value);
+      const report = JSON.parse(text, (_, value, context) => {
+        if (!Number.isInteger(value) || Number.isSafeInteger(value)) return value;
+        // Never show distinct large numeric IDs or choices rounded to the same value.
+        if (!context?.source || !JSON.rawJSON) throw new Error();
+        return JSON.rawJSON(context.source);
+      });
       if (report.version !== 1 || !Array.isArray(report.review) || !finite(report.threshold)
           || ![report.compared, report.changed, report.manual_to_auto, report.auto_to_manual].every(Number.isSafeInteger)) {
         throw new Error();
@@ -449,7 +452,8 @@ function migrationReport(r) {
     { label: 'Baseline', class: 'num', render: ([, format]) => format(r.baseline) },
     { label: 'Candidate', class: 'num', render: ([, format]) => format(r.candidate) },
   ], items));
-  const answer = (s) => s?.status ? `${s.status} ${s.http_status ?? ''}` : s ? h('span', null, s.answer == null ? '—' : JSON.stringify(s.answer),
+  const jsonValue = (value) => value === undefined ? '—' : JSON.stringify(value);
+  const answer = (s) => s?.status ? `${s.status} ${s.http_status ?? ''}` : s ? h('span', null, jsonValue(s.answer),
     h('span', { class: 'block muted small' }, fmtPct(s.confidence, 4), ' · ',
       s.automated === true ? 'automatic' : s.automated === false ? 'manual' : 'unknown')) : '—';
   const rows = h('div');
@@ -464,7 +468,7 @@ function migrationReport(r) {
     next.disabled = end === r.review.length;
     page.textContent = r.review.length ? `${start + 1}–${end} of ${fmtNum(r.review.length)}` : '';
     rows.replaceChildren(table([
-      { label: 'ID', render: (item) => String(item?.id ?? '—') },
+      { label: 'ID', render: (item) => jsonValue(item?.id) },
       { label: 'Question', render: (item) => String(item?.question ?? '—') },
       { label: 'Baseline', render: (item) => answer(item?.baseline) },
       { label: 'Candidate', render: (item) => answer(item?.candidate) },

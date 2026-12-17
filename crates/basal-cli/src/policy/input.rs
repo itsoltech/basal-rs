@@ -71,7 +71,8 @@ struct Reader {
 
 impl Reader {
     fn push(&mut self, line: &[u8], models: &[Model]) -> Result<()> {
-        basal_core::manifest::validate_unique_keys(line)?;
+        // Duplicate-key errors from the validator include the original field name.
+        ensure!(basal_core::manifest::validate_unique_keys(line).is_ok(), "błędny JSON lub duplikat pola");
         let value: Value = serde_json::from_slice(line)?;
         let fields = value.as_object().context("oczekiwano obiektu JSON")?;
         ensure!(fields.len() == 4 + models.len(), "oczekiwano tylko id, group, split, gold oraz pól z --model");
