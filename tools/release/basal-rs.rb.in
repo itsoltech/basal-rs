@@ -17,7 +17,7 @@ class BasalRs < Formula
 
   def caveats
     <<~EOS
-      Check the machine and start the server (basal-1.5-4.5B is downloaded at the first start):
+      Check the machine and start the server (basal-2.0-4.5B is downloaded at the first start):
         basal doctor
         basal serve                  # or: basal serve --model mini|4.5B|max|owner/name@revision
       As a background service:
