@@ -9,8 +9,13 @@ with an explicit two-way mask. Use --mode fast or fast-nocompile on CUDA for
 the upstream LlamaGraph forward and Cortex Compact (BF16 text only).
 Max Compact and Expert Compact require 3.0.6. Ultra Compact also runs on 3.0.5.
 Use --orders 1 for the shipped Compact calibration and BASAL_DEVICE=cuda:N to
-select a GPU. For Compact on 3.0.6, orders[].varloop records the selected pass,
-exit mode and padded batch shape alongside each order's logits.
+select a GPU. For adaptive Compact readouts on 3.0.6, orders[].varloop records
+the selected pass, exit mode and padded batch shape alongside each order's logits.
+
+For Cortex, omitted --varloop-* options keep the upstream checkpoint defaults.
+At one pass, early exit and LoopCD have no effect. The manifest records the
+resolved settings and upstream calibration warnings. A calibration without a
+recorded VarLoop operating point cannot establish a match for these settings.
 The captured logits require host copies, so these runs cannot measure latency.
 """
 import argparse
@@ -33,7 +38,8 @@ from basal import server
 from basal.engine import EagerBackend, is_u1a16_compact, two_way_rows
 from basal.prompt import RequestError, lang_of, model_two_way
 from basal.request import text_of
-from basal.varloop import VarLoopForward
+from basal.varloop import VarLoopForward, needs_deep
+from basal.v6v7_ext import V6_CTRL_FILE, V7_CTRL_FILE, has_v6v7_controller
 from export_reference import bench_items, sha256, softmax, system_one_cases, versions
 from export_reference_v2 import pack_meta
 
@@ -128,10 +134,11 @@ def load_edge_cache(model_dir, name, layers):
 class StreamedVarLoop(VarLoopForward):
     """The eager forward calls _run_layer directly, bypassing decoder module hooks."""
 
-    def __init__(self, model, model_dir, name):
+    def __init__(self, model, model_dir, name, **kwargs):
         from basal.llama_graph import bidir_layers_of
 
-        super().__init__(model, model_dir, two_way=model_two_way(model_dir), bidir_layers=bidir_layers_of(model_dir))
+        super().__init__(model, model_dir, two_way=model_two_way(model_dir),
+                         bidir_layers=bidir_layers_of(model_dir), **kwargs)
         # state_dict retains the BF16 CPU storage. The module keeps only
         # shapes between calls. This also covers MoE parameters and layer_scalar.
         self.host = [layer.state_dict() for layer in self.layers]
@@ -204,7 +211,11 @@ class StreamedCortexBackend(EagerBackend):
         self.head = self.model.get_output_embeddings()
         self.head.weight = lm.embed_tokens.weight
         name = json.loads((model_dir / "basal.json").read_text())["name"]
-        self.varloop = StreamedVarLoop(self.model, model_dir, name)
+        # Match EagerBackend before Server checks the resolved point against calibration.
+        self.varloop = StreamedVarLoop(self.model, model_dir, name,
+                                      num_passes=kwargs.get("varloop_passes"),
+                                      exit_tau=kwargs.get("varloop_exit_tau"),
+                                      contrast_omega=kwargs.get("varloop_contrast_omega"))
         if self.varloop.u1:
             self.resolved_quant = f"u1a16:{self.varloop.u1['spec']}"
 
@@ -278,16 +289,33 @@ def capture_logits(backend):
         # also supplies the column selection for each prompt, including padding.
         rows = readout.rows
         selection = None
+        graph = getattr(backend, "varloop_graph", None)
+        lens = (graph is not None and graph.num_passes > 1 and graph.exit_tau is not None
+                and getattr(graph, "core_gate", None) is None)
+        first = None
 
         def select(lids):
-            nonlocal selection
+            nonlocal selection, first
             weights, cols, pad = rows(lids)
-            selection = lids, cols
+            selection = lids, cols, pad
+            first = None
             return weights, cols, pad
 
         def capture(h, weights):
+            nonlocal first
             z = logits(h, weights)
-            lids, cols = selection
+            lids, cols, pad = selection
+            # Coda Lens reuses the full code matrix for just the rows that need a
+            # deeper pass. Reproduce the upstream row selection before gathering.
+            if lens and first is None:
+                first = z
+            elif lens and len(z) != len(lids):
+                confidence = readout.probs_of(first, cols, pad).max(dim=-1).values
+                idx = needs_deep(confidence, graph.exit_tau).nonzero(as_tuple=True)[0]
+                lids = [lids[i] for i in idx.tolist()]
+                cols = cols[idx]
+            if len(z) != len(lids):
+                raise RuntimeError("unexpected upstream readout row count")
             for codes, row in zip(lids, z.gather(1, cols).tolist(), strict=True):
                 codes.logits = row[:len(codes)]
             return z
@@ -444,6 +472,21 @@ def build_server(args):
             raise SystemExit("Cortex Compact reference requires --mode fast or fast-nocompile on CUDA with BF16")
     argv = ["--model", str(md), "--name", name, "--mode", args.mode, "--device", args.device,
             "--dtype", args.dtype, "--orders", args.orders, "--stall-s", "off"]
+    # Let the upstream server parser validate tau and omega. Both zero and "off"
+    # are explicit overrides, distinct from an omitted option.
+    varloop = []
+    for flag in ("varloop-passes", "varloop-exit-tau", "varloop-contrast-omega"):
+        value = getattr(args, flag.replace("-", "_"), None)
+        if value is not None:
+            varloop.append(f"--{flag}={value}")
+    controller = has_v6v7_controller(md)
+    if controller and args.mode == "eager":
+        raise SystemExit("V6/V7 controllers require an upstream CUDA graph mode")
+    if controller or varloop or args.cortex_stream_fp32:
+        if (model_type not in ("gemma4_text", "gemma4_unified_text") or not (md / "varloop.json").is_file()
+                or not name.startswith("basal-cortex-1.0-") or meta.get("option_isolation") or args.media):
+            raise SystemExit("VarLoop requires Cortex 1.0 Gemma 4 text inputs without media")
+        argv += varloop
     if args.media:
         argv += ["--media", "on"]
     if args.mode != "eager":
@@ -456,9 +499,6 @@ def build_server(args):
     if edge and not args.cortex_stream_fp32:
         raise SystemExit("upstream eager ignores the Edge U1 cache; use --cortex-stream-fp32 or a CUDA graph mode")
     if args.cortex_stream_fp32:
-        if (model_type not in ("gemma4_text", "gemma4_unified_text") or not (md / "varloop.json").is_file()
-                or not name.startswith("basal-cortex-1.0-") or meta.get("option_isolation")):
-            raise SystemExit("--cortex-stream-fp32 requires a Cortex 1.0 Gemma 4 text checkpoint")
         # An explicit file makes upstream retain temperatures but reject
         # thresholds certified only for the FP8 engine.
         if edge:
@@ -491,6 +531,9 @@ def main():
     ap.add_argument("--dtype", choices=["float32", "bfloat16"])
     ap.add_argument("--cortex-stream-fp32", action="store_true",
                     help="eager Cortex FP32 on CPU or CUDA, one layer at a time; decode the shipped Edge U1 cache")
+    ap.add_argument("--varloop-passes", type=int, choices=range(1, 5), help="Cortex Core passes")
+    ap.add_argument("--varloop-exit-tau", metavar="TAU", help="Cortex early exit threshold in [0, 1] or off")
+    ap.add_argument("--varloop-contrast-omega", metavar="OMEGA", help="finite nonnegative Cortex LoopCD strength")
     ap.add_argument("--orders", choices=["1", "2"], default="1")
     ap.add_argument("--media", action="store_true", help="enable upstream eager Omni media requests")
     ap.add_argument("--questions", type=Path)
@@ -556,7 +599,7 @@ def main():
                     files={p.name: sha256(p) for p in a.model.iterdir() if p.name in (
                         "config.json", "basal.json", "varloop.json", "tokenizer.json", "tokenizer_config.json",
                         "chat_template.jinja", "processor_config.json", "u1a16_gauge_meta.json",
-                        "core_gate_head.json", "pass2_lora.json") or p == srv.cal_file})
+                        "core_gate_head.json", "pass2_lora.json", V6_CTRL_FILE, V7_CTRL_FILE) or p == srv.cal_file})
     (a.out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
 
 

@@ -8,7 +8,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{Map, Value};
 
 use crate::calibration::{
-    CalibrationProvenance, CalibrationSource, CompactArithmetic, Limits, ServedIdentity, VarLoopPoint,
+    CalibrationProvenance, CalibrationSource, CompactArithmetic, Limits, ServedIdentity, VarLoopPoint, VarLoopSettings,
 };
 use crate::prompt::{ChatStyle, Lang, OptionOrders, PromptFormat, PromptLayout, CHAT_TEMPLATE, LETTERS, PREFILL};
 use crate::request::QType;
@@ -119,7 +119,7 @@ pub struct ModelManifest {
     pub prompt_format: PromptFormat,
     pub layout: PromptLayout,
     pub calibration_provenance: CalibrationProvenance,
-    pub varloop: Option<VarLoopPoint>,
+    varloop: Option<VarLoopPoint>,
     /// Max and Expert Compact use fused BF16 even when no override is set.
     pub(crate) fused_u1_default: bool,
     /// Identity of the resolved numerical plan, set by the application when loading a backend.
@@ -162,6 +162,14 @@ pub struct ModelLoadOptions<'a> {
 pub(crate) fn read_json(path: &Path) -> Result<Value> {
     let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// VarLoop settings are shared between the execution path and calibration.
+pub(crate) fn read_varloop_json(path: &Path) -> Result<Value> {
+    let len = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?.len();
+    ensure!(len <= 1 << 20, "{} exceeds 1 MiB", path.display());
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    read_distinct(&bytes).with_context(|| format!("parsing {}", path.display()))
 }
 
 /// serde_json::Value overwrites repeated object keys. Check them before interpreting calibration and rules
@@ -308,7 +316,13 @@ impl ModelManifest {
     }
 
     pub fn load_with_options(dir: &Path, options: ModelLoadOptions<'_>) -> Result<Self> {
-        Self::load_readout(dir, options, false)
+        Self::load_with_varloop(dir, options, VarLoopSettings::default())
+    }
+
+    /// Resolve Cortex execution settings and calibration together. Pass the resulting
+    /// [operating point](Self::varloop) to the backend loading the same checkpoint.
+    pub fn load_with_varloop(dir: &Path, options: ModelLoadOptions<'_>, settings: VarLoopSettings) -> Result<Self> {
+        Self::load_readout(dir, options, false, settings)
     }
 
     /// The separately pinned thinking checkpoint uses a dedicated calibration and canonical order-one readout.
@@ -327,10 +341,15 @@ impl ModelManifest {
             calibration,
             ..Default::default()
         };
-        Self::load_readout(dir, options, true)
+        Self::load_readout(dir, options, true, VarLoopSettings::default())
     }
 
-    fn load_readout(dir: &Path, options: ModelLoadOptions<'_>, thinking: bool) -> Result<Self> {
+    fn load_readout(
+        dir: &Path,
+        options: ModelLoadOptions<'_>,
+        thinking: bool,
+        settings: VarLoopSettings,
+    ) -> Result<Self> {
         let cfg = read_json(&dir.join("config.json"))?;
         let config = crate::architecture::Architecture::parse(&cfg)?;
         let mut chat_style = match &config {
@@ -454,10 +473,16 @@ impl ModelManifest {
         }
         let name = basal.get("name").and_then(Value::as_str).context("basal.json: name")?;
         let cortex = name.starts_with("basal-cortex-");
+        ensure!(settings == VarLoopSettings::default() || cortex, "VarLoop options require a Cortex checkpoint");
         if cortex {
             ensure!(
                 two_way.is_some() && dir.join("varloop.json").is_file(),
                 "Cortex requires two_way and varloop.json"
+            );
+        } else {
+            ensure!(
+                crate::calibration::VarLoopController::detect(dir)?.is_none(),
+                "VarLoop controllers require a Cortex checkpoint"
             );
         }
         let required = cortex && (name.ends_with("-edge") || name.ends_with("-compact"));
@@ -486,17 +511,21 @@ impl ModelManifest {
         } else {
             let model = options.served_identity.map_or(name, |identity| identity.model);
             let llama_graph = two_way.is_some() && chat_style == ChatStyle::Llama;
-            let u1_host_mlp_layers: &[usize] = match (&gauge, &config) {
+            let moe = matches!(&config, crate::architecture::Architecture::Gemma4(cfg) if cfg.moe.is_some());
+            let u1_host_mlp_layers: &[usize] = match &gauge {
                 // MoE offloads the experts only. Its shared U1 MLP stays on CUDA.
-                (Some(gauge), crate::architecture::Architecture::Gemma4(cfg))
-                    if options.gemma_host_layers > 0 && cfg.moe.is_none() =>
-                {
+                Some(gauge) if options.gemma_host_layers > 0 && !moe => {
                     let layers = gauge.u1_layers();
                     &layers[..layers.partition_point(|&i| i < options.gemma_host_layers)]
                 }
                 _ => &[],
             };
-            crate::calibration::Profile::new(dir, model, llama_graph, options, gauge.as_ref(), u1_host_mlp_layers)?
+            let point = if dir.join("varloop.json").try_exists()? {
+                Some(settings.resolve(dir, gauge.as_ref(), moe)?)
+            } else {
+                None
+            };
+            crate::calibration::Profile::new(model, llama_graph, options, gauge.as_ref(), u1_host_mlp_layers, point)
         };
         let (mut calibration, calibration_provenance, mut calibration_unvalidated) =
             crate::calibration::load(dir, options, layout, orders, &profile)?;
@@ -578,6 +607,23 @@ impl ModelManifest {
             pending_compact,
             calibration_prompt,
         })
+    }
+
+    /// The operating point used to validate calibration. Reload the manifest to change it.
+    pub fn varloop(&self) -> Option<&VarLoopPoint> {
+        self.varloop.as_ref()
+    }
+
+    /// The same fields bind decision rules and describe the model in `/v1/models`.
+    pub fn varloop_signature(&self) -> [(&'static str, Value); 4] {
+        let point = self.varloop();
+        let omega = point.map(|p| p.contrast_omega).filter(|&w| w > 0.0);
+        [
+            ("varloop_passes", point.map(|p| p.passes).into()),
+            ("varloop_exit_tau", point.and_then(|p| p.exit_tau).into()),
+            ("varloop_contrast_omega", omega.into()),
+            ("varloop_options", point.map(|p| p.options.clone()).unwrap_or_default()),
+        ]
     }
 
     fn matches_projections(&self, execution: &Value) -> bool {

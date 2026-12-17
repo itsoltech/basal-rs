@@ -552,7 +552,7 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
     // the backend of `basal serve`: this build's, or the CUDA build of the Linux package
     let cuda = cfg!(feature = "cuda") || crate::paths::cuda_binary().is_some();
     for m in &c.models {
-        let snapshot = match (&m.path, &m.repo) {
+        let mut snapshot = match (&m.path, &m.repo) {
             (None, Some(repo)) => config::cached_snapshot(repo, m.revision.as_deref()),
             _ => None,
         };
@@ -618,29 +618,39 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
         let mut bytes = 0u64;
         // q8_0 / q4_k: the weight estimate needs the model's config.json (local or cached)
         let mut model_dir = None;
-        let mut snapshot = snapshot.filter(|dir| config::has_model_files(dir));
-        if let (Some(entry), Some(dir)) = (packed, m.path.as_deref().or(snapshot.as_deref())) {
-            match missing_cortex_file(dir, entry) {
-                Ok(None) => {}
-                Ok(Some(_)) if m.path.is_none() => snapshot = None,
-                Ok(Some(file)) => {
-                    r.fail(
-                        "models",
-                        format!("{}: missing {file}", config::describe(m)),
-                        "restore the Cortex files from the same checkpoint revision",
-                    );
-                    continue;
+        let settings = m.model_options.varloop();
+        if packed.is_some() || settings != basal_core::calibration::VarLoopSettings::default() {
+            let checked = m.path.as_deref().or(snapshot.as_deref()).map(|dir| -> Result<()> {
+                settings.check_checkpoint(dir)?;
+                if let Some(entry) = packed {
+                    check_packed_files(dir, entry)?;
                 }
-                Err(error) => {
-                    r.fail(
-                        "models",
-                        format!("{}: {error:#}", config::describe(m)),
-                        "check the Edge checkpoint metadata",
-                    );
-                    continue;
+                Ok(())
+            });
+            match checked {
+                Some(Ok(())) => (),
+                Some(Err(error)) => {
+                    // The Hub can return a partial snapshot. A local path must already be complete.
+                    let missing = error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                    if m.path.is_some() || !missing {
+                        r.fail(
+                            "models",
+                            format!("{}: {error:#}", config::describe(m)),
+                            "check VarLoop settings and restore Cortex files from the same checkpoint revision",
+                        );
+                        continue;
+                    }
+                    snapshot = None;
                 }
+                None => r.info(
+                    "models",
+                    format!("{}: VarLoop metadata unavailable, checked at load time", config::describe(m)),
+                ),
             }
         }
+        let snapshot = snapshot.filter(|dir| config::has_model_files(dir));
         match (&m.path, &m.repo) {
             (Some(p), _) => match basal_core::checkpoint::bytes(p) {
                 Ok(md) => {
@@ -938,20 +948,22 @@ fn check_routing(r: &mut Report, c: &ServeConfig, names: &[String]) {
 }
 
 /// Edge ships its packed projections separately. Only the exact cache selected by the GPU loader counts.
-fn missing_cortex_file(dir: &Path, entry: &CatalogEntry) -> Result<Option<String>> {
-    if let Some(&file) = config::CORTEX_FILES.iter().find(|file| !dir.join(file).is_file()) {
-        return Ok(Some(file.to_owned()));
-    }
+fn check_packed_files(dir: &Path, entry: &CatalogEntry) -> Result<()> {
+    let check = |file: &str| -> Result<()> {
+        let meta = dir.join(file).metadata().with_context(|| format!("checking {file}"))?;
+        anyhow::ensure!(meta.is_file(), "expected a file for {file}");
+        Ok(())
+    };
+    check("u1a16_gauge_meta.json")?;
     if !entry.name().ends_with("-edge") {
-        return Ok(None);
+        return Ok(());
     }
     let basal_core::architecture::Architecture::Gemma4(cfg) = architecture(dir)? else {
         anyhow::bail!("Edge requires Gemma 4");
     };
     let gauge = basal_core::manifest::U1Gauge::load(dir, &cfg)?.context("missing U1 gauge")?;
     anyhow::ensure!(gauge.name() == entry.name(), "U1 metadata does not match the Cortex checkpoint");
-    let cache = format!("u1_a16_cache_{}_emb0.safetensors", gauge.spec());
-    Ok((!dir.join(&cache).is_file()).then_some(cache))
+    check(&format!("u1_a16_cache_{}_emb0.safetensors", gauge.spec()))
 }
 
 /// For packed or host-backed models the download size cannot stand in for resident weights.

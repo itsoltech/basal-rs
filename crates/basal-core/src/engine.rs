@@ -381,10 +381,17 @@ impl Engine<NoBackend> {
 impl<B: Backend> Engine<B> {
     pub fn new(mut manifest: ModelManifest, backend: B) -> Result<Self> {
         // A library caller can load a generic manifest before choosing a CUDA implementation.
-        if manifest.two_way.is_some()
-            && (manifest.fused_u1_default || manifest.calibration_provenance.content_sha256.is_some())
-        {
-            manifest.bind_projection_mode(&backend.describe())?;
+        if manifest.two_way.is_some() {
+            let execution = backend.describe();
+            if let Some(point) = manifest.varloop() {
+                ensure!(
+                    point.matches_execution(&execution["varloop"]),
+                    "VarLoop settings differ from the loaded backend"
+                );
+            }
+            if manifest.fused_u1_default || manifest.calibration_provenance.content_sha256.is_some() {
+                manifest.bind_projection_mode(&execution)?;
+            }
         }
         Self::from_manifest(manifest, backend)
     }
