@@ -99,7 +99,6 @@ pub(crate) fn optimize(model: &ModelArgs, gpu: &GpuArgs, args: &OptimizeOptions)
     let mut report = json!({
         "schema_version": 2, "runtime_version": crate::version(), "source": raw.source,
         "objective": args.objective, "target_p99_ms": args.target_p99,
-        "p99_is_sample_maximum": raw.mixed.len() < 100,
         "methodology": {
             "confirmation": confirmation::methodology(args.objective),
             "traffic": "closed_loop", "transport": "loopback HTTP /v1/systemone", "order": "file",
@@ -112,7 +111,7 @@ pub(crate) fn optimize(model: &ModelArgs, gpu: &GpuArgs, args: &OptimizeOptions)
         "status": "aborted", "target_met": null, "recommendation": null, "config_yaml": null,
     });
     if raw.mixed.len() < 100 {
-        crate::warn!("optimize: mniej niż 100 żądań na poziom, p99 jest maksimum małej próby");
+        crate::warn!("optimize: wstępny pomiar ma mniej niż 100 żądań na poziom, p99 jest maksimum próby");
     }
     let mut search = Search { model, args, raw, reference: BTreeMap::new(), runs: Vec::new() };
     let result = search.run(base, &mut report);
@@ -159,15 +158,41 @@ impl Search<'_> {
     fn run(&mut self, base: Candidate, report: &mut Value) -> Result<()> {
         base.gpu.check_layer_split(&self.model.model)?;
         let objective = self.args.objective;
-        let baseline = self.measure(&base, None)?;
-        let alternatives = base.alternatives(&self.runs[0], self.args.batch_window_ms);
+        let mut baseline = self.measure(&base, 1, None)?;
+        let mut screening_repeats = 1;
+        // A working cumulative counter can stand still for a very short pilot. Repeat
+        // the entire screen at the same longer length, once, only when meters started.
+        if matches!(objective, Objective::Energy)
+            && baseline.verified
+            && baseline.meters_started
+            && baseline.gpu_wh_per_1000_questions.is_none()
+            && baseline.shortest_phase_s < confirmation::min_seconds(objective)
+        {
+            let Some(repeats) = confirmation::repetitions(objective, &baseline, &baseline, self.raw.mixed.len()) else {
+                confirmation::inconclusive(report, "replay_budget_exceeded");
+                return Ok(());
+            };
+            self.runs[0]["energy_probe"] = json!(true);
+            screening_repeats = repeats;
+            baseline = self.measure(&base, repeats, None)?;
+        }
+        // A missing control cannot establish a gain, even if an alternative meets p99.
+        if !baseline.verified {
+            report["status"] = json!("verification_failed");
+            return Ok(());
+        }
+        if matches!(objective, Objective::Energy) && baseline.gpu_wh_per_1000_questions.is_none() {
+            report["status"] = json!("energy_unavailable");
+            report["target_met"] = json!(baseline.target_met);
+            return Ok(());
+        }
+        let base_index = self.runs.len() - 1;
+        let alternatives = base.alternatives(&self.runs[base_index], self.args.batch_window_ms);
         let mut best: Option<(f64, Candidate, usize, Metrics)> = None;
-        let mut verified = baseline.verified;
         let mut target_met = baseline.target_met;
         for candidate in alternatives.into_iter().take(usize::from(self.args.max_candidates - 1)) {
             let index = self.runs.len();
-            let metrics = self.measure(&candidate, None)?;
-            verified |= metrics.verified;
+            let metrics = self.measure(&candidate, screening_repeats, None)?;
             target_met |= metrics.target_met;
             if let Some(rank) = metrics.rank(objective) {
                 if best.as_ref().is_none_or(|(score, ..)| rank < *score) {
@@ -176,18 +201,8 @@ impl Search<'_> {
             }
         }
         report["target_met"] = json!(target_met);
-        if !verified || !target_met {
-            report["status"] = json!(if verified { "target_unmet" } else { "verification_failed" });
-            return Ok(());
-        }
-        // The baseline is the control, even if it missed the latency target. Missing evidence
-        // of a gain is never a reason to generate a replacement configuration.
-        if !baseline.verified {
-            report["status"] = json!("verification_failed");
-            return Ok(());
-        }
-        if matches!(objective, Objective::Energy) && baseline.gpu_wh_per_1000_questions.is_none() {
-            report["status"] = json!("energy_unavailable");
+        if !target_met {
+            report["status"] = json!("target_unmet");
             return Ok(());
         }
         let Some((rank, candidate, index, screening)) = best else {
@@ -202,26 +217,32 @@ impl Search<'_> {
             confirmation::inconclusive(report, "baseline_best");
             return Ok(());
         }
-        let Some(repeats) =
-            confirmation::plan(report, objective, &baseline, &screening, self.raw.mixed.len(), candidate.name)
+        let Some(factor) =
+            confirmation::repetitions(objective, &baseline, &screening, self.raw.mixed.len() * screening_repeats)
         else {
+            confirmation::inconclusive(report, "replay_budget_exceeded");
             return Ok(());
         };
+        let repeats = factor * screening_repeats;
+        report["confirmation"] = json!({
+            "candidate": candidate.name, "baseline_eligible": baseline.target_met,
+            "planned_repeats": repeats, "estimated_http_seconds": 2.0 * factor as f64 * (baseline.wall_s + screening.wall_s),
+        });
         // Both trials in each pair start with a fresh server. Reversing the second pair
         // limits order bias. Screening runs are never reused as confirmation evidence.
-        let a1 = self.measure(&base, Some((0, repeats)))?;
-        let b1 = self.measure(&candidate, Some((index, repeats)))?;
-        let b2 = self.measure(&candidate, Some((index, repeats)))?;
-        let a2 = self.measure(&base, Some((0, repeats)))?;
+        let a1 = self.measure(&base, repeats, Some(base_index))?;
+        let b1 = self.measure(&candidate, repeats, Some(index))?;
+        let b2 = self.measure(&candidate, repeats, Some(index))?;
+        let a2 = self.measure(&base, repeats, Some(base_index))?;
         if !confirmation::evaluate(report, objective, baseline.target_met, [(&a1, &b1), (&a2, &b2)]) {
             return Ok(());
         }
 
-        let repeated = &self.runs[index];
-        let name = repeated["model"]["name"].as_str().context("optimize: brak nazwy modelu")?;
+        let selected = &self.runs[index];
+        let name = selected["model"]["name"].as_str().context("optimize: brak nazwy modelu")?;
         let mut source = crate::config::model_ref(&self.model.model)?;
         if source.repo.is_some() {
-            source.revision = repeated["model"]["resolved_revision"].as_str().map(str::to_owned);
+            source.revision = selected["model"]["resolved_revision"].as_str().map(str::to_owned);
         }
         report["config_yaml"] = json!(candidate.yaml(&source, name)?);
         report["recommendation"] = json!(candidate.name);
@@ -229,9 +250,8 @@ impl Search<'_> {
         Ok(())
     }
 
-    fn measure(&mut self, candidate: &Candidate, control: Option<(usize, usize)>) -> Result<Metrics> {
+    fn measure(&mut self, candidate: &Candidate, repeats: usize, control: Option<usize>) -> Result<Metrics> {
         let confirmation = control.is_some();
-        let repeats = control.map_or(1, |(_, repeats)| repeats);
         let baseline = self.runs.is_empty();
         let gpu = &candidate.gpu;
         let mut trial = Trial {
@@ -245,7 +265,7 @@ impl Search<'_> {
         let name = candidate.name;
         crate::progress!("optimize: {name}{}", if confirmation { " (potwierdzenie)" } else { "" });
         let mut run = json!({"name": name, "confirmation": confirmation, "workload_repeats": repeats, "model": {}, "status": "not_run",
-            "batch_window_ms": candidate.batch_window_ms});
+            "p99_is_sample_maximum": self.raw.mixed.len() * repeats < 100, "batch_window_ms": candidate.batch_window_ms});
         let result = super::execute(
             self.model,
             gpu,
@@ -274,7 +294,7 @@ impl Search<'_> {
         } else {
             true
         };
-        if let Some((index, _)) = control {
+        if let Some(index) = control {
             ensure!(
                 measured["execution_plan"] == previous[index]["execution_plan"]
                     && measured["settings"] == previous[index]["settings"],
@@ -300,6 +320,9 @@ struct Metrics {
     target_met: bool,
     worst_p99_ms: f64,
     shortest_phase_s: f64,
+    meters_started: bool,
+    largest_response_batch_bytes: u64,
+    throughput_by_level: Vec<f64>,
     wall_s: f64,
     requests_per_second: f64,
     questions_per_second: f64,
@@ -313,6 +336,8 @@ impl Metrics {
         let mut worst = 0.0_f64;
         let mut verified = same_calibration;
         let mut shortest = f64::INFINITY;
+        let mut throughput_by_level = Vec::with_capacity(levels.len());
+        let mut largest_response_batch_bytes = 0;
         let mut wall = 0.0;
         let mut questions = 0_u64;
         let mut energy = Some(0.0);
@@ -329,6 +354,9 @@ impl Metrics {
             worst = worst.max(phase["successful_latency_ms"]["p99"].as_f64().context("optimize: brak p99")?);
             let seconds = phase["wall_s"].as_f64().context("optimize: brak czasu")?;
             ensure!(seconds > 0.0, "optimize: zerowy czas fazy");
+            throughput_by_level.push(requests as f64 / seconds);
+            largest_response_batch_bytes = largest_response_batch_bytes
+                .max(phase["response_bytes"].as_u64().context("optimize: brak rozmiaru odpowiedzi")?);
             shortest = shortest.min(seconds);
             wall += seconds;
             questions += phase["successful_questions"].as_u64().context("optimize: brak liczby pytań")?;
@@ -341,6 +369,9 @@ impl Metrics {
             target_met: verified && worst <= target_ms,
             worst_p99_ms: worst,
             shortest_phase_s: shortest,
+            meters_started: phases.iter().all(|p| p["meters_started"] == true),
+            largest_response_batch_bytes,
+            throughput_by_level,
             wall_s: wall,
             requests_per_second: (requests * levels.len()) as f64 / wall,
             questions_per_second: questions as f64 / wall,

@@ -9,9 +9,10 @@ const MIN_REQUESTS: usize = 200;
 const MAX_REQUESTS: usize = 100_000;
 const MIN_GAIN_PCT: f64 = 3.0;
 const MAX_THROUGHPUT_LOSS_PCT: f64 = 3.0;
-const MAX_EXTRA_SECONDS: f64 = 600.0;
+const MAX_HTTP_SECONDS: f64 = 600.0;
+const MAX_RESPONSE_BYTES: u64 = 64 << 20;
 
-fn min_seconds(objective: Objective) -> f64 {
+pub(super) fn min_seconds(objective: Objective) -> f64 {
     match objective {
         Objective::Energy => 10.0,
         Objective::Latency | Objective::Throughput => 5.0,
@@ -22,7 +23,8 @@ pub(super) fn methodology(objective: Objective) -> Value {
     json!({
         "order": ["baseline", "candidate", "candidate", "baseline"],
         "min_requests_per_level": MIN_REQUESTS, "min_seconds_per_level": min_seconds(objective),
-        "max_requests_per_level": MAX_REQUESTS, "max_estimated_extra_seconds": MAX_EXTRA_SECONDS,
+        "max_requests_per_level": MAX_REQUESTS, "max_estimated_http_seconds": MAX_HTTP_SECONDS,
+        "max_expanded_response_bytes_per_level": MAX_RESPONSE_BYTES,
         "min_gain_pct_per_pair": MIN_GAIN_PCT, "max_throughput_loss_pct_per_pair": MAX_THROUGHPUT_LOSS_PCT,
     })
 }
@@ -32,32 +34,29 @@ pub(super) fn inconclusive(report: &mut Value, reason: &str) {
     report["reason"] = json!(reason);
 }
 
-pub(super) fn plan(
-    report: &mut Value,
+/// Keep the same traffic mix at every level. Prefer 25% headroom for a faster
+/// replay, but never reject a feasible measurement just to keep that margin.
+pub(super) fn repetitions(
     objective: Objective,
     baseline: &Metrics,
     candidate: &Metrics,
     requests: usize,
-    name: &str,
 ) -> Option<usize> {
-    // One multiplier for all levels preserves the original traffic mix. Leave 25% headroom
-    // for a faster replay and check actual durations again before publishing the YAML.
     let shortest = baseline.shortest_phase_s.min(candidate.shortest_phase_s);
-    let factor = (1.25 * min_seconds(objective) / shortest).ceil().max(MIN_REQUESTS.div_ceil(requests) as f64);
-    let extra_s = 2.0 * (factor - 1.0) * (baseline.wall_s + candidate.wall_s);
-    report["confirmation"] = json!({
-        "candidate": name, "baseline_eligible": baseline.target_met,
-        "planned_repeats": factor as usize, "estimated_extra_seconds": extra_s,
-    });
-    if factor > (MAX_REQUESTS / requests) as f64 || extra_s > MAX_EXTRA_SECONDS {
-        inconclusive(report, "replay_budget_exceeded");
-        return None;
-    }
-    Some(factor as usize)
+    let time = min_seconds(objective) / shortest;
+    let minimum = (time.ceil() as usize).max(MIN_REQUESTS.div_ceil(requests));
+    let seconds = 2.0 * (baseline.wall_s + candidate.wall_s);
+    // Limit automatic amplification of replies retained for comparison outside
+    // the timed phase. Already supplied workloads may be run once unchanged.
+    let bytes = baseline.largest_response_batch_bytes.max(candidate.largest_response_batch_bytes).max(1);
+    let limit = (MAX_REQUESTS / requests)
+        .min((MAX_HTTP_SECONDS / seconds) as usize)
+        .min((MAX_RESPONSE_BYTES / bytes).max(1) as usize);
+    (minimum <= limit).then(|| ((time * 1.25).ceil() as usize).clamp(minimum, limit))
 }
 
 fn change_pct(before: f64, after: f64) -> f64 {
-    100.0 * (after / before - 1.0)
+    100.0 * (after - before) / before
 }
 
 pub(super) fn evaluate(
@@ -66,9 +65,6 @@ pub(super) fn evaluate(
     baseline_eligible: bool,
     pairs: [(&Metrics, &Metrics); 2],
 ) -> bool {
-    // A consistently ineligible control can establish only a latency improvement.
-    // It is not evidence that the candidate optimizes energy or throughput.
-    let criterion = if baseline_eligible { objective } else { Objective::Latency };
     let mut too_short = false;
     let mut missing_energy = false;
     let mut enough_gain = true;
@@ -78,7 +74,7 @@ pub(super) fn evaluate(
         let latency = -change_pct(base.worst_p99_ms, candidate.worst_p99_ms);
         let energy =
             base.gpu_wh_per_1000_questions.zip(candidate.gpu_wh_per_1000_questions).map(|(a, b)| -change_pct(a, b));
-        let gain = match criterion {
+        let gain = match objective {
             Objective::Energy => energy,
             Objective::Throughput => Some(throughput),
             Objective::Latency => Some(latency),
@@ -86,11 +82,12 @@ pub(super) fn evaluate(
         missing_energy |= matches!(objective, Objective::Energy) && energy.is_none();
         too_short |= base.shortest_phase_s.min(candidate.shortest_phase_s) < min_seconds(objective);
         enough_gain &= gain.is_some_and(|pct| pct >= MIN_GAIN_PCT);
-        throughput_ok &= throughput >= -MAX_THROUGHPUT_LOSS_PCT;
-        json!({"throughput_gain_pct": throughput, "p99_reduction_pct": latency, "energy_saving_pct": energy})
+        let per_level: Vec<_> = base.throughput_by_level.iter().zip(&candidate.throughput_by_level)
+            .map(|(&a, &b)| change_pct(a, b)).collect();
+        throughput_ok &= per_level.iter().all(|&gain| gain >= -MAX_THROUGHPUT_LOSS_PCT);
+        json!({"throughput_gain_pct": throughput, "throughput_gain_pct_by_level": per_level, "p99_reduction_pct": latency, "energy_saving_pct": energy})
     });
     report["confirmation"]["pairs"] = json!(comparisons);
-    report["confirmation"]["criterion"] = json!(criterion);
     let target_met = pairs.iter().all(|(_, b)| b.target_met);
     report["target_met"] = json!(target_met);
     if pairs.iter().any(|(a, b)| !a.verified || !b.verified) {

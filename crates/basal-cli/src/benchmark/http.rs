@@ -18,6 +18,8 @@ pub(super) struct Sample {
     pub id: String,
     pub class: String,
     pub payload_bytes: usize,
+    #[serde(skip)]
+    response_bytes: usize,
     pub input_tokens: usize,
     pub questions: usize,
     pub latency_ms: f64,
@@ -42,6 +44,7 @@ pub(super) struct Phase {
     replies: Vec<Value>,
     verification: Value,
     gpu_wh: Option<f64>,
+    meters_started: bool,
 }
 
 impl Phase {
@@ -58,6 +61,7 @@ impl Phase {
             replies: Vec::new(),
             verification: Value::Null,
             gpu_wh: None,
+            meters_started: false,
         }
     }
 
@@ -98,6 +102,8 @@ impl Phase {
         if tuning {
             r["verification"] = self.verification.clone();
             r["gpu_wh"] = json!(self.gpu_wh);
+            r["meters_started"] = json!(self.meters_started);
+            r["response_bytes"] = json!(self.samples.iter().map(|s| s.response_bytes as u64).sum::<u64>());
             r["successful_questions"] = json!(questions);
             if let Some(sample) = self.samples.iter().find(|s| s.error.is_some()) {
                 r["first_error"] = json!({"row": sample.id, "status": sample.status, "category": sample.error});
@@ -115,13 +121,14 @@ impl Phase {
     }
 }
 
-async fn request(client: reqwest::Client, url: String, r: Arc<Request>) -> (Sample, Option<Value>) {
+async fn request(client: reqwest::Client, url: String, r: Arc<Request>, tuning: bool) -> (Sample, Option<Value>) {
     let body = r.body.as_ref().clone();
     let start = Instant::now();
     let result = client.post(url).header("content-type", "application/json").body(body).send().await;
     let mut sample = Sample {
         id: r.id.clone(),
-        class: r.class.clone(),
+        class: if tuning { String::new() } else { r.class.clone() },
+        response_bytes: 0,
         payload_bytes: r.body.len(),
         input_tokens: r.input_tokens,
         questions: r.questions,
@@ -150,6 +157,7 @@ async fn request(client: reqwest::Client, url: String, r: Arc<Request>) -> (Samp
                 Ok(bytes) => {
                     // End-to-end latency includes reading the response. Decode / comparison stay outside it.
                     sample.latency_ms = start.elapsed().as_secs_f64() * 1e3;
+                    sample.response_bytes = bytes.len();
                     if !status.is_success() {
                         sample.error = Some("http_status");
                     } else {
@@ -190,7 +198,8 @@ async fn run_phase(
                 let key = r.key;
                 let client = client.clone();
                 let url = url.to_owned();
-                jobs.spawn(async move { (next, key, request(client, url, r).await) });
+                let tuning = !phase.replies.is_empty();
+                jobs.spawn(async move { (next, key, request(client, url, r, tuning).await) });
                 phase.submitted += 1;
                 next += 1;
             }
@@ -310,6 +319,7 @@ pub(super) async fn phases(
             let meters = trial.as_ref().map(|trial| {
                 phase.replies = vec![Value::Null; workload.len()];
                 let meters = tokio::task::block_in_place(|| start_meters(&trial.devices));
+                phase.meters_started = !meters.is_empty() && meters.iter().all(Option::is_some);
                 phase.started = Instant::now();
                 meters
             });
