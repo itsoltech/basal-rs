@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use super::super::workload::Workload;
 
 pub(in crate::benchmark) struct Trial<'a> {
+    pub repeats: usize,
     pub batch_window_ms: Option<u64>,
     pub devices: Vec<usize>,
     pub reference: &'a mut BTreeMap<[u8; 32], Value>,

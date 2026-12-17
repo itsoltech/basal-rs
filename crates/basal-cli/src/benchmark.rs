@@ -703,7 +703,16 @@ fn execute(
     }
     if options.scenario != Scenario::Sequential {
         let mode = if tuning { workload::Mode::Optimize } else { workload::Mode::Mixed };
-        let (work, description) = workload::prepare(raw.mixed, &engine, mode)?;
+        let (mut work, description) = workload::prepare(raw.mixed, &engine, mode)?;
+        // The hash describes one ordered input. Extend only the Arc list for the HTTP
+        // phase, after planning and before warmup, timers and device energy readings.
+        if let Some(trial) = &trial {
+            let rows = work.len();
+            work.reserve(rows * (trial.repeats - 1));
+            for _ in 1..trial.repeats {
+                work.extend_from_within(..rows);
+            }
+        }
         report["workloads"]["mixed"] = description;
         workloads.push(("mixed", work, options.concurrency.clone()));
     }
