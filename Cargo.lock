@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "basal-cli"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "anyhow",
  "argon2",
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "basal-core"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "basal-gpu"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "anyhow",
  "ash",
