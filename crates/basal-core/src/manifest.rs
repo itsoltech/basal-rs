@@ -633,7 +633,7 @@ impl ModelManifest {
 
     // A different weight source or quantization invalidates the entire serving identity, even with
     // calibration disabled. Never run a native checkpoint with a GGUF manifest or vice versa.
-    fn check_weight_mode(&self, execution: &Value) -> Result<()> {
+    pub(crate) fn check_weight_mode(&self, execution: &Value) -> Result<()> {
         ensure!(self.is_edge() == (execution["backend"] == "edge"), "Edge backend and GGUF manifest must match");
         ensure!(
             self.is_int8_w8a16() == (execution["quantization"] == "int8_w8a16"),

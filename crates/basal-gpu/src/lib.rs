@@ -37,6 +37,7 @@ use serde_json::{json, Value};
 #[cfg(feature = "cuda")]
 mod cublaslt;
 mod early_exit;
+pub mod edge;
 mod fused;
 mod gemma;
 mod gemma_encoders;

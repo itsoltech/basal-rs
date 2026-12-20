@@ -231,6 +231,34 @@ fn default_tree_max_tokens() -> usize {
 }
 
 impl ModelConfig {
+    pub(crate) fn check_serving_mode(&self) -> Result<()> {
+        let options = &self.model_options;
+        if options.is_edge() || options.wants_tables() {
+            ensure!(
+                !self.media
+                    && self.state_cache_mb == 0
+                    && self.quantization == "none"
+                    && self.layer_split.is_none()
+                    && self.replica_devices.is_none(),
+                "Edge and table offload require a single text instance without KV cache or extra quantization"
+            );
+        }
+        if options.is_edge() {
+            ensure!(self.device.is_none(), "select the Edge device with edge_device");
+            ensure!(
+                self.dtype == "auto"
+                    && self.inference_mode == "auto"
+                    && matches!(self.gemm_table.as_str(), "auto" | "none")
+                    && self.batch_window_ms.unwrap_or(0) == 0,
+                "Edge uses the GGUF dtype and native kernels without GEMM tables or a batch window"
+            );
+        }
+        if options.is_w8a16() {
+            ensure!(matches!(self.dtype.as_str(), "auto" | "bf16"), "W8A16 requires BF16 activations");
+        }
+        Ok(())
+    }
+
     /// Actual configured source, without a routing alias or an unresolved revision suffix.
     pub(crate) fn source_name(&self) -> String {
         self.repo
@@ -754,20 +782,28 @@ pub fn model_dir(m: &ModelConfig) -> Result<PathBuf> {
             ensure!(m.revision.is_none(), "model {}: revision needs repo", crate::term::P(&p));
             Ok(p.clone())
         }
-        (None, Some(repo)) => {
-            download(repo, m.revision.as_deref(), thinking, exits && m.model_options.exit_heads.is_none())
-        }
+        (None, Some(repo)) => download(
+            repo,
+            m.revision.as_deref(),
+            thinking,
+            exits && m.model_options.exit_heads.is_none(),
+            m.model_options.is_edge(),
+        ),
         (Some(_), Some(_)) => bail!("model entry: give either path or repo, not both"),
         (None, None) => bail!("model entry: needs path or repo"),
     }
 }
 
-fn download(repo: &str, revision: Option<&str>, thinking: bool, exits: bool) -> Result<PathBuf> {
+fn download(repo: &str, revision: Option<&str>, thinking: bool, exits: bool, edge: bool) -> Result<PathBuf> {
     let (owner, name) = repo.split_once('/').with_context(|| format!("repo {repo:?}: expected owner/name"))?;
     let client = hf_hub::HFClientSync::new().context("Hugging Face client")?;
     let r = client.model(owner, name);
     let at = short_revision(revision.unwrap_or("main"));
-    let mut files: Vec<String> = MODEL_FILES.iter().chain(CORTEX_FILES).map(|f| f.to_string()).collect();
+    let mut files: Vec<String> = if edge {
+        MODEL_FILES[..5].iter().copied().chain(["CALIBRATION.json", "CALIBRATION.*.json"]).map(str::to_owned).collect()
+    } else {
+        MODEL_FILES.iter().chain(CORTEX_FILES).map(|f| f.to_string()).collect()
+    };
     if thinking {
         files.extend(["think/*.json", "think/*.safetensors", "think/chat_template.jinja"].map(str::to_string));
     }
@@ -800,7 +836,7 @@ fn download(repo: &str, revision: Option<&str>, thinking: bool, exits: bool) -> 
         ensure!(dir.join(f).exists(), "{repo}@{at}: {f} missing in {}", crate::term::P(&dir));
     }
     ensure!(
-        dir.join("model.safetensors").exists() || dir.join("model.safetensors.index.json").exists(),
+        edge || dir.join("model.safetensors").exists() || dir.join("model.safetensors.index.json").exists(),
         "{repo}@{at}: model checkpoint missing"
     );
     let s = t.elapsed().as_secs_f64();

@@ -20,6 +20,7 @@ intel = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:naga", "dep:ash", "dep
 [dependencies]
 serde.workspace = true
 anyhow.workspace = true
+libloading = "0.8"
 serde_json.workspace = true
 safetensors.workspace = true
 half.workspace = true

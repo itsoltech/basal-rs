@@ -171,8 +171,10 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
     });
     if config["table_offload"] == true {
         entry["table_offload"] = true.into();
-        // Also bind offload when it leaves the resolved quantization unchanged.
-        entry["attn"]["table_offload"] = true.into();
+        // Dense offload only changes storage. Preserve the existing inference signature.
+        if w8a16 {
+            entry["attn"]["table_offload"] = true.into();
+        }
     }
     if entry["think"].is_object() {
         let mut thinking = engine.thinking_profile();

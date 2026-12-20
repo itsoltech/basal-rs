@@ -364,6 +364,7 @@ dependencies = [
  "candle-metal-kernels",
  "candle-nn",
  "half",
+ "libloading 0.8.9",
  "naga",
  "objc2-metal",
  "pollster",

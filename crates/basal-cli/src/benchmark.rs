@@ -244,6 +244,7 @@ impl PoolTelemetry {
 }
 
 pub(crate) fn run(model: &ModelArgs, gpu_options: &GpuArgs, options: &Options) -> Result<()> {
+    ensure!(!gpu_options.model_options.is_edge(), "Edge has no GPU memory probe. Use bench-requests or export");
     options.validate()?;
     // an unsupported weight format or layer split fails before any GPU check or download
     let quantization = gpu_options.quantization(&model.model)?;
@@ -331,6 +332,22 @@ pub(crate) fn gemma_decoder_bytes(
     host_layers: usize,
     precision: basal_gpu::Precision,
 ) -> Result<WeightBytes> {
+    decoder_bytes(cfg, gauge, host_layers, precision, None)
+}
+
+/// Offloaded token and PLE tables are read from the checkpoint through the OS page cache.
+/// Their file size is not an allocation of persistent host or GPU memory.
+pub(crate) fn gemma_table_bytes(cfg: &basal_core::architecture::GemmaConfig, w8a16: bool) -> Result<WeightBytes> {
+    decoder_bytes(cfg, None, 0, basal_gpu::Precision::Bf16, Some(w8a16))
+}
+
+fn decoder_bytes(
+    cfg: &basal_core::architecture::GemmaConfig,
+    gauge: Option<&U1Gauge>,
+    host_layers: usize,
+    precision: basal_gpu::Precision,
+    offload: Option<bool>,
+) -> Result<WeightBytes> {
     ensure!(host_layers <= cfg.layers.len(), "gemma_host_layers exceeds the layer count");
     let packed_experts = gauge.is_some_and(U1Gauge::packed_experts);
     ensure!(!packed_experts || host_layers == 0, "packed experts require gemma_host_layers: 0");
@@ -351,12 +368,15 @@ pub(crate) fn gemma_decoder_bytes(
         embedding * dense_bytes(gauge.is_some_and(U1Gauge::u1_embed))
     };
     // The global PLE projection plus two per layer stay on device. Any offload moves the full PLE table.
-    let mut bytes = WeightBytes::gpu_only(embedding + 2 * h * ple * 3);
-    let table = 2 * ple * cfg.per_layer_vocab as u64;
-    if host_layers == 0 {
-        bytes.gpu += table;
-    } else {
-        bytes.host += table;
+    let mut bytes = WeightBytes::gpu_only(2 * h * ple * 3);
+    if offload.is_none() {
+        bytes.gpu += embedding;
+        let table = 2 * ple * cfg.per_layer_vocab as u64;
+        if host_layers == 0 {
+            bytes.gpu += table;
+        } else {
+            bytes.host += table;
+        }
     }
     let fp8 = crate::row_fp8()
         && !gauge.is_some_and(U1Gauge::physical_compact)
@@ -380,6 +400,9 @@ pub(crate) fn gemma_decoder_bytes(
         }
         bytes.gpu += if packed {
             u1_bytes(projections)
+        } else if offload == Some(true) && (2..40).contains(&i) {
+            // All eligible Mini projections are aligned to 128. One FP32 scale per block.
+            projections + 4 * (projections / 128)
         } else if fp8 && (2..cfg.layers.len().saturating_sub(2)).contains(&i) {
             // FP8 codes plus one FP32 scale per output row of Q, K, V, O, gate, up and down.
             let rows = (heads - layer.heads as u64) * layer.head_dim as u64 + 2 * h + 2 * layer.intermediate as u64;
@@ -489,12 +512,20 @@ fn execute(
     // quantization exists for Llama only: an Omni (Gemma) model is refused before the preflight
     crate::config::check_architecture(&manifest, quantization, g.layer_split.is_some())?;
     let precision = crate::config::model_precision(&g.dtype, &manifest, devices[0])?;
+    let offload = g.table_offload()?;
+    if g.model_options.wants_tables() {
+        report["model"]["table_offload"] = json!(offload);
+    }
     // Intel (always none): the resident weight buffers from the validated checkpoint header
     #[cfg(all(feature = "intel", not(feature = "cuda"), not(target_os = "macos")))]
     let (mut weights, method) = (WeightBytes::gpu_only(GpuBackend::estimated_weight_bytes(&dir, &manifest.config)?),
         "Intel: resident FP16 weight buffers estimated from the validated checkpoint header (embedding and lm_head rows are read on demand and excluded), not a measurement");
     #[cfg(not(all(feature = "intel", not(feature = "cuda"), not(target_os = "macos"))))]
     let (mut weights, method) = match &manifest.config {
+        basal_core::architecture::Architecture::Gemma4(cfg) if offload => {
+            (gemma_table_bytes(cfg, manifest.is_int8_w8a16())?,
+             "Resident decoder matrices excluding file-backed tables, norms and temporary buffers")
+        }
         basal_core::architecture::Architecture::Gemma4(cfg)
             if cfg!(feature = "cuda") && manifest.two_way.is_some() && g.layer_split.is_none() => {
             let host_layers = g.model_options.gemma_host_layers.unwrap_or(0);
@@ -520,8 +551,7 @@ fn execute(
         .and_then(|n| n.checked_add(report["model"]["exit_head_resident_bytes"].as_u64().unwrap_or(0)))
         .context("resident model/head weight estimate overflow")?;
     weights.host = weights.host.checked_mul(resident_models).context("host weight estimate overflow")?;
-    report["model"]["estimated_weight_bytes"] =
-        json!({"bytes": weights.gpu, "quantization": quantization.as_str(), "method": method});
+    report["model"]["estimated_weight_bytes"] = json!({"bytes": weights.gpu, "quantization": if manifest.is_int8_w8a16() { "int8_w8a16" } else { quantization.as_str() }, "method": method});
     report["model"]["estimated_resident_weight_bytes"] = json!(weights.gpu);
     report["model"]["estimated_host_weight_bytes"] = json!(weights.host);
     match &g.layer_split {
@@ -615,7 +645,7 @@ fn execute(
     }
     let planned = crate::planned_engine_from_manifest(manifest.clone(), thinking, &gpu_settings)?;
     let scheduling = planned.scheduling_with_window(trial.as_ref().and_then(|t| t.batch_window_ms));
-    report["execution_plan"] = planned.plan.identity();
+    report["execution_plan"] = crate::model_options::plan_identity(&planned.engine.manifest, &planned.plan);
     let engine = planned.engine;
     // The prefix precomputation queues its temporaries' stream-ordered frees without a final synchronisation:
     // synchronise the context first (after load_s, before any measured work) so `used` counts only what stays.

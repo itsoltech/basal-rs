@@ -600,8 +600,26 @@ pub(crate) fn execution_plan_sha256(mut identity: Value) -> Result<String> {
     Ok(content_hash(&serde_json::to_vec(&identity)?))
 }
 
+pub(crate) fn plan_identity(manifest: &ModelManifest, plan: &basal_gpu::ResolvedExecutionPlan) -> Value {
+    let mut identity = plan.identity();
+    if manifest.is_int8_w8a16() {
+        identity["quantization"] = json!("int8_w8a16");
+    }
+    identity
+}
+
 pub(crate) fn bind_execution_plan(manifest: &mut ModelManifest, plan: &basal_gpu::ResolvedExecutionPlan) -> Result<()> {
-    manifest.execution_plan_sha256 = Some(execution_plan_sha256(plan.identity())?);
+    manifest.execution_plan_sha256 = Some(execution_plan_sha256(plan_identity(manifest, plan))?);
+    Ok(())
+}
+
+pub(crate) fn bind_edge_plan(manifest: &mut ModelManifest, backend: &Value) -> Result<()> {
+    // Includes the full GGUF digest and resolved numerics, never the path or load duration.
+    let mut plan = json!({"abi": 1, "execution": backend});
+    for name in ["config.json", "basal.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"] {
+        plan[name] = file_hash(&manifest.dir.join(name))?.into();
+    }
+    manifest.execution_plan_sha256 = Some(content_hash(&serde_json::to_vec(&plan)?));
     Ok(())
 }
 

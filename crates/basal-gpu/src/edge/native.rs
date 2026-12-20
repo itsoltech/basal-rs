@@ -61,6 +61,14 @@ fn message(buf: &[u8]) -> String {
 }
 
 fn library() -> Result<Library> {
+    // Dynamic ggml registers Vulkan even on CPU. Keep its first load from calling
+    // setenv while other threads may read the process environment.
+    #[cfg(unix)]
+    ensure!(
+        std::env::var_os("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT").is_some()
+            || std::env::var_os("BASAL_EDGE_VULKAN_INTEGER_DOT").is_some_and(|v| v == "1"),
+        "set GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1 before starting basal-edge"
+    );
     let path = PathBuf::from(
         std::env::var_os("BASAL_EDGE_LIB").context("set BASAL_EDGE_LIB to a trusted absolute library path")?,
     );

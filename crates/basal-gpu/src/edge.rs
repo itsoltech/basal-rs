@@ -22,6 +22,7 @@ pub struct EdgeBackend {
     batch_tokens: usize,
     context: usize,
     softcap: f32,
+    gate: Option<std::sync::Arc<basal_core::gate::Gate>>,
     /// Seconds spent verifying the GGUF and loading the native model.
     pub load_s: f64,
 }
@@ -68,7 +69,15 @@ impl EdgeBackend {
             "readout": "FP32 code rows, final logit softcap", "state_cache": false,
             "context": context, "edge_batch_tokens": batch_tokens, "model_content_sha256": content_sha256,
         });
-        Ok(Self { model, description, batch_tokens, context, softcap, load_s: start.elapsed().as_secs_f64() })
+        Ok(Self {
+            model,
+            description,
+            batch_tokens,
+            context,
+            softcap,
+            gate: None,
+            load_s: start.elapsed().as_secs_f64(),
+        })
     }
 
     fn readout(&mut self, hidden: &[f32], codes: &[u32]) -> Result<Vec<f32>> {
@@ -100,6 +109,10 @@ fn device_type(desc: &str) -> Result<&'static str> {
 }
 
 impl Backend for EdgeBackend {
+    fn set_gate(&mut self, gate: std::sync::Arc<basal_core::gate::Gate>, _urgent: bool) {
+        self.gate = Some(gate);
+    }
+
     fn describe(&self) -> Value {
         self.description.clone()
     }
@@ -142,6 +155,8 @@ impl Backend for EdgeBackend {
                 tokens += n;
             }
             let (batch, rest) = remaining.split_at(count);
+            let gate = self.gate.clone();
+            let _guard = gate.as_ref().map(|g| g.enter(true));
             let states = self.model.forward(rows, batch, tokens)?;
             for (&i, hidden) in batch.iter().zip(states.chunks_exact(self.model.hidden())) {
                 out[i].push(self.readout(hidden, &letters[i][0])?);

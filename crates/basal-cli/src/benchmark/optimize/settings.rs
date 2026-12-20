@@ -125,7 +125,7 @@ impl Candidate {
             "schedule": match s.schedule { Schedule::Fifo => "fifo", Schedule::Hrrn => "hrrn" },
             "long_tokens": s.long_tokens, "state_cache_mb": g.state_cache_mb, "tree_max_tokens": g.tree_max_tokens,
             "no_prefix_cache": g.no_prefix_cache, "orders": g.orders, "media": g.media,
-            "gemma_host_layers": m.gemma_host_layers, "early_exit": m.early_exit,
+            "mode": m.mode, "table_offload": m.table_offload, "gemma_host_layers": m.gemma_host_layers, "early_exit": m.early_exit,
             "exit_heads": serde_json::to_value(&m.exit_heads)?, "think": m.think, "think_numerics": m.think_numerics,
             "think_tokens": m.think_tokens, "think_max_len": m.think_max_len,
             "think_calibration": serde_json::to_value(&m.think_calibration)?, "layout": m.layout,
