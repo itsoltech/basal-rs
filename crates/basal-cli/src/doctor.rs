@@ -593,12 +593,9 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             None => m.repo.as_deref().and_then(crate::models::by_repo),
         };
         let mut configured = m.clone();
-        if cuda {
-            if let (Some(entry), Some(gpu)) = (entry, gpus.and_then(|gs| gs.get(m.device()))) {
-                if let (Some(cap), Some(bytes)) = (gpu.cap, gpu.memory) {
-                    configured.select_omni(entry.id, cap, bytes);
-                }
-            }
+        let hardware = gpus.and_then(|gs| gs.get(m.device())).and_then(|gpu| gpu.cap.zip(gpu.memory));
+        if let (true, Some(entry), Some((cap, bytes))) = (cuda, entry, hardware) {
+            configured.select_omni(entry.id, cap, bytes);
         }
         let m = &configured;
         if let (Some(routing), Some(name)) = (&c.routing, name) {
@@ -611,6 +608,12 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
         if options.omni_document {
             let weights = if options.is_w8a16() { "W8A16" } else { "BF16" };
             r.info("models", format!("{}: Omni document profile, {weights}, host tables", config::describe(m)));
+        } else if cuda && hardware.is_none() && m.recheck.is_some() {
+            r.warn(
+                "models",
+                format!("{}: cannot confirm the Omni profile for recheck", config::describe(m)),
+                "check the selected GPU's compute capability and total memory",
+            );
         } else if m.recheck.is_some() {
             r.fail(
                 "models",
