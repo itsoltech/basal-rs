@@ -54,7 +54,7 @@ pub(crate) struct ModelOptions {
     #[arg(long, conflicts_with = "omni_last_token")]
     #[serde(default)]
     pub omni_long_token: bool,
-    /// Extend Omni BF16 to causal prompts above 4096 tokens (changes numerics, requires --table-offload on)
+    /// Use Omni BF16 v3 with tiled attention for two-way and long causal text (changes numerics, requires --table-offload on)
     #[arg(long, conflicts_with_all = ["omni_last_token", "omni_long_token"])]
     #[serde(default)]
     pub omni_document: bool,

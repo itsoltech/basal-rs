@@ -267,7 +267,7 @@ impl CustomOp2 for OmniScores {
             || width != dim
             || keys == 0
             || self.keys.end > tokens
-            || tokens > 4096
+            || tokens > 131_072
             || matrices * rows * keys > (128 << 20) / std::mem::size_of::<f32>()
             || !q.device.same_device(&k.device)
         {

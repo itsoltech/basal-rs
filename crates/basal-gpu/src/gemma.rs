@@ -669,10 +669,7 @@ impl GemmaBackend {
         crate::inference::check_plan(plan)?;
         let expected = if self.packed_experts {
             crate::KernelSet::GemmaExpertCompactV1
-        } else if matches!(plan.kernel_set(), crate::KernelSet::GemmaOmniV1 | crate::KernelSet::GemmaOmniV2)
-            && self.table_offload()
-            && self.two_way.is_some()
-        {
+        } else if plan.kernel_set().omni_ops().is_some() && self.table_offload() && self.two_way.is_some() {
             plan.kernel_set()
         } else {
             crate::KernelSet::V1
@@ -1218,7 +1215,7 @@ impl GemmaBackend {
         Ok((key, value, query))
     }
 
-    // Full two-way text prefill. Pack the GQA group into query rows so each
+    // Two-way text or one causal chunk including its cached prefix. Pack the GQA group into query rows so each
     // prompt/KV head needs just one K and V matrix for both batched products.
     #[cfg(feature = "cuda")]
     fn omni_long_attention(
@@ -1231,31 +1228,36 @@ impl GemmaBackend {
         let (batch, n, heads, dim) = q.dims4()?;
         let matrices = batch * c.kv_heads;
         let group = heads / c.kv_heads;
-        let key = kv.k.transpose(1, 2)?.reshape((matrices, n, dim))?;
+        let k_len = kv.k.dim(1)?;
+        // For a causal chunk the last query is at the end of the cached sequence.
+        let past = k_len - n;
+        let key = kv.k.transpose(1, 2)?.reshape((matrices, k_len, dim))?;
         let value = crate::gemma_ops::attention_pack(&kv.v, c.kv_heads, false)?;
-        // At most 4096 tokens across the batch and eight query heads, so
-        // each FP32 score/probability tile is at most 64 MiB (512 rows/head).
-        let tile = if c.sliding { 256 } else { QUERY_TILE };
+        // Sliding tiles see at most 768 keys. Bound each full attention tile
+        // to 128 MiB of FP32 scores even with a long global KV prefix.
+        let tile = if c.sliding { 256 } else { QUERY_TILE.min((128 << 20) / (batch * heads * k_len * 4)) };
         let mut tiles = Vec::with_capacity(n.div_ceil(tile));
         for start in (0..n).step_by(tile) {
             let len = tile.min(n - start);
             // Keep at most one extra key on the left to align the window.
             // The per-row causal mask also hides right padding from live queries.
-            let (first, end) =
-                if c.sliding { (start.saturating_sub(self.cfg.sliding_window), start + len) } else { (0, n) };
+            let query_start = past + start;
+            let first = if c.sliding { query_start.saturating_sub(self.cfg.sliding_window) } else { 0 };
+            let end = if c.sliding || !mask.two_way { query_start + len } else { n };
             let keys = end - first;
             let query = q.narrow(1, start, len)?.transpose(1, 2)?.reshape((matrices, group * len, dim))?;
             let scores =
                 crate::gemma_ops::omni_scores(&query, &key, first..end)?.reshape((batch * heads, len, keys))?;
             drop(query);
-            let probs = if c.sliding {
+            let probs = if c.sliding || !mask.two_way {
                 crate::fused::gemma_masked_softmax(
                     &scores,
                     mask.device_groups,
                     crate::fused::GemmaMask {
-                        query_start: start,
+                        // Both coordinates are relative to kv.start.
+                        query_start,
                         key_start: first,
-                        window: self.cfg.sliding_window,
+                        window: if c.sliding { self.cfg.sliding_window } else { 0 },
                         use_groups: false,
                     },
                 )?
@@ -1294,16 +1296,27 @@ impl GemmaBackend {
         // The tile bound below includes the full batch, so score workspace stays bounded.
         let k_len = kv.k.dim(1)?;
         #[cfg(feature = "cuda")]
-        if self.ops == GemmaOps::OmniLongBf16
+        let two_way_tile = matches!(self.ops, GemmaOps::OmniLongBf16 | GemmaOps::OmniDocumentBf16)
             && mask.two_way
-            && !mask.last_only
-            && !mask.has_image_groups
-            && mask.positions.is_none()
             && offset == 0
             && kv.start == 0
             && n == k_len
             && (257..=Self::OMNI_LONG_LIMIT).contains(&n)
-            && batch <= Self::OMNI_LONG_LIMIT / n
+            && batch <= Self::OMNI_LONG_LIMIT / n;
+        #[cfg(feature = "cuda")]
+        let causal_tile = self.ops == GemmaOps::OmniDocumentBf16
+            && !mask.two_way
+            && batch == 1
+            && (2..=2048).contains(&n)
+            && k_len <= 131_072
+            && kv.start <= offset
+            && n <= k_len
+            && offset - kv.start == k_len - n;
+        #[cfg(feature = "cuda")]
+        if (two_way_tile || causal_tile)
+            && !mask.last_only
+            && !mask.has_image_groups
+            && mask.positions.is_none()
             && attention_dtype == DType::F32
             && q.dtype() == DType::BF16
             && kv.k.dtype() == DType::BF16
@@ -1329,7 +1342,9 @@ impl GemmaBackend {
             let window = if c.sliding { self.cfg.sliding_window } else { 0 };
             return Ok(crate::gemma_ops::expert_attention(q, &kv.k, &kv.v, window, mask.two_way)?);
         }
-        let group_readout = self.packed_experts || (self.chunk_long && k_len > Self::LONG_PROMPT);
+        let group_readout = self.packed_experts
+            || (self.chunk_long && k_len > Self::LONG_PROMPT)
+            || (self.ops == GemmaOps::OmniDocumentBf16 && !mask.two_way);
         if group_readout && batch == 1 && n == 1 && c.heads > c.kv_heads {
             return self.grouped_readout(q, kv, c, offset, mask);
         }
@@ -1547,10 +1562,17 @@ impl GemmaBackend {
         let (batch, tokens, _) = x.dims3()?;
         let collapse_limit = match self.ops {
             GemmaOps::OmniBf16 => self.cfg.sliding_window.min(256),
-            GemmaOps::OmniLongBf16 => Self::OMNI_LONG_LIMIT,
+            GemmaOps::OmniLongBf16 | GemmaOps::OmniDocumentBf16 => Self::OMNI_LONG_LIMIT,
             _ => 0,
         };
-        let collapse = prompt.two_way
+        // One causal sequence per chunk, with no right padding. The cache
+        // holds only producer layers. Later layers cannot affect future chunks.
+        let document = self.ops == GemmaOps::OmniDocumentBf16
+            && !prompt.two_way
+            && batch == 1
+            && readouts == [tokens - 1]
+            && (offset > 0 || cache_next);
+        let collapse = (prompt.two_way || document)
             && media.is_none()
             && (2..=collapse_limit).contains(&tokens)
             && self.range.len() == self.cfg.layers.len();
@@ -1558,7 +1580,7 @@ impl GemmaBackend {
         // Share one [batch, 1, 1, keys] mask across all reduced sliding layers.
         // When every live prefix fits the window, right padding alone suffices.
         let window = self.cfg.sliding_window;
-        let last_window = if last_kv.is_some() && readouts.iter().any(|&last| last >= window) {
+        let last_window = if prompt.two_way && last_kv.is_some() && readouts.iter().any(|&last| last >= window) {
             let mut rows = vec![f32::NEG_INFINITY; batch * tokens];
             for (row, &last) in rows.chunks_exact_mut(tokens).zip(readouts) {
                 let end = last + 1;
@@ -1659,7 +1681,8 @@ impl GemmaBackend {
                 // A narrow view alone would keep the whole residual live through attention.
                 x = x.narrow(1, first, 1)?.force_contiguous()?;
             }
-            let attended = self.attention(&query, &kv, c, offset + first, &mask, &l.head_map)?;
+            let position = if reduced && document { offset + readouts[0] } else { offset + first };
+            let attended = self.attention(&query, &kv, c, position, &mask, &l.head_map)?;
             drop(query);
             if !c.shared_kv && cache_next {
                 let keep =
@@ -1688,7 +1711,7 @@ impl GemmaBackend {
                 };
                 x = select(&x)?;
                 short_ple = ple.map(select).transpose()?;
-                positions_ro.extend(readouts.iter().map(|&p| p as u32));
+                positions_ro.extend(readouts.iter().map(|&p| (offset + p) as u32));
                 rotations.clear();
                 select(&attended)?
             } else {
@@ -1702,9 +1725,12 @@ impl GemmaBackend {
             gates.checkpoint()?;
             Ok(x)
         };
+        // Intermediate chunks only populate the cache. Their returned
+        // hidden state is discarded by read_prompt before the final readout.
+        let layers = if cache_next { last_kv.map(|i| i + 1) } else { None }.unwrap_or(self.range.len());
         match &self.weights.get().varloop {
             Some(vl) => vl.forward(self, x, prompt.codes, run),
-            None => (0..self.range.len()).try_fold(x, |h, i| run(i, h, None, None)),
+            None => (0..layers).try_fold(x, |h, i| run(i, h, None, None)),
         }
     }
 
@@ -1814,7 +1840,14 @@ impl GemmaBackend {
         gates: &mut StageGates<'_>,
     ) -> Result<Vec<Vec<f32>>> {
         ensure!(!prompts.is_empty() && prompts.len() <= 32, "Gemma batch size");
-        let alignment = if two_way {
+        let alignment = if two_way
+            && self.ops == GemmaOps::OmniDocumentBf16
+            && self.cfg.hidden == 2560
+            && prompts.iter().any(|(ids, _)| ids.len() > 256)
+        {
+            // Mini W8A16 projects complete 32-row tiles.
+            32
+        } else if two_way {
             self.two_way_alignment()
         } else if self.optimized() {
             8
