@@ -131,10 +131,11 @@ struct Prompt<'a> {
 }
 
 struct AttentionMask<'a> {
-    /// Only the last live token queries the entire short, right-padded sequence.
+    /// Only the last live token in each row queries the full KV tensors.
     last_only: bool,
     two_way: bool,
     positions: Option<&'a [u32]>,
+    /// For last-only sliding attention this also masks keys before each row's window.
     padding: Option<&'a Tensor>,
     groups: &'a [Option<usize>],
     #[cfg(feature = "cuda")]
@@ -668,8 +669,11 @@ impl GemmaBackend {
         crate::inference::check_plan(plan)?;
         let expected = if self.packed_experts {
             crate::KernelSet::GemmaExpertCompactV1
-        } else if plan.kernel_set() == crate::KernelSet::GemmaOmniV1 && self.table_offload() && self.two_way.is_some() {
-            crate::KernelSet::GemmaOmniV1
+        } else if matches!(plan.kernel_set(), crate::KernelSet::GemmaOmniV1 | crate::KernelSet::GemmaOmniV2)
+            && self.table_offload()
+            && self.two_way.is_some()
+        {
+            plan.kernel_set()
         } else {
             crate::KernelSet::V1
         };
@@ -717,7 +721,7 @@ impl GemmaBackend {
             };
             if let Some(w) = weight.or(unit.as_ref()).filter(|w| w.dtype() == x.dtype()) {
                 #[cfg(feature = "cuda")]
-                if self.ops == GemmaOps::OmniBf16
+                if self.ops.omni_kernels().is_some()
                     && x.dtype() == DType::BF16
                     && matches!(w.elem_count(), 256 | 512 | 1536 | 2560)
                 {
@@ -1062,7 +1066,7 @@ impl GemmaBackend {
         start: usize,
     ) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
-        let short = self.ops == GemmaOps::OmniBf16
+        let short = self.ops.omni_kernels().is_some()
             && mask.two_way
             && !mask.has_image_groups
             && mask.positions.is_none()
@@ -1071,8 +1075,8 @@ impl GemmaBackend {
             && kv.start == 0
             && (mask.last_only || scores.dim(1)? == scores.dim(2)?)
             && scores.dim(2)? <= self.cfg.sliding_window.min(256);
-        // Only global attention sees future text. Right padding is already
-        // invisible to all live queries in causal sliding-window layers.
+        // Full sliding queries use the positional mask below. After collapse the
+        // per-row mask already accounts for both the window and right padding.
         if mask.two_way && (!c.sliding || mask.last_only) {
             let masked;
             let scores = if let Some(padding) = mask.padding {
@@ -1464,15 +1468,30 @@ impl GemmaBackend {
         };
         let mut rotations = Vec::new();
         // After the last KV producer, shared layers cannot change other tokens' keys or values.
-        // On a whole short text row, the final query sees every non-padding key even in sliding layers.
-        let (_, tokens, _) = x.dims3()?;
-        let collapse = self.ops == GemmaOps::OmniBf16
-            && prompt.two_way
+        let (batch, tokens, _) = x.dims3()?;
+        let collapse_limit = match self.ops {
+            GemmaOps::OmniBf16 => self.cfg.sliding_window.min(256),
+            GemmaOps::OmniLongBf16 => Self::LONG_PROMPT,
+            _ => 0,
+        };
+        let collapse = prompt.two_way
             && media.is_none()
-            && tokens > 1
-            && tokens <= self.cfg.sliding_window.min(256)
+            && (2..=collapse_limit).contains(&tokens)
             && self.range.len() == self.cfg.layers.len();
         let last_kv = if collapse { self.cfg.layers.iter().rposition(|c| !c.shared_kv) } else { None };
+        // Share one [batch, 1, 1, keys] mask across all reduced sliding layers.
+        // When every live prefix fits the window, right padding alone suffices.
+        let window = self.cfg.sliding_window;
+        let last_window = if last_kv.is_some() && readouts.iter().any(|&last| last >= window) {
+            let mut rows = vec![f32::NEG_INFINITY; batch * tokens];
+            for (row, &last) in rows.chunks_exact_mut(tokens).zip(readouts) {
+                let end = last + 1;
+                row[end.saturating_sub(window)..end].fill(0.0);
+            }
+            Some(Tensor::from_vec(rows, (batch, 1, 1, tokens), &self.dev)?)
+        } else {
+            None
+        };
         let mut short_ple = None;
         let mut positions_ro = Vec::new();
 
@@ -1558,7 +1577,8 @@ impl GemmaBackend {
                 Some(f) => f.update_kv(kv)?,
                 None => kv,
             };
-            let mask = AttentionMask { positions, last_only: reduced, ..mask };
+            let padding = if reduced && c.sliding { last_window.as_ref().or(mask.padding) } else { mask.padding };
+            let mask = AttentionMask { positions, padding, last_only: reduced, ..mask };
             if readout && n > 1 {
                 // A narrow view alone would keep the whole residual live through attention.
                 x = x.narrow(1, first, 1)?.force_contiguous()?;
@@ -1704,7 +1724,7 @@ impl GemmaBackend {
     }
 
     fn two_way_alignment(&self) -> usize {
-        if self.ops == GemmaOps::OmniBf16 {
+        if self.ops.omni_kernels().is_some() {
             64
         } else {
             1
@@ -2255,8 +2275,8 @@ impl Backend for GemmaBackend {
             description["encoder_weights"] = Value::Null;
             description["encoder_compute"] = Value::Null;
         }
-        if self.ops == GemmaOps::OmniBf16 {
-            description["attention_kernel"] = json!(crate::KernelSet::GemmaOmniV1.id());
+        if let Some(kernels) = self.ops.omni_kernels() {
+            description["attention_kernel"] = json!(kernels.id());
         }
         if self.expert_fused() {
             description["attention_kernel"] = json!(basal_core::calibration::EXPERT_ATTENTION_KERNEL);

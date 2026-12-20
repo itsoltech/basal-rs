@@ -971,7 +971,7 @@ fn planned_engine_from_manifest(
     // Validate architecture-specific quantization and split constraints before any weight is read.
     config::check_architecture(&manifest, quantization, g.layer_split.is_some())?;
     let readout = g.readout()?;
-    let profile = models::execution_profile(&manifest, g.model_options.omni_last_token);
+    let profile = models::execution_profile(&manifest, &g.model_options);
     let kernels = Kernels::parse(&g.kernels)?;
     // Before precision/device/GEMM work below, heads are validated from the exact published model.
     if g.model_options.exits_enabled() {
@@ -1703,7 +1703,7 @@ fn run() -> Result<()> {
                 }
                 let device = placement.first_device();
                 let precision = config::model_precision(mc.model_options.effective_dtype(&mc.dtype), manifest, device)?;
-                let profile = models::execution_profile(manifest, mc.model_options.omni_last_token);
+                let profile = models::execution_profile(manifest, &mc.model_options);
                 let table = gemm_artifact::resolve(
                     &gemm_artifact::TableRequest::parse(&mc.gemm_table)?,
                     manifest,

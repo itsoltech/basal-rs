@@ -50,6 +50,10 @@ pub(crate) struct ModelOptions {
     #[arg(long)]
     #[serde(default)]
     pub omni_last_token: bool,
+    /// Extend the Omni BF16 profile through 4096 two-way tokens (changes numerics)
+    #[arg(long, conflicts_with = "omni_last_token")]
+    #[serde(default)]
+    pub omni_long_token: bool,
     /// Two-way Gemma on one CUDA GPU: keep the first N layers' MLP or expert weights and
     /// the per-layer token embedding (if present) in host RAM. Transfers on each forward.
     #[arg(long)]
@@ -126,9 +130,13 @@ impl ModelOptions {
         self.mode.as_deref() == Some("int8")
     }
 
+    pub(crate) fn omni_profile(&self) -> bool {
+        self.omni_last_token || self.omni_long_token
+    }
+
     /// The optional profile uses BF16 reductions even on GPUs where Nano defaults to FP16.
     pub(crate) fn effective_dtype<'a>(&self, dtype: &'a str) -> &'a str {
-        if self.omni_last_token && dtype == "auto" {
+        if self.omni_profile() && dtype == "auto" {
             "bf16"
         } else {
             dtype
@@ -184,7 +192,7 @@ impl ModelOptions {
         self.mode.is_some()
             || self.has_edge_options()
             || self.table_offload.is_some()
-            || self.omni_last_token
+            || self.omni_profile()
             || self.gemma_host_layers.is_some()
             || self.exits_enabled()
             || self.think.is_some()
@@ -212,7 +220,10 @@ impl ModelOptions {
         self.edge_threads = cli.edge_threads.or(self.edge_threads);
         self.edge_gpu_mb = cli.edge_gpu_mb.or(self.edge_gpu_mb);
         self.edge_batch_tokens = cli.edge_batch_tokens.or(self.edge_batch_tokens);
-        self.omni_last_token |= cli.omni_last_token;
+        if cli.omni_profile() {
+            self.omni_last_token = cli.omni_last_token;
+            self.omni_long_token = cli.omni_long_token;
+        }
         if cli.table_offload.is_some() {
             self.table_offload.clone_from(&cli.table_offload);
         }
@@ -297,8 +308,12 @@ impl ModelOptions {
             ensure!(!self.has_edge_options(), "--gguf and --edge-* options require --mode edge");
         }
         ensure!(
-            !self.omni_last_token || self.table_offload.as_deref() == Some("on"),
-            "omni_last_token requires --table-offload on"
+            !(self.omni_last_token && self.omni_long_token),
+            "choose only one of omni_last_token or omni_long_token"
+        );
+        ensure!(
+            !self.omni_profile() || self.table_offload.as_deref() == Some("on"),
+            "Omni last-token profiles require --table-offload on"
         );
         ensure!(!self.is_w8a16() || self.wants_tables(), "--mode int8 requires --table-offload on or auto");
         let thinking = self.thinking_enabled()?;

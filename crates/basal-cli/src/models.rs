@@ -708,9 +708,17 @@ pub(crate) fn fused_compact(name: &str) -> Option<ModelId> {
 static OMNI_LAST_TOKEN: Profile =
     Profile { id: "omni-last-token.v1", kernel_set: KernelSet::GemmaOmniV1, ..GEMMA_TWO_WAY };
 
+static OMNI_LONG_TOKEN: Profile =
+    Profile { id: "omni-last-token.v2", kernel_set: KernelSet::GemmaOmniV2, ..GEMMA_TWO_WAY };
+
 /// Select explicitly before resolving GEMM tables or freezing the execution plan.
-pub(crate) fn execution_profile(manifest: &ModelManifest, omni_last_token: bool) -> &'static Profile {
-    if omni_last_token {
+pub(crate) fn execution_profile(
+    manifest: &ModelManifest,
+    options: &crate::model_options::ModelOptions,
+) -> &'static Profile {
+    if options.omni_long_token {
+        &OMNI_LONG_TOKEN
+    } else if options.omni_last_token {
         &OMNI_LAST_TOKEN
     } else {
         profile_for(manifest)

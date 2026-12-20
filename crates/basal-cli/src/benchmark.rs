@@ -624,7 +624,7 @@ fn execute(
     let resolved = crate::gemm_artifact::resolve(
         &crate::gemm_artifact::TableRequest::parse(&config.gemm_table)?,
         &manifest,
-        crate::models::execution_profile(&manifest, g.model_options.omni_last_token),
+        crate::models::execution_profile(&manifest, &g.model_options),
         precision,
         &crate::config::default_gemm_cache(),
         &devices,
