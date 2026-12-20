@@ -133,16 +133,35 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
     let mut entry = super::metadata_for_model(engine);
     let config = engine.backend.describe();
     let cache = engine.backend.cache_stats().unwrap_or_default();
-    let identifier = manifest.model_content_id()?;
+    let edge = manifest.is_edge();
+    let w8a16 = manifest.is_int8_w8a16();
     entry["engine_version"] = concat!("basal-rs/", env!("CARGO_PKG_VERSION")).into();
-    entry["model_content"] = json!(identifier);
-    entry["model_weights"] = identifier.into();
+    entry["model_content"] = manifest.model_content_id()?.into();
+    if edge || w8a16 || config["backend"] == "edge" || config["quantization"] == "int8_w8a16" {
+        ensure!(
+            manifest.matches_projection_mode(&config),
+            "weight source or quantization differs from the loaded backend"
+        );
+    }
+    entry["model_weights"] = if edge { Value::Null } else { entry["model_content"].clone() };
     entry["revision"] = basal_core::calibration::snapshot_identity(&manifest.dir).map(|(_, rev)| rev).into();
     entry["model_files"] = manifest.calibration_provenance.model_files.clone().into();
     entry["calibration_sha256"] = manifest.calibration_provenance.content_sha256.clone().into();
-    entry["device"] = config["backend"].clone();
+    entry["device"] = if edge { config["device"].clone() } else { config["backend"].clone() };
+    entry["edge_threads"] = if edge { config["edge_threads"].clone() } else { Value::Null };
     entry["dtype"] = config.get("precision").unwrap_or(&config["activations"]).clone();
     entry["quant"] = config.get("quantization").unwrap_or(&config["weights"]).clone();
+    if edge {
+        // The model directory supplies the tokenizer. Only the external GGUF identifies the weights.
+        entry["mode"] = "edge".into();
+        entry["gguf"] = entry["model_content"].clone();
+        entry["serving_numerics"] = json!({
+            "gpu": null, "graph_memory_gb": null, "graph_shapes": null, "edge": config["edge"]
+        });
+    } else if w8a16 {
+        // basal-calibrate --url selects CALIBRATION.int8_w8a16.json from the mode and resolved quant.
+        entry["mode"] = "int8".into();
+    }
     // The upstream fitter keeps attn and think in the signature and drops unknown top-level fields.
     let plan = manifest.execution_plan_sha256.as_deref().context("missing serving execution plan identity")?;
     entry["attn"] = json!({
@@ -150,6 +169,11 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
         "readout": config["readout"], "fused": config["fused_rope"], "products": config["attention_products"],
         "execution_plan_sha256": plan,
     });
+    if config["table_offload"] == true {
+        entry["table_offload"] = true.into();
+        // Also bind offload when it leaves the resolved quantization unchanged.
+        entry["attn"]["table_offload"] = true.into();
+    }
     if entry["think"].is_object() {
         let mut thinking = engine.thinking_profile();
         let identity = thinking.pointer_mut("/sources/execution_plan").context("missing thinking execution plan")?;
