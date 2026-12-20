@@ -164,6 +164,9 @@ pub struct ModelConfig {
     /// Milliseconds to wait for returning clients after a concurrent batch (0 disables coalescing).
     #[serde(default)]
     pub batch_window_ms: Option<u64>,
+    /// Replay eligible online choices in isolation near the operator's confidence threshold.
+    #[serde(default, deserialize_with = "read_recheck")]
+    pub(crate) recheck: Option<crate::serve::recheck::Recheck>,
     #[serde(default = "default_schedule")]
     pub schedule: Schedule,
     /// Requests above this many packed tokens run in this model's long lane (0 = none).
@@ -185,6 +188,17 @@ pub struct ModelConfig {
     /// Explicit evidence and memory limits of background batch execution; disabled by default.
     #[serde(default)]
     pub(crate) batch_profile: crate::serve::batches::config::BackgroundProfileConfig,
+}
+
+fn read_recheck<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::serve::recheck::Recheck>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Band {
+        threshold: f64,
+        margin: f64,
+    }
+    let Band { threshold, margin } = Band::deserialize(d)?;
+    crate::serve::recheck::Recheck::new(threshold, margin).map(Some).map_err(serde::de::Error::custom)
 }
 
 fn default_addr() -> SocketAddr {
@@ -254,6 +268,12 @@ impl ModelConfig {
         }
         if options.wants_tables() {
             ensure!(self.inference_mode != "balanced", "Gemma table offload does not support balanced inference");
+        }
+        if self.recheck.is_some() {
+            ensure!(
+                options.omni_profile() && !options.no_calibration,
+                "recheck requires a calibrated omni_last_token or omni_long_token profile"
+            );
         }
         if options.omni_profile() {
             ensure!(

@@ -70,6 +70,17 @@ pub(crate) struct Features {
     pub(super) cache: Option<response_cache::ResponseCache>,
 }
 
+impl Features {
+    pub(crate) fn check_recheck(&self) -> Result<()> {
+        ensure!(self.cache.is_none(), "recheck cannot be combined with a response cache");
+        ensure!(
+            self.reread.is_none() && self.decision_rules.is_none(),
+            "recheck cannot be combined with reread or decision rules"
+        );
+        Ok(())
+    }
+}
+
 impl Default for Features {
     fn default() -> Self {
         Self {

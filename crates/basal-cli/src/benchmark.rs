@@ -157,6 +157,7 @@ impl Server {
             max_batch_tokens: options.max_batch_tokens,
             schedule: options.schedule,
             long_tokens: options.long_tokens,
+            recheck: None,
             batch_profile: None,
             batch_qualification: crate::serve::batches::config::BackgroundQualification::not_configured(),
         };

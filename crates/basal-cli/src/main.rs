@@ -1586,6 +1586,9 @@ fn run() -> Result<()> {
                 .collect::<Result<Vec<_>, _>>()?;
             for m in &mut c.models {
                 m.check_serving_mode()?;
+                if m.recheck.is_some() {
+                    api.check_recheck()?;
+                }
                 if m.model_options.is_edge() {
                     anyhow::ensure!(batch_settings.is_none(), "Edge does not support background batches");
                     m.long_tokens = 0;
@@ -1762,6 +1765,14 @@ fn run() -> Result<()> {
                         let scheduling = planned.scheduling_with_window(mc.batch_window_ms);
                         (planned.engine, scheduling)
                     };
+                    if mc.recheck.is_some() {
+                        let choice = basal_core::QType::Choice;
+                        anyhow::ensure!(
+                            engine.manifest.temperatures.contains_key(&choice)
+                                || engine.manifest.temperature_buckets.get(&choice).is_some_and(|t| !t.is_empty()),
+                            "recheck requires choice calibration"
+                        );
+                    }
                     engine.forward_max_tokens = mc.max_batch_tokens;
                     engine.set_reread(api.reread)?;
                     if let Some(path) = &api.decision_rules {
@@ -1787,6 +1798,7 @@ fn run() -> Result<()> {
                 served.push(serve::ServedModel {
                     replicas,
                     max_batch_tokens: mc.max_batch_tokens,
+                    recheck: mc.recheck,
                     schedule: mc.schedule,
                     long_tokens: mc.long_tokens,
                     batch_profile,
