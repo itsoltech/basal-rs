@@ -297,7 +297,7 @@ impl CustomOp2 for OmniProduct {
             || !matches!(dim, 256 | 512)
             || keys == 0
             || tokens > 131_072
-            || matrices * rows * keys > (128 << 20) / std::mem::size_of::<f32>()
+            || matrices * rows * keys > (512 << 20) / std::mem::size_of::<f32>()
             || !q.device.same_device(&k.device)
         {
             candle_core::bail!("invalid Omni attention tile");

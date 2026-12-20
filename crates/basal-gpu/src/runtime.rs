@@ -141,7 +141,7 @@ impl RuntimeBackend {
                     !media
                         && quantization == Quantization::None
                         && (plan.kernel_set() == crate::KernelSet::V1
-                            || plan.kernel_set() == crate::KernelSet::GemmaOmniV4),
+                            || plan.kernel_set() == crate::KernelSet::GemmaOmniV5),
                     "Gemma table offload requires text input, quantization none and a compatible Gemma kernel set"
                 );
                 anyhow::ensure!(

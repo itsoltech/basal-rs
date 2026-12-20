@@ -90,7 +90,7 @@ impl Candidate {
         // The published Max and Expert Compact calibration is tied to their fused CUDA execution.
         let compact = measured["model"]["name"].as_str().and_then(crate::models::fused_compact).is_some();
         // Accurate attention would switch away from the measured Omni profile.
-        let omni = plan["kernel_set"] == basal_gpu::KernelSet::GemmaOmniV4.id();
+        let omni = plan["kernel_set"] == basal_gpu::KernelSet::GemmaOmniV5.id();
         if cfg!(feature = "cuda") && self.gpu.inference_mode == "auto" && !compact && !omni {
             add("accurate_attention", |c| c.gpu.inference_mode = "accurate".into());
             if plan["policy"]["family"] == "llama"
