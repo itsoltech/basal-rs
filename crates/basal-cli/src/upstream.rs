@@ -47,15 +47,15 @@ pub(crate) enum Command {
     FuseAdapter(Arguments),
     /// Fold a calibration temperature into a checkpoint (Python)
     FoldTemperature(Arguments),
-    /// Run basal-engine 3.0.6 directly (Python, including FP8, dual reading, LoopCD, adapters and reread)
+    /// Run basal-engine 3.0.7 directly (Python, including Edge, W8A16, FP8, dual reading, LoopCD, adapters and reread)
     ServeUpstream(Arguments),
 }
 
-pub(crate) const VERSION: &str = "3.0.6";
-pub(crate) const RELEASE_DATE: &str = "2026-12-14";
+pub(crate) const VERSION: &str = "3.0.7";
+pub(crate) const RELEASE_DATE: &str = "2026-12-18";
 
 const SETUP: &str =
-    "Set BASAL_PYTHON to the absolute path of a Python interpreter with basal-engine==3.0.6 and basal-sdk==3.0.6. \
+    "Set BASAL_PYTHON to the absolute path of a Python interpreter with basal-engine==3.0.7 and basal-sdk==3.0.7. \
                      Then use --help for the upstream options. See docs/TOOLS.md.";
 
 #[derive(clap::Args)]

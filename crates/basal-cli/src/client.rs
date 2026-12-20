@@ -49,7 +49,7 @@ impl InputFormat {
 pub(super) struct ClientArgs {
     #[command(flatten)]
     model_options: crate::model_options::ModelOptions,
-    /// Use native Basal 3.0.6 (/v1/basal over HTTP) instead of TypeSafe System One
+    /// Use native Basal 3.0.7 (/v1/basal over HTTP) instead of TypeSafe System One
     #[arg(long)]
     upstream: bool,
     /// Question about stdin; noul by default, or choice/score/multi with options below
@@ -128,9 +128,9 @@ pub(super) struct ClientArgs {
     /// Local CUDA GEMM table (default: same automatic table selection as serve)
     #[arg(long, requires = "local")]
     gemm_table: Option<PathBuf>,
-    /// Local GPU: CUDA device ordinal among the visible GPUs (Metal and Intel: 0)
-    #[arg(long, default_value_t = 0, requires = "local")]
-    device: usize,
+    /// Local GPU ordinal (default 0, Metal and Intel require 0). For Edge use --edge-device.
+    #[arg(long, requires = "local")]
+    device: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -271,7 +271,7 @@ fn answer_value(response: &Value) -> Result<&Value, Failure> {
 
 pub(super) fn run(args: ClientArgs) -> Result<u8> {
     args.model_options.validate()?;
-    ensure!(args.local || !args.model_options.is_set(), "prompt/calibration/auto-order options require --local");
+    ensure!(args.local || !args.model_options.is_set(), "model execution and calibration options require --local");
     let format = args.input.unwrap_or(if args.request.is_some() { InputFormat::Json } else { InputFormat::Text });
     ensure!((1..=256).contains(&args.jobs), "--jobs must be between 1 and 256");
     ensure!(args.timeout > 0 && args.timeout <= 86400, "--timeout must be between 1 and 86400 seconds");
@@ -298,9 +298,9 @@ pub(super) fn run(args: ClientArgs) -> Result<u8> {
         Requests::validate_pointer(pointer)?;
     }
     let requests = Requests::new(&args)?;
-    // The Linux launcher delegates only local execution. HTTP works without CUDA libraries or a GPU.
+    // HTTP and Edge do not need the CUDA build of basal.
     #[cfg(all(target_os = "linux", not(feature = "cuda")))]
-    if args.local {
+    if args.local && !args.model_options.is_edge() {
         use std::os::unix::process::CommandExt;
         if let Some(bin) = crate::paths::cuda_binary() {
             let error = crate::cuda_command(&bin).args(std::env::args_os().skip(1)).exec();
@@ -500,7 +500,9 @@ fn run_local(
 fn load_local(args: &ClientArgs, name: &str) -> Result<basal_core::Engine<crate::GpuBackend>> {
     let mut model = crate::config::model_ref(name)?;
     model.model_options = args.model_options.clone();
-    model.dtype = args.dtype.clone();
+    model.dtype.clone_from(&args.dtype);
+    model.inference_mode.clone_from(&args.inference_mode);
+    model.device = args.device;
     model.media = args.media;
     if args.orders.is_some() {
         model.orders.clone_from(&args.orders);
@@ -508,32 +510,15 @@ fn load_local(args: &ClientArgs, name: &str) -> Result<basal_core::Engine<crate:
     if let Some(table) = &args.gemm_table {
         model.gemm_table = table.display().to_string();
     }
+    model.check_serving_mode()?;
     let dir = crate::config::model_dir(&model)?;
-    let manifest = args.model_options.load_manifest(&dir, model.orders.as_deref(), &model.source_name())?;
-    args.model_options.check_think_execution(
-        basal_gpu::Kernels::Fused,
-        basal_gpu::Quantization::None,
-        crate::parse_inference_mode(&args.inference_mode)?,
-        false,
-        crate::gemm_artifact::TableRequest::parse(&model.gemm_table)?.reproducibility(),
-    )?;
-    let thinking = args.model_options.load_thinking(&manifest)?;
-    let precision = crate::config::model_precision(&model.dtype, &manifest, args.device)?;
-    let table = crate::gemm_artifact::resolve(
-        &crate::gemm_artifact::TableRequest::parse(&model.gemm_table)?,
-        &manifest,
-        crate::models::profile_for(&manifest),
-        precision,
-        &crate::config::default_gemm_cache(),
-        &[args.device],
-    )?;
-    let table_path = table.path().map(std::path::Path::to_path_buf);
+    let source = model.source_name();
     let gpu = crate::GpuArgs {
-        model_options: args.model_options.clone(),
+        model_options: model.model_options,
         media: model.media,
-        orders: model.orders.clone(),
-        dtype: args.dtype.clone(),
-        inference_mode: args.inference_mode.clone(),
+        orders: model.orders,
+        dtype: model.dtype,
+        inference_mode: model.inference_mode,
         readout: "f32".into(),
         kernels: "fused".into(),
         quantization: None,
@@ -541,14 +526,20 @@ fn load_local(args: &ClientArgs, name: &str) -> Result<basal_core::Engine<crate:
         state_cache_mb: 0,
         state_store: Default::default(),
         tree_max_tokens: basal_core::engine::TREE_MAX_TOKENS,
-        gemm_table: table_path,
-        resolved_gemm: Some(table),
-        device: Some(args.device),
-        // `basal client --local` runs a model on one GPU
+        gemm_table: Some(model.gemm_table.into()),
+        resolved_gemm: None,
+        device: model.device,
         layer_split: None,
     };
-    let engine = crate::planned_engine_from_manifest(manifest, thinking, &gpu)?.engine;
-    if let Some(table) = gpu.resolved_gemm.as_ref().and_then(|r| r.table.as_ref()) {
+    if gpu.model_options.is_edge() {
+        return crate::gpu_engine_at(&dir, &gpu, &source);
+    }
+    crate::check_thinking_gpu_options(&gpu)?;
+    let manifest = gpu.model_options.load_manifest(&dir, gpu.orders.as_deref(), &source)?;
+    let thinking = gpu.model_options.load_thinking(&manifest)?;
+    let planned = crate::planned_engine_from_manifest(manifest, thinking, &gpu)?;
+    let engine = planned.engine;
+    if let Some(table) = &planned.plan.gemm().table {
         crate::config::check_gemm_coverage(&engine.manifest.name, &engine.backend.gemm_table_missing(), table)?;
     }
     Ok(engine)

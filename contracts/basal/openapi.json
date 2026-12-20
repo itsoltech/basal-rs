@@ -3,7 +3,7 @@
   "info": {
     "title": "Native Basal HTTP API for basal-rs SDKs",
     "version": "0.6.0",
-    "description": "Native basal-rs HTTP API, aligned with upstream 3.0.6. Named review cascades are a basal-rs extension. The /v1/systemone alias applies only in the upstream dialect. Model limits are available from /v1/capabilities. Criterion order matters. Evidence offsets count Unicode code points. The contract, engine and SDK packages are versioned independently.",
+    "description": "Native basal-rs HTTP API, aligned with upstream 3.0.7. Named review cascades are a basal-rs extension. The /v1/systemone alias applies only in the upstream dialect. Model limits are available from /v1/capabilities. Criterion order matters. Evidence offsets count Unicode code points. The contract, engine and SDK packages are versioned independently.",
     "license": {
       "name": "Apache-2.0"
     }
@@ -776,6 +776,26 @@
             "description": "Loaded rules metadata when available. The built-in rule also works without a rules file."
           },
           "context": {"type": ["object", "null"]},
+          "device": {"type": ["string", "null"]},
+          "edge_threads": {
+            "type": ["integer", "null"], "minimum": 1,
+            "description": "Resolved CPU thread count for Edge. Null for GPU and other backends."
+          },
+          "gguf": {
+            "type": ["string", "null"],
+            "description": "Edge GGUF content identifier. The model directory supplies tokenizer and calibration files."
+          },
+          "table_offload": {"type": "boolean", "description": "True when Gemma embedding and output tables stay on the host."},
+          "quant": {
+            "type": ["string", "object", "null"],
+            "description": "Resolved quantization. Mini in int8 mode with host tables reports int8_w8a16."
+          },
+          "serving_numerics": {
+            "type": "object",
+            "properties": {"edge": {"type": "string", "description": "Resolved Edge execution settings."}}
+          },
+          "model_content": {"type": ["string", "null"]},
+          "model_weights": {"type": ["string", "null"], "description": "Null for Edge with external GGUF weights."},
           "revision": {"type": ["string", "null"]},
           "model_files": {"type": ["string", "null"]}
         },
