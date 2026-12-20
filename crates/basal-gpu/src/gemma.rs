@@ -21,8 +21,16 @@ use crate::{GateOwners, Lineage, OnStage, Precision, Readout, StageGates};
 #[cfg(feature = "cuda")]
 mod fp8;
 mod moe;
+mod offload;
 mod packed;
 mod varloop;
+#[cfg(feature = "cuda")]
+mod w8a16;
+
+enum Placement {
+    Standard { media: bool, host_layers: usize },
+    Offloaded { w8a16: bool },
+}
 
 struct Layer {
     moe: Option<moe::Moe>,
@@ -46,6 +54,13 @@ struct Layer {
     head_map: Tensor,
 }
 
+#[cfg(feature = "cuda")]
+impl Layer {
+    fn projections(&self) -> impl Iterator<Item = &packed::Matrix> {
+        [&self.q, &self.o, &self.gate, &self.up, &self.down].into_iter().chain(self.k.iter()).chain(self.v.iter())
+    }
+}
+
 struct Weights {
     varloop: Option<varloop::VarLoop>,
     #[cfg(feature = "cuda")]
@@ -54,9 +69,10 @@ struct Weights {
     norm: Option<Tensor>,
     unit_norm: Tensor,
     layers: Vec<Layer>,
-    ple_embed: Option<Tensor>,
+    ple_embed: Option<packed::Embedding>,
     ple_projection: Option<Tensor>,
     ple_norm: Option<Tensor>,
+    w8a16: bool,
     encoders: Option<crate::gemma_encoders::Encoders>,
     #[cfg(feature = "cuda")]
     lt: Option<Arc<crate::cublaslt::Lt>>,
@@ -183,22 +199,40 @@ impl GemmaBackend {
         media: bool,
         host_layers: usize,
     ) -> Result<Self> {
+        Self::load_single(dir, cfg, precision, readout, device, Placement::Standard { media, host_layers })
+    }
+
+    /// Single-GPU Omni text inference with checkpoint-backed token, code and PLE rows.
+    /// Checkpoint shards must stay immutable throughout the backend's lifetime.
+    pub(crate) fn load_offloaded(
+        dir: &std::path::Path,
+        cfg: &GemmaConfig,
+        precision: Precision,
+        readout: Readout,
+        device: usize,
+        w8a16: bool,
+    ) -> Result<Self> {
+        ensure!(!cfg.text_only, "table offload requires a Gemma Omni checkpoint");
+        if w8a16 {
+            ensure!((cfg.hidden, cfg.layers.len()) == (2560, 42), "W8A16 requires Gemma Omni mini");
+            ensure!(precision == Precision::Bf16, "W8A16 requires BF16 precision");
+        }
+        Self::load_single(dir, cfg, precision, readout, device, Placement::Offloaded { w8a16 })
+    }
+
+    fn load_single(
+        dir: &std::path::Path,
+        cfg: &GemmaConfig,
+        precision: Precision,
+        readout: Readout,
+        device: usize,
+        placement: Placement,
+    ) -> Result<Self> {
         cfg.validate()?;
         ensure!(cfg!(feature = "cuda"), "Gemma 4 currently requires the CUDA backend");
         let dev = crate::gpu_device(device)?;
         ensure!(dev.is_cuda(), "Gemma 4 currently requires the CUDA backend");
-        Self::load_on(
-            dir,
-            cfg,
-            precision,
-            readout,
-            dev,
-            device,
-            media,
-            host_layers,
-            0..cfg.layers.len(),
-            Lineage::default(),
-        )
+        Self::load_on(dir, cfg, precision, readout, dev, device, placement, 0..cfg.layers.len(), Lineage::default())
     }
 
     #[expect(clippy::too_many_arguments, reason = "validated per-stage load placement and arithmetic")]
@@ -209,12 +243,23 @@ impl GemmaBackend {
         readout: Readout,
         dev: Device,
         device: usize,
-        media: bool,
-        host_layers: usize,
+        placement: Placement,
         range: Range<usize>,
         lineage: Lineage,
     ) -> Result<Self> {
         let start = Instant::now();
+        let (media, host_layers) = match placement {
+            Placement::Standard { media, host_layers } => (media, host_layers),
+            Placement::Offloaded { .. } => (false, 0),
+        };
+        let table_offload = matches!(placement, Placement::Offloaded { .. });
+        let w8a16 = matches!(placement, Placement::Offloaded { w8a16: true });
+        #[cfg(feature = "cuda")]
+        if w8a16 {
+            use candle_core::cuda_backend::WrapErr;
+            let (major, minor) = dev.as_cuda_device()?.cuda_stream().context().compute_capability().w()?;
+            ensure!(major >= 8, "W8A16 needs CUDA sm80 or newer, found {major}.{minor}");
+        }
         ensure!(!(media && cfg.text_only), "Cortex only supports text prompts");
         let two_way = TwoWay::load(dir)?;
         ensure!(
@@ -246,21 +291,28 @@ impl GemmaBackend {
             None
         };
         let paths = basal_core::checkpoint::files(dir)?;
-        // SAFETY: all checkpoint shards stay immutable for the mappings' lifetime. Mappings and readers
-        // remain local until tensors have been copied to owned device storage; loading is synchronous.
+        // SAFETY: checkpoint shards stay immutable. No mapped slice escapes this synchronous load.
+        // Offloaded tables retain their own file descriptors for later positional reads.
         let st = unsafe { candle_core::safetensors::MmapedSafetensors::multi(&paths) }
             .context("mapping Gemma checkpoint shards")?;
         let readers = paths.iter().map(|p| crate::TensorReader::open(p)).collect::<Result<Vec<_>>>()?;
         let mut locations = std::collections::HashMap::new();
-        for (index, reader) in readers.iter().enumerate() {
+        for reader in &readers {
             for name in reader.ranges.keys() {
                 ensure!(
-                    locations.insert(name.clone(), index).is_none(),
+                    locations.insert(name.as_str(), reader).is_none(),
                     "duplicate tensor {name} across checkpoint shards"
                 );
             }
         }
         let memory = crate::GpuMemoryProbe::candle(dev.clone());
+        let reader =
+            |name: &str| locations.get(name).copied().with_context(|| format!("checkpoint tensor {name} missing"));
+        let offload = |name: &str, shape: [usize; 2]| -> Result<packed::Embedding> {
+            crate::check(&st, name, &shape)?;
+            let table = offload::Table::new(reader(name)?, name, shape, precision.storage())?;
+            Ok(packed::Embedding::Offloaded(table))
+        };
         // Decoder and media weights load synchronously through the same Fn callback. Reuse its
         // byte buffer rather than faulting in a new allocation for every checkpoint tensor.
         let buffer = std::cell::RefCell::new(Vec::new());
@@ -268,8 +320,7 @@ impl GemmaBackend {
             crate::check(&st, name, shape)?;
             let mut data = buffer.try_borrow_mut().context("overlapping checkpoint weight loads")?;
             data.clear();
-            let index = locations.get(name).with_context(|| format!("checkpoint tensor {name} missing"))?;
-            readers[*index].read(name, &mut data)?;
+            reader(name)?.read(name, &mut data)?;
             // CUDA can convert BF16 to FP16 after transfer, avoiding a CPU conversion of every weight.
             // Require space for source and destination plus a margin; tight VRAM keeps the old host cast.
             // FP32 also retains its lower peak VRAM use during loading.
@@ -330,6 +381,13 @@ impl GemmaBackend {
                     let weight = fp8::Weight::new(&weight).with_context(|| format!("quantizing {prefix}.{name}"))?;
                     return Ok(packed::Matrix::Fp8(Box::new(weight)));
                 }
+                // Gemma4Graph._fp8_block keeps two BF16 layers at each end of mini's 42.
+                // Only attention and MLP projections pass here. PLE stays dense.
+                #[cfg(feature = "cuda")]
+                if w8a16 && (2..40).contains(&i) && shape.iter().all(|d| d.is_multiple_of(128)) {
+                    let weight = w8a16::Weight::new(&weight).with_context(|| format!("quantizing {prefix}.{name}"))?;
+                    return Ok(packed::Matrix::W8A16(Box::new(weight)));
+                }
                 Ok(packed::Matrix::dense(weight))
             };
             let qd = c.heads.checked_mul(c.head_dim).context("query dimension overflow")?;
@@ -384,6 +442,11 @@ impl GemmaBackend {
                 },
             });
         }
+        #[cfg(feature = "cuda")]
+        ensure!(
+            !w8a16 || layers.iter().flat_map(Layer::projections).any(|p| matches!(p, packed::Matrix::W8A16(_))),
+            "no W8A16-compatible Gemma projections"
+        );
         let packed_ple = cfg.layers.len().checked_mul(cfg.per_layer_input).context("PLE dimension overflow")?;
         let encoders = if media {
             // FP16 is a decoder precision; media towers retain their original BF16 weights and bounds.
@@ -393,6 +456,7 @@ impl GemmaBackend {
         };
         let weights = Weights {
             varloop,
+            w8a16,
             #[cfg(feature = "cuda")]
             lt: match (&dev, precision.compute()) {
                 (Device::Cuda(d), DType::F16 | DType::BF16) => Some(Arc::new(crate::cublaslt::Lt::new(d)?)),
@@ -402,7 +466,9 @@ impl GemmaBackend {
             empty_mask_group: Tensor::from_vec(vec![u32::MAX], 1, &dev)?,
             encoders,
             // Tied embedding: input on the first stage, code rows on the last. Middle stages need neither.
-            embed: if range.start == 0 || range.end == cfg.layers.len() {
+            embed: if table_offload {
+                Some(offload(&format!("{root}.embed_tokens.weight"), [cfg.vocab, h])?)
+            } else if range.start == 0 || range.end == cfg.layers.len() {
                 let key = format!("{root}.embed_tokens.weight");
                 let shape = &[cfg.vocab, h];
                 let compressed = packed
@@ -428,8 +494,12 @@ impl GemmaBackend {
                 None
             } else {
                 let key = format!("{root}.embed_tokens_per_layer.weight");
-                let shape = &[cfg.per_layer_vocab, packed_ple];
-                Some(if host_layers > 0 { host(&key, shape)? } else { load(&key, shape)? })
+                let shape = [cfg.per_layer_vocab, packed_ple];
+                Some(if table_offload {
+                    offload(&key, shape)?
+                } else {
+                    packed::Embedding::Dense(if host_layers > 0 { host(&key, &shape)? } else { load(&key, &shape)? })
+                })
             },
             ple_projection: if packed_ple == 0 {
                 None
@@ -444,8 +514,8 @@ impl GemmaBackend {
         };
         drop(buffer);
         #[cfg(feature = "cuda")]
-        if !fp8_layers.is_empty() {
-            // Publish the immutable FP8 buffers only after all quantization kernels have completed.
+        if !fp8_layers.is_empty() || w8a16 {
+            // Publish immutable buffers only after all quantization kernels have completed.
             dev.synchronize()?;
         }
         Ok(Self {
@@ -552,8 +622,7 @@ impl GemmaBackend {
                 readout,
                 dev,
                 stage.device,
-                media && range.start == 0,
-                0,
+                Placement::Standard { media: media && range.start == 0, host_layers: 0 },
                 range,
                 lineage.clone(),
             )?);
@@ -567,6 +636,10 @@ impl GemmaBackend {
 
     fn stages(&self) -> impl Iterator<Item = &Self> {
         std::iter::once(self).chain(self.following.iter())
+    }
+
+    fn table_offload(&self) -> bool {
+        matches!(self.weights.get().embed, Some(packed::Embedding::Offloaded(_)))
     }
 
     fn owners(&self) -> GateOwners {
@@ -804,10 +877,7 @@ impl GemmaBackend {
                 // The configuration was validated at load time; enumerate the actual resident projections.
                 let mut shapes = std::collections::BTreeSet::new();
                 for layer in &self.weights.get().layers {
-                    for weight in [&layer.q, &layer.o, &layer.gate, &layer.up, &layer.down]
-                        .into_iter()
-                        .chain([&layer.k, &layer.v].into_iter().filter_map(Option::as_ref))
-                    {
+                    for weight in layer.projections() {
                         if let Some(shape) = weight.gemm_table_shape() {
                             shapes.insert(shape);
                         }
@@ -1198,14 +1268,14 @@ impl GemmaBackend {
         }
         let (mut x, ple) = {
             let dt = self.precision.compute();
-            let indices = Tensor::from_slice(ids, ids.len(), &self.dev)?;
+            let mut indices = packed::Indices::new(ids);
             let mut x = self
                 .weights
                 .get()
                 .embed
                 .as_ref()
                 .context("Gemma embedding missing on this stage")?
-                .rows(&indices)?
+                .rows(&mut indices, &self.dev)?
                 .to_dtype(dt)?
                 .reshape((batch, n, self.cfg.hidden))?;
             x = (x * rounded((self.cfg.hidden as f64).sqrt(), dt))?;
@@ -1245,12 +1315,10 @@ impl GemmaBackend {
             let ple = if let (Some(embed), Some(proj), Some(w)) =
                 (&self.weights.get().ple_embed, &self.weights.get().ple_projection, &self.weights.get().ple_norm)
             {
-                let ple_indices = if matches!(ple_ids, Cow::Borrowed(_)) && embed.device().same_device(&self.dev) {
-                    indices
-                } else {
-                    Tensor::from_slice(ple_ids.as_ref(), ids.len(), embed.device())?
-                };
-                let identity = (embed.index_select(&ple_indices, 0)?.to_device(&self.dev)?.to_dtype(dt)?
+                if matches!(ple_ids, Cow::Owned(_)) {
+                    indices = packed::Indices::new(&ple_ids);
+                }
+                let identity = (embed.rows(&mut indices, &self.dev)?.to_dtype(dt)?
                     * rounded((self.cfg.per_layer_input as f64).sqrt(), dt))?
                 .reshape((batch, n, self.cfg.layers.len(), self.cfg.per_layer_input))?;
                 // Omni 2 uses Python scalars, with only the result rounded to the model dtype.
@@ -1504,14 +1572,13 @@ impl GemmaBackend {
 
     fn code_logits(&self, h: &Tensor, codes: &[u32]) -> Result<Tensor> {
         let h = h.to_dtype(DType::F32)?;
-        let code_ids = Tensor::from_slice(codes, codes.len(), &self.dev)?;
         let head = self
             .weights
             .get()
             .embed
             .as_ref()
             .context("Gemma embedding missing on this stage")?
-            .rows(&code_ids)?
+            .rows(&mut packed::Indices::new(codes), &self.dev)?
             .to_dtype(DType::F32)?;
         Ok(((h.matmul(&head.t()?)? / self.cfg.softcap)?.tanh()? * self.cfg.softcap)?)
     }
@@ -1877,6 +1944,11 @@ impl GemmaBackend {
         let discard = self.discard_unused_kv();
         let layers = &cfg.layers[self.range.clone()];
         let mut t = crate::Tally::default();
+        if self.table_offload() {
+            // Token, PLE and code gathers run in sequence. Allow a BF16 tile and its FP16 cast
+            // alongside the selected rows counted below.
+            t.add_n(2, offload::TILE_BYTES as u64);
+        }
         if first {
             // ids, embedding rows, cast, scaled; media span casts and concatenation; per-layer-input ids
             t.add(crate::prod(&[t_rows, 4]));
@@ -2100,6 +2172,13 @@ impl Backend for GemmaBackend {
         if self.host_layers > 0 {
             description["gemma_host_layers"] = json!(self.host_layers);
         }
+        if self.table_offload() {
+            description["table_offload"] = json!(true);
+        }
+        if self.weights.get().w8a16 {
+            description["quantization"] = json!("int8_w8a16");
+            description["gemm"] = json!("W8A16 for aligned interior attention and MLP projections");
+        }
         if !self.following.is_empty() {
             description["layer_split"] = json!({"stages": self.stages().map(|s| json!({"device":s.device,
                 "layers":[s.range.start,s.range.end], "embedding":s.weights.get().embed.is_some(),
@@ -2306,8 +2385,9 @@ impl Backend for GemmaBackend {
         let mask = (QUERY_TILE * 4) as u64;
         #[cfg(feature = "cuda")]
         let mask = 0u64;
+        let table = if self.table_offload() { offload::TILE_BYTES as u64 } else { 0 };
         Some(basal_core::planner::HostStaging {
-            fixed: 1 << 20,
+            fixed: (1 << 20) + table,
             per_token: (2 * 2 * head_dim * 4 * 2 + 64) as u64 + mask,
             per_row: 1024,
             per_readout: 128,
