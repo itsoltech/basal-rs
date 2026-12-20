@@ -243,18 +243,24 @@ Granica 4096 tokenów dotyczy całego promptu, razem z pytaniem i opcjami.
 Do tej długości model korzysta z uwagi dwukierunkowej. Po ostatniej
 warstwie tworzącej klucze i wartości silnik przetwarza tylko pozycję
 odczytu. Krótkie partie wyrównuje do wielokrotności 64 tokenów.
-Dłuższy dokument czyta przyczynowo w porcjach do 2048 tokenów.
+Dłuższy dokument czyta przyczynowo. Profil `omni-last-token.v5` dobiera
+wielkość porcji i limit pamięci kafla wyników QK przy starcie.
+
+| Nazwa urządzenia CUDA | Tokeny w porcji | Wyniki QK |
+|---|---:|---:|
+| `NVIDIA RTX 6000 Ada Generation` | 4096 | 512 MiB |
+| Pozostałe zgodne karty, w tym RTX 4060 | 2048 | 128 MiB |
+
 Warstwy globalne zachowują cały wcześniejszy kontekst. Warstwy przesuwne
 przenoszą między porcjami do 511 par kluczy i wartości. Silnik pomija
 końcowe warstwy w pośrednich porcjach. Limit kontekstu pozostaje bez zmian.
 
-Profil ma identyfikator `omni-last-token.v4`. Gdy globalny prefiks
-w danym fragmencie przekracza 32 768 kluczy, silnik odczytuje K i V
-bezpośrednio z bufora. Softmax liczy w FP32, zaokrągla prawdopodobieństwa
-do BF16 przed mnożeniem przez V i akumuluje wynik w FP32.
-Zobacz [pomiary do 131 072 tokenów](../reports/omni-auto-2026-12-20/README.md)
-oraz [porównanie z szybkimi trybami Basala 3.0.7](../reports/omni-four-2026-12-20/README.md)
-na RTX 4060 i RTX 6000 Ada, w tym zużycie pamięci i zgodność decyzji z FP32.
+W przyczynowych kaflach globalnych i przesuwnych oraz przy globalnym
+odczycie jednej pozycji silnik czyta K i V bezpośrednio z bufora.
+Softmax liczy w FP32, zaokrągla prawdopodobieństwa do BF16 przed
+mnożeniem przez V i akumuluje wynik w FP32. Wyniki mogą różnić się
+między kartami i względem v4. Zobacz [porównanie v4, v5 i Basala 3.0.7
+do 131 072 tokenów](../reports/omni-five-2026-12-20/README.md).
 
 Jeżeli używasz wcześniejszej wersji z tej gałęzi, usuń z poleceń
 `--omni-last-token`, `--omni-long-token` i `--omni-document` oraz z YAML

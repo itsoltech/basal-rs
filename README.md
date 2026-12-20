@@ -189,6 +189,10 @@ działają bez Pythona. Przykłady dotyczą [bieżących źródeł](#budowanie).
 Porównujemy wykonanie tych samych modeli Basal przez dwa silniki inferencji.
 Poniższe wyniki opisują wydajność runtime'u i zgodność z upstream;
 zdolności modeli do podejmowania decyzji są zasługą ich autora.
+
+[Porównanie Omni v5 z v4 i Basalem 3.0.7](reports/omni-five-2026-12-20/README.md)
+obejmuje Nano i Mini na RTX 4060 i RTX 6000 Ada, dokumenty do 131 072 tokenów,
+zgodność decyzji z FP32 i koszt powtórzeń przy progu 90%.
 Te pomiary nie obejmują integracji Edge, tabel na hoście ani W8A16.
 
 W [pomiarach 13 modeli dla upstream 3.0.5](reports/upstream-305-2026-12-12/README.md)
