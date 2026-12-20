@@ -819,6 +819,7 @@ impl GemmaBackend {
     const LONG_PROMPT: usize = 4096;
     // Two-way collapse limit for Omni, independent of Compact chunk sizes.
     const OMNI_LONG_LIMIT: usize = 4096;
+    #[cfg(feature = "cuda")]
     const OMNI_DIRECT_AFTER: usize = 32_768;
     const OMNI_DOCUMENT_LIMIT: usize = 131_072;
 
