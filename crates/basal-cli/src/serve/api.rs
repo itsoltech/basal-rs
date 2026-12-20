@@ -251,8 +251,15 @@ pub(super) fn capabilities_for<B: Backend>(
     let manifest = &engine.manifest;
     let config = engine.backend.describe();
     let cache = engine.backend.cache_stats().unwrap_or_default();
-    let mut endpoints =
-        vec!["/v1/systemone", "/v1/basal", "/v1/decisions", "/v1/models", "/v1/capabilities", "/health"];
+    let mut endpoints = vec![
+        "/v1/systemone",
+        "/v1/basal",
+        "/v1/decisions",
+        super::gemini::PATH,
+        "/v1/models",
+        "/v1/capabilities",
+        "/health",
+    ];
     if opts.metrics {
         endpoints.push("/metrics");
     }
@@ -274,6 +281,7 @@ pub(super) fn capabilities_for<B: Backend>(
         "version":crate::upstream::VERSION,"engine_version":entry["engine_version"],"model":manifest.name,"mode":entry["mode"],"endpoints":endpoints,
         "question_types":["choice","noul","score","act","multi","tool","rank"],
         "decisions_question_types":["predicate","choice","score"],
+        "gemini_decisions_question_types":["noul","choice","score"],
         "options":{"min":2,"max":manifest.prompt_format.max_options()},
         "request":{"lang":["pl","en"],"media":media,
             "detail":if has_media{vec!["default","high"]}else{vec![]},
@@ -286,6 +294,7 @@ pub(super) fn capabilities_for<B: Backend>(
             "max_prompt_bytes":32<<20,"max_requests":opts.max_inflight,"request_timeout_s":null,
             "rank_max_candidates":opts.api.rank_max_candidates,"context_tokens":manifest.config.max_positions(),
             "max_depth":127,"decisions_max_questions":super::openai::MAX_QUESTIONS,
+            "gemini_decisions_max_questions":super::gemini::MAX_QUESTIONS,
             "response_cache":opts.api.cache.as_ref().map(response_cache::ResponseCache::metadata)},
         "state_cache":state_cache
     })

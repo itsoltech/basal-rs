@@ -89,7 +89,7 @@ podzbiór pytań danego poziomu. Każdy model sam tokenizuje wejście.
 Wyślij dokładny alias w polu `model` do `POST /v1/basal`. Druga trasa
 `POST /v1/systemone` obsługuje taki sam JSON wyłącznie przy
 `systemone_dialect: upstream`. W przykładzie zachowuje domyślny kontrakt
-TypeSafe. OpenAI Decisions, czat, wbudowane HTTP MCP, Batch/Files i lokalna
+TypeSafe. OpenAI Decisions, Gemini Decisions, czat, wbudowane HTTP MCP, Batch/Files i lokalna
 inferencja nie wybierają kaskad. [Router Python](TOOLS.md#router-i-kaskady)
 ma własną politykę błędów i eskalacji.
 

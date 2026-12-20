@@ -138,7 +138,8 @@ obsługi mogą trafić do sąsiednich punktów.
   `/v1/systemone` serwer odejmuje od `usage.questions` długość listy
   `usage.skipped`. Pytania pominięte przez [warunek `ask_if`](SYSTEM_ONE.md#v1basal)
   mają wynik `null`.
-  W `/v1/decisions` serwer liczy elementy tablicy `answers`, a w natywnym
+  W `/v1/decisions` serwer liczy elementy tablicy `answers`, w `/v1beta/decisions`
+  liczy wpisy w mapie `answers`, a w natywnym
   trybie klasyfikacji `/v1/chat/completions` jedną decyzję na odpowiedź.
   Trafienia w cache i propozycje do oceny przez człowieka także się liczą.
 - Dla [kaskady](ROUTING.md) serwer liczy raz każdą końcową odpowiedź

@@ -29,6 +29,9 @@ TypeSafe wymagają serwera w trybie `typesafe`.
 `/v1/systemone` (TypeSafe) i zwraca odpowiedź w kształcie OpenAI. Endpoint działa
 niezależnie od dialektu: [OPENAI_DECISIONS.md](OPENAI_DECISIONS.md).
 
+`POST /v1beta/decisions` przyjmuje pytania z [Gemini Decisions API](GEMINI_DECISIONS.md).
+Korzysta z natywnej ścieżki Basala niezależnie od ustawienia `systemone_dialect`.
+
 Opcjonalne MCP (`basal serve --mcp on`) i most `basal mcp` używają
 natywnego kontraktu oraz tego samego domyślnego modelu, niezależnie od
 `systemone_dialect`. Nie wymagają przełączenia TypeSafe. Narzędzia,

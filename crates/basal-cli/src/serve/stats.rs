@@ -201,6 +201,7 @@ fn questions_and_decisions(v: &Value) -> (Option<u64>, Option<DecisionCount>) {
     let questions = usage["questions"]
         .as_u64()
         .or_else(|| v["answers"].as_array().map(|a| a.len() as u64))
+        .or_else(|| v["answers"].as_object().map(|a| a.len() as u64))
         .or_else(|| (v["object"] == "chat.completion" && v["basal"].is_object()).then_some(1));
     if v["cascade"].is_object() {
         return (questions, cascade_decisions(v));
@@ -724,7 +725,8 @@ impl Partial {
     fn read_usage(&mut self, body: &[u8]) {
         let Ok(v) = serde_json::from_slice::<Value>(body) else { return };
         (self.usage.questions, self.decisions) = questions_and_decisions(&v);
-        self.usage.input_tokens = v["usage"]["input_tokens"].as_u64();
+        self.usage.input_tokens =
+            v["usage"]["input_tokens"].as_u64().or_else(|| v["usage"]["total_input_tokens"].as_u64());
         self.usage.lane = v["usage"]["lane"].as_str().map(str::to_owned);
     }
 }

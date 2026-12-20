@@ -646,7 +646,8 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// System One HTTP server: POST /v1/systemone, POST /v1/basal, GET /v1/models, GET /health. Models from --model,
+    /// Decision server with /v1/systemone, /v1/basal, OpenAI /v1/decisions and Gemini /v1beta/decisions.
+    /// GET /v1/models lists models and GET /health reports readiness. Models from --model,
     /// --config, basal-serve.yml in the working directory, else basal-2.0-4.5B from Hugging Face
     Serve {
         #[command(flatten)]

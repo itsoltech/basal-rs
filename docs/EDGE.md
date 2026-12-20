@@ -300,8 +300,8 @@ models:
   `x-basal-compute-ms` obejmuje pierwszą partię i własne powtórzenie,
   bez oczekiwania na inne powtórzenia. Mierz też czas całego żądania.
 - Nie łącz tej opcji z cache odpowiedzi, `reread`, regułami decyzyjnymi
-  ani udziałem modelu w kaskadzie. Adaptery OpenAI, MCP, ranking i zadania
-  Batch nie korzystają z tej funkcji.
+  ani udziałem modelu w kaskadzie. Adaptery OpenAI, Gemini i MCP, ranking
+  oraz zadania Batch nie korzystają z tej funkcji.
 
 Szersze pasmo może zwiększyć czas oczekiwania kolejnych klientów.
 Powtórzenie ogranicza wpływ grupowania na decyzje blisko progu.
