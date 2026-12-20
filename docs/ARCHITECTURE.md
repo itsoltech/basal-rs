@@ -158,6 +158,18 @@ Licznik `StopToken::device_time` mierzy czas posiadania bramki, nie sprzętowy c
 aktywności kerneli. Konfiguracja, kontrakt, granice kwalifikacji i procedury:
 [BATCHES.md](BATCHES.md). Wykonanie tła pozostaje domyślnie wyłączone.
 
+W [trybie Edge](EDGE.md) dla Omni 2.0 Nano i Mini serwer ładuje tokenizer,
+konfigurację i kalibrację z katalogu bazowego modelu. Biblioteka upstream
+otwiera lokalny GGUF przez ABI 1. Backend w Rust przekazuje izolowane
+prompty z flagami odczytu dwukierunkowego. Zwrócone stany ostatnich tokenów i wiersze
+głowicy dla kodów odpowiedzi służą do obliczenia logitów w FP32.
+Jeden uchwyt modelu obsługuje wywołania kolejno, bez drugiego toru i pracy w tle.
+
+W odrębnej ścieżce CUDA `--table-offload` pobiera wiersze tabel tokenów,
+PLE i głowicy z plików safetensors przez bufor hosta. Dla Mini
+`--mode int8` przechowuje wagi wybranych projekcji w blokach 1×128
+z jedną skalą FP32 na blok. Aktywacje pozostają w BF16.
+
 Loader Gemma czyta kolejne wagi do jednego ponownie używanego bufora. BF16
 przesyła bez pośredniego własnego tensora CPU; przed nadpisaniem bufora czeka
 na zakończenie transferu. F16 zachowuje konwersję na GPU przy wystarczającym
@@ -589,7 +601,7 @@ Szczegóły opcji i ograniczeń: [INTEL.md](INTEL.md).
   `evidence_head.pt` (f32) na stanach tokenów stanu; do 3 nienakładających się
   fragmentów do 80 tokenów z offsetami znakowymi.
 
-## Natywne decyzje zgodne z API 3.0.6
+## Natywne decyzje w API 3.0.7
 
 `GET /v1/capabilities` opisuje wybrany model, w tym limity opcji i kandydatów,
 rodzaje mediów oraz poziomy kalibracji. Natywny dekoder multipart dołącza pliki

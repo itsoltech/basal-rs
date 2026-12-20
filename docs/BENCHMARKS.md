@@ -21,7 +21,7 @@ mocy, zegary, wersje bibliotek, rewizje modelu i upstream.
 Repozytorium upstream w przypiętej rewizji i jego środowisko Pythona
 umieszczamy w `.baseline/` (poza repozytorium). Poniższy przykład odtwarza
 referencję dla upstream 1.5. Plik `systemone_cases_1.5.jsonl` zawiera też
-historyczne żądania z polem `facts`, które upstream 3.0.6 odrzuca.
+historyczne żądania z polem `facts`, które upstream 3.0.7 odrzuca.
 
 ```sh
 # basal-1.5-max: FP32 na CPU (wagi FP32 11B nie mieszczą się w 48 GB GPU razem z aktywacjami)
@@ -55,9 +55,10 @@ pozostają niezależne od eksportera.
 
 ### Cortex Compact
 
+Przykład odtwarza referencję dla Max Compact i Expert Compact ze źródeł
+[Basala 3.0.6](https://github.com/rkinas/basal/tree/76042bdeda3c02fb42fc82f8148647edc0cc4ca0).
 Eksporter [`export_reference_v3.py`](../tools/reference/export_reference_v3.py)
-wymaga dla Max Compact i Expert Compact źródeł [Basala 3.0.6](https://github.com/rkinas/basal/tree/76042bdeda3c02fb42fc82f8148647edc0cc4ca0).
-Dla Ultra Compact obsługuje też 3.0.5. Dostępny odczyt to graf CUDA BF16
+obsługuje dla Ultra Compact też 3.0.5. Dostępny odczyt to graf CUDA BF16
 (`fast` lub `fast-nocompile`), tylko tekst. Ten eksport pozwala porównać
 decyzje z serwerem upstream. Kryterium zgodności z FP32 pozostaje niesprawdzone.
 

@@ -36,7 +36,7 @@ oraz [Intel Arc przez Vulkan](docs/INTEL.md) (Linux; pomiary wyłącznie na zint
 Arc Meteor Lake). Inne karty Arc nie mają jeszcze potwierdzonej poprawności;
 [sprawdzony sprzęt i zakres weryfikacji](docs/INTEL.md#sprawdzony-sprzęt-i-zakres-weryfikacji)
 opisujemy osobno.
-Serwer obsługuje **TypeSafe System One**, [natywne API Basala 3.0.6](docs/SYSTEM_ONE.md#v1basal)
+Serwer obsługuje **TypeSafe System One**, [natywne API Basala 3.0.7](docs/SYSTEM_ONE.md#v1basal)
 oraz [OpenAI Decisions](docs/OPENAI_DECISIONS.md). Atrybucję portowanych elementów Basala
 i modeli bazowych zawiera [NOTICE](NOTICE).
 
@@ -44,7 +44,7 @@ Rozwijamy ten silnik, by ułatwiać korzystanie z polskich modeli na NVIDIA,
 Apple Silicon i Intel Arc oraz wspierać rozwój polskiego AI.
 
 Runtime odtwarza protokół decyzyjny upstream: ten sam prompt, te same
-token IDs, skonfigurowane porządki opcji, uśrednienie i kalibracja z `CALIBRATION.json`.
+token IDs, skonfigurowane porządki opcji, uśrednienie i kalibracja dla wybranego modelu i trybu.
 Różni się sposobem wykonania: pakowaniem promptów w drzewo wspólnych
 prefiksów, własnymi kernelami i harmonogramem serwera. Zgodność decyzji
 z referencją FP32 oraz różnice numeryczne opisują [pomiary poniżej](#wyniki).
@@ -84,7 +84,7 @@ Docker: [niżej](#uruchomienie-w-dockerze). Wymagania, ścieżki i szczegóły:
 - **Kilka modeli w jednym procesie** — wybór modelu w żądaniu i odczyt jego możliwości przez `GET /v1/capabilities`.
 - **Jawne pomiary** — porównania z upstream FP32, opóźnienia i przepustowość wraz z danymi w [reports/](reports/README.md).
 
-## Decyzje i SDK dla Basala 3.0.6
+## Decyzje i SDK dla Basala 3.0.7
 
 Wyślij stan i nazwane pytania do `POST /v1/basal`. Możesz wybrać jedną
 odpowiedź (`choice`), oszacować P(tak) (`noul`), ocenić na skali (`score`)
@@ -118,7 +118,7 @@ curl --fail-with-body http://127.0.0.1:8000/v1/basal -H 'Content-Type: applicati
   lub audio zależnie od modelu. W żądaniu online dołącz pliki jako części
   `media` obok części `request` z JSON-em.
 
-[Cztery SDK](docs/SDK.md#api-306) obsługują natywne decyzje, odczyt możliwości
+[Cztery SDK](docs/SDK.md#api-307) obsługują natywne decyzje, odczyt możliwości
 modelu, przesyłanie plików oraz Batch/Files API. Wersje źródłowe dla
 [OpenAPI 0.6.0](contracts/basal/openapi.json) to **0.8.0** dla
 [Pythona](sdk/python/README.md), [TypeScriptu/JavaScriptu](sdk/typescript/README.md)
@@ -167,11 +167,27 @@ zgodności z upstream: na zbiorach intencji z 59–150 opcjami basal-1.5-max
 odpowiada poprawnie na 156, 182 i 157 z 200 pytań, TypeSafe jev na 159, 185 i
 159 ([pomiar](reports/choice-sets/README.md)).
 
+### Omni 2.0 Nano i Mini z Basala 3.0.7
+
+Remek Kinas dodał do Basala [bibliotekę Edge i obsługę tabel w pamięci hosta](https://github.com/rkinas/basal/blob/v3.0.7/docs/EDGE.md).
+W serwerze Rust możesz wybrać jedną z dwóch ścieżek dla tekstu. Obie
+działają bez Pythona. Przykłady dotyczą [bieżących źródeł](#budowanie).
+
+- Dla GGUF [pobierz i sprawdź bibliotekę Edge oraz wagi](docs/EDGE.md),
+  ustaw `BASAL_EDGE_LIB` na bezwzględną ścieżkę biblioteki i uruchom
+  `basal serve --model omni-2.0-nano --mode edge --gguf basal-omni-2.0-nano-edge-Q8.gguf`.
+  Alias pobiera tylko metadane. [Cortex Edge](docs/U1.md) to inna rodzina modeli.
+- Dla safetensors użyj naszego backendu CUDA z [tabelami na hoście](docs/EDGE.md#tabele-na-hoście-w-trybie-cuda).
+  Polecenie `basal serve --model omni-2.0-nano --table-offload auto`
+  włącza je na kartach do 10 GiB włącznie. Dla Mini od SM80 możesz użyć
+  `basal serve --model omni-2.0-mini --mode int8 --table-offload on` (W8A16).
+
 ## Wyniki
 
 Porównujemy wykonanie tych samych modeli Basal przez dwa silniki inferencji.
 Poniższe wyniki opisują wydajność runtime'u i zgodność z upstream;
 zdolności modeli do podejmowania decyzji są zasługą ich autora.
+Te pomiary nie obejmują integracji Edge, tabel na hoście ani W8A16.
 
 W [pomiarach 13 modeli dla upstream 3.0.5](reports/upstream-305-2026-12-12/README.md)
 na CUDA uzyskaliśmy 78/78 zgodnych decyzji w podstawowej próbie po sześć
@@ -431,9 +447,10 @@ models:
 
 Żądanie trafia do modelu z pola `model` (nazwa z `basal.json` modelu);
 `/v1/basal` bez tego pola trafia do `default_model`, a nieznana nazwa daje
-błąd 422 z listą obsługiwanych modeli. Każdy model ma własną kolejkę i tor
-długich żądań; modele na tym samym GPU dzielą je tak, że krótkie partie
-dowolnego z nich idą przed długimi żądaniami. Pamięć GPU to suma wag modeli
+błąd 422 z listą obsługiwanych modeli. Każdy model ma własną kolejkę.
+[Edge](docs/EDGE.md) obsługuje żądania online w jednym torze.
+Przy włączonym torze długich żądań pierwszeństwo na wspólnym GPU mają
+krótkie partie dowolnego modelu. Pamięć GPU to suma wag modeli
 tego GPU (bf16/f16: 1.5-max ~23 GB, 1.5-4.5B ~9,5 GB, 1.5-mini ~3,2 GB) plus
 aktywacje.
 
@@ -743,7 +760,7 @@ Jeden model bez pliku konfiguracji:
 | Endpoint | Opis |
 |---|---|
 | `POST /v1/systemone` | TypeSafe System One: ścisła walidacja, odpowiedzi i confidence TypeSafe, rozszerzenia basal-1.5 |
-| `POST /v1/basal` | [Natywne decyzje Basala 3.0.6](docs/SYSTEM_ONE.md#v1basal) w JSON lub multipart. Błędy żądania zwracają 422, błędy silnika 500, rozpoznany brak pamięci 503, przeciążenie 503 `OVERLOADED` z `Retry-After`. |
+| `POST /v1/basal` | [Natywne decyzje Basala 3.0.7](docs/SYSTEM_ONE.md#v1basal) w JSON lub multipart. Błędy żądania zwracają 422, błędy silnika 500, rozpoznany brak pamięci 503, przeciążenie 503 `OVERLOADED` z `Retry-After`. |
 | `POST /v1/decisions` | [OpenAI Decisions API](docs/OPENAI_DECISIONS.md) dla oficjalnych SDK OpenAI (`client.decisions.create`): `predicate`/`choice`/`score` tłumaczone na ścieżkę TypeSafe, błędy w kopercie OpenAI |
 | `POST /v1/chat/completions` | [Opcjonalny czat](docs/CHAT.md). `--chat-classify on` zwraca numer kategorii wybranej przez Basal. `--chat sidecar` przekazuje rozmowę do osobnego serwera. |
 | `GET /v1/models` | lista modeli TypeSafe z polami upstream `mode` i `early_exit` |
@@ -816,7 +833,7 @@ w YAML, następnie wspólne `--orders`, następnie domyślna wartość formatu.
 Ścieżki kalibracji, jak lokalne ścieżki modeli, są względem katalogu procesu.
 
 `--context-overflow refuse|truncate` domyślnie odmawia przekroczenia kontekstu
-(upstream 3.0.6 domyślnie skraca). `truncate` usuwa środek stanu, zachowując
+(upstream 3.0.7 domyślnie skraca). `truncate` usuwa środek stanu, zachowując
 pytania i opcje; `--truncate-head` to skończony udział początku w [0,1], domyślnie
 1/3. Faktyczne skrócenie opisuje `usage.truncated`. Media nadal odmawiają
 przekroczenia kontekstu, a evidence ze skracanym stanem otrzymuje 422 przed GPU.
@@ -838,6 +855,8 @@ Nie łącz jej z losowaniem. Bez uwierzytelniania wszyscy klienci współdzielą
 |---|---|---|
 | `repo`, `revision` | | repozytorium Hugging Face `owner/name` i gałąź, tag albo commit (domyślnie `main`); pobierane do cache Hugging Face (`HF_HOME`, w obrazie `/data/hf`), przy braku dostępu do Hub z cache |
 | `path` | | lokalny katalog modelu (zamiast `repo`) |
+| `mode`, `gguf`, `edge_device`, `edge_threads`, `edge_gpu_mb`, `edge_batch_tokens` | | [Tryb Edge i ustawienia biblioteki](docs/EDGE.md#uruchomienie-edge) dla lokalnego GGUF Omni 2.0 Nano lub Mini |
+| `table_offload` | `"off"` | `"on"` lub `auto` dla [tabel Omni na hoście](docs/EDGE.md#tabele-na-hoście-w-trybie-cuda). Dla Mini można też ustawić `mode: int8`. |
 | `layout` | deklaracja `basal.json`, inaczej `canonical` | `canonical`, `qfirst` lub `state_twice`; dwa ostatnie wymagają prompt format 2 |
 | `context_overflow` | `refuse` | `refuse` lub `truncate`; skracanie dotyczy tekstu |
 | `truncate_head` | 1/3 | skończony udział początku zachowanego stanu w [0,1] |
@@ -859,7 +878,8 @@ Nie łącz jej z losowaniem. Bez uwierzytelniania wszyscy klienci współdzielą
 
 Ustawienia są walidowane i stosowane po rozwiązaniu (i ewentualnym pobraniu)
 plików modelu, przed wyborem tabel GEMM i ładowaniem wag na GPU, także
-w preflight oraz we wszystkich replikach i forkach. Automatyczna kalibracja
+w preflight oraz we wszystkich replikach i forkach. [Edge i W8A16](docs/EDGE.md#kalibracja)
+mają osobne pliki kalibracji. Dla zwykłego modelu automatyczna kalibracja
 wybiera `CALIBRATION.<layout>.json`, jeśli istnieje dla niekanonicznego layoutu,
 inaczej `CALIBRATION.json`, potem pasujący wariant `.o<orders>.json`.
 Jawnego pliku nie zastępuje wariant automatyczny. Wyłączenie nie czyta kalibracji;
@@ -975,7 +995,7 @@ Wydane binarki v0.1.19 ich nie zawierają. Narzędzia działają w Rust.
 | Zmierz konfiguracje na własnym ruchu | [`basal optimize`](docs/OPTIMIZE.md) zapisuje YAML, gdy wybrany wariant poprawia wynik względem bazy w obu parach pomiarów HTTP. Zacznij od [2526 różnych polskich poleceń MASSIVE](examples/optimize-massive-pl/README.md). |
 | Ogranicz pracę w tle podczas wzrostu opóźnień | [`batches.online_p99_ms`](docs/ADAPTIVE_BATCH.md) wstrzymuje przyjmowanie kolejnych zadań GPU przez wykonawcę Batch. Wymaga skonfigurowanego profilu tła. |
 | Sprawdź zmianę wersji lub modelu | [`basal migration`](docs/MIGRATION.md) porównuje odpowiedzi oraz przejścia między automatyzacją a ręczną oceną. Raport otworzysz w panelu **Server → Migration**. |
-| Dobierz progi kaskady do kosztu pracy i ryzyka | [`basal optimize-policy`](docs/OPTIMIZE_POLICY.md) dobiera progi na oznaczonych pytaniach i sprawdza rekomendację na odłożonych grupach. Kaskady obsługuje też [router Basala](https://github.com/rkinas/basal/blob/v3.0.6/basal/router.py). |
+| Dobierz progi kaskady do kosztu pracy i ryzyka | [`basal optimize-policy`](docs/OPTIMIZE_POLICY.md) dobiera progi na oznaczonych pytaniach i sprawdza rekomendację na odłożonych grupach. Kaskady obsługuje też [router Basala](https://github.com/rkinas/basal/blob/v3.0.7/basal/router.py). |
 | Policz zużycie energii | [**Server → Energy**](docs/ENERGY.md) pokazuje zużycie całych kart i pozwala oszacować koszt energii dla własnej stawki. Wymaga liczników energii NVML. |
 
 Żadne z tych poleceń nie wdraża ustawień automatycznie. Sprawdź cele opóźnień,
@@ -1008,7 +1028,7 @@ zużycie pamięci i wpływ na decyzje w warunkach swojego wdrożenia.
 - [Klasyfikacja i czat](docs/CHAT.md) oraz [narzędzia MCP i wyszukiwanie w dokumentach](docs/MCP.md).
 - [Przegląd decyzji i pamięć odpowiedzi](docs/REVIEW.md), [logi i metryki](docs/OBSERVABILITY.md).
 - [Batch i Files API](docs/BATCHES.md), [klucze API](docs/AUTH.md) i [interfejs w przeglądarce](docs/UI.md).
-- [Opcjonalne narzędzia upstream](docs/TOOLS.md) do kalibracji, przetwarzania JSONL, pracy z dokumentami i modelami. Wymagają osobnego środowiska Python z `basal-engine==3.0.6` i `basal-sdk==3.0.6`.
+- [Opcjonalne narzędzia upstream](docs/TOOLS.md) do kalibracji, przetwarzania JSONL, pracy z dokumentami i modelami. Wymagają osobnego środowiska Python z `basal-engine==3.0.7` i `basal-sdk==3.0.7`.
 - [Klient do automatyzacji](docs/CLIENT.md): stdin, JSONL, pytania w CLI, lokalny model i przykłady Bash.
 - [SDK natywnego Basala](docs/SDK.md): paczki Python, npm, NuGet i crates.io dla `/v1/basal`, przykłady i publikacja.
 - [Wydajność](docs/PERFORMANCE.md): karty NVIDIA, Apple Silicon, limit mocy, długie dokumenty, konfiguracja.

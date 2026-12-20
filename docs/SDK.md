@@ -4,11 +4,12 @@ Cztery klienty HTTP obsługują **`POST /v1/basal`** oraz **Batch/Files API**.
 Nie korzystają z kontraktu TypeSafe System One. Nie wymagają GPU ani wag
 modelu po stronie aplikacji. Serwer uruchamiasz osobno przez `basal serve`.
 
-API upstream 3.0.6 zachowuje format żądań i odpowiedzi 3.0.5.
+W upstreamie 3.0.7 wybór [Edge lub W8A16](EDGE.md) należy do konfiguracji
+serwera. Aplikacja nadal wysyła żądania w formacie API 3.0.6.
 Wersje SDK pozostają bez zmian. Python, npm i C# mają wersję **0.8.0**,
 Rust **0.9.0**. [Natywny kontrakt OpenAPI](../contracts/basal/openapi.json)
 ma wersję **0.6.0**. Wersje w repozytorium mogą wyprzedzać publikację paczek.
-Przed aktualizacją sprawdź [zmiany w odpowiedziach](#api-306) i
+Przed aktualizacją sprawdź [zmiany w odpowiedziach](#api-307) i
 [przewodnik migracji](TASKS.md).
 
 Opcjonalne [natywne thinking](THINKING.md) dodaje pola `think` i `think_text`
@@ -50,7 +51,7 @@ W Pythonie odczytaj dodatki z `response.raw["answers"][id]`, w TS również
 z odpowiedzi typowanej. W C# sprawdź `response.Raw.Answers[id]?.Extra`.
 Rust udostępnia dodatkowe pola udanej odpowiedzi w
 `response.raw().answers[id].required()?.extra`. Przed odczytem uwzględnij
-[pominięcia i błędy pytań](#api-306).
+[pominięcia i błędy pytań](#api-307).
 
 Zmiany pól opcji i obiektów wynikowych mogą wymagać dostosowania wywołań
 konstruktorów C# oraz pełnych literałów struktur Rust. W Rust i C# pola
@@ -251,8 +252,9 @@ obejmują liczbę tokenów/mediów, kolejności oraz format promptu.
 
 <a id="zadania-basal-21"></a>
 <a id="api-305"></a>
+<a id="api-306"></a>
 
-## API 3.0.6
+## API 3.0.7
 
 Przed wysłaniem decyzji sprawdź `GET /v1/capabilities`. Opcjonalne
 `?model=` wybiera dokładną nazwę z `/v1/models`. Gdy sprawdzasz inny model
