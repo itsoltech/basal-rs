@@ -1221,8 +1221,13 @@ impl GemmaBackend {
     ) -> Result<(Tensor, Tensor, Tensor)> {
         #[cfg(feature = "cuda")]
         if self.optimized() {
+            let key = if self.ops == GemmaOps::OmniDocumentBf16 {
+                crate::gemma_ops::omni_keys(&kv.k, c.heads)?
+            } else {
+                crate::gemma_ops::attention_pack(&kv.k, c.heads, true)?
+            };
             return Ok((
-                crate::gemma_ops::attention_pack(&kv.k, c.heads, true)?,
+                key,
                 crate::gemma_ops::attention_pack(&kv.v, c.heads, false)?,
                 crate::gemma_ops::attention_pack(q, c.heads, false)?,
             ));

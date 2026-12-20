@@ -1,3 +1,29 @@
+// Same arguments and [batch * heads, dim, tokens] output as gemma_attention_pack_bf16_f32
+// with transpose enabled. For full tiles, coalesce both BF16 reads and FP32 writes.
+extern "C" __global__ void omni_pack_keys(const __nv_bfloat16 *x, float *out, unsigned tokens,
+                                          unsigned source_heads, unsigned heads, unsigned dim,
+                                          unsigned /*total*/, unsigned /*transpose*/) {
+    const unsigned matrix = blockIdx.x;
+    const unsigned batch = matrix / heads;
+    const unsigned source_head = (matrix % heads) / (heads / source_heads);
+    const unsigned feature = blockIdx.y * 32;
+    const unsigned token = blockIdx.z * 32;
+    const unsigned lane = threadIdx.x;
+    __shared__ float tile[32][33];  // Pad to avoid bank conflicts on transposed reads.
+#pragma unroll
+    for (unsigned j = 0; j < 32; j += 8) {
+        const unsigned i = threadIdx.y + j;
+        const unsigned row = (batch * tokens + token + i) * source_heads + source_head;
+        tile[i][lane] = to_f(x[row * dim + feature + lane]);
+    }
+    __syncthreads();
+#pragma unroll
+    for (unsigned j = 0; j < 32; j += 8) {
+        const unsigned i = threadIdx.y + j;
+        out[(matrix * dim + feature + i) * tokens + token + lane] = tile[lane][i];
+    }
+}
+
 // FP32 warp reduction for short Gemma rows. Each lane accumulates strided
 // columns before the XOR tree. Divide directly (no rounded reciprocal).
 extern "C" __global__ void omni_softmax(const float *scores, float *out, unsigned n, unsigned causal) {

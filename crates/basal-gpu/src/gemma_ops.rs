@@ -168,9 +168,15 @@ pub(crate) fn gelu_mul(gate: &Tensor, up: &Tensor, fp32: bool) -> Result<Tensor>
     gate.contiguous()?.apply_op2_no_bwd(&up.contiguous()?, &Pointwise::GeluMul { fp32 })
 }
 
+enum Pack {
+    Rows,
+    Keys,
+    OmniKeys,
+}
+
 struct AttentionPack {
     heads: usize,
-    transpose: bool,
+    pack: Pack,
 }
 
 impl CustomOp1 for AttentionPack {
@@ -196,22 +202,34 @@ impl CustomOp1 for AttentionPack {
             candle_core::bail!("invalid Gemma attention packing heads");
         }
         let dev = x.device.clone();
-        let shape = if self.transpose { (batch * self.heads, dim, tokens) } else { (batch * self.heads, tokens, dim) };
-        half_kernel!(x, "gemma_attention_pack_f32", "gemma_attention_pack_bf16_f32", |T, name| {
+        let transpose = !matches!(self.pack, Pack::Rows);
+        let shape = if transpose { (batch * self.heads, dim, tokens) } else { (batch * self.heads, tokens, dim) };
+        let (bf16, cfg) = if matches!(self.pack, Pack::OmniKeys)
+            && x.dtype() == candle_core::DType::BF16
+            && batch <= 32
+            && self.heads == 8
+            && matches!(source_heads, 1 | 2)
+            && matches!(tokens, 64 | 128 | 192 | 256)
+            && matches!(dim, 256 | 512)
+        {
+            let cfg = LaunchConfig {
+                grid_dim: ((batch * self.heads) as u32, dim as u32 / 32, tokens as u32 / 32),
+                block_dim: (32, 8, 1),
+                shared_mem_bytes: 0,
+            };
+            ("omni_pack_keys", cfg)
+        } else {
+            ("gemma_attention_pack_bf16_f32", LaunchConfig::for_num_elems(count as u32))
+        };
+        half_kernel!(x, "gemma_attention_pack_f32", bf16, |T, name| {
             let input = view::<T>(x, layout)?;
             // SAFETY: the kernel initializes all count owned FP32 elements on this
             // device's stream before the returned tensor can be consumed.
             let mut output = unsafe { dev.alloc::<f32>(count)? };
             let kernel = cu::func(&dev, name, "basal_fused", cu::ptx)?;
             let mut args = kernel.builder();
-            let (tokens, source_heads, heads, dim, count, transpose) = (
-                tokens as u32,
-                source_heads as u32,
-                self.heads as u32,
-                dim as u32,
-                count as u32,
-                u32::from(self.transpose),
-            );
+            let (tokens, source_heads, heads, dim, count, transpose) =
+                (tokens as u32, source_heads as u32, self.heads as u32, dim as u32, count as u32, u32::from(transpose));
             args.arg(&input)
                 .arg(&mut output)
                 .arg(&tokens)
@@ -220,11 +238,11 @@ impl CustomOp1 for AttentionPack {
                 .arg(&dim)
                 .arg(&count)
                 .arg(&transpose);
-            // SAFETY: the contiguous [B,N,H,D] input matches the kernel dtype. Target heads are a
-            // positive multiple of H. Both element counts fit u32, so mapped indices are in bounds.
-            // Each thread writes one distinct FP32 output. The builder tracks stream accesses and
-            // both allocations live through enqueue.
-            unsafe { args.launch(LaunchConfig::for_num_elems(count)) }.w()?;
+            // SAFETY: contiguous [B,N,H,D] matches the kernel dtype, target heads are a multiple
+            // of H and both counts fit u32. The tiled grid covers whole disjoint 32x32 tiles
+            // with eight warps per block. Both paths write each FP32 output once. The builder
+            // tracks stream accesses and both allocations live through enqueue.
+            unsafe { args.launch(cfg) }.w()?;
             Ok((CudaStorage::wrap_cuda_slice(output, dev), shape.into()))
         })
     }
@@ -232,7 +250,12 @@ impl CustomOp1 for AttentionPack {
 
 /// Reorder `[B,N,H,D]`, repeat GQA heads and widen FP16 or BF16 to FP32 in one pass.
 pub(crate) fn attention_pack(x: &Tensor, heads: usize, transpose: bool) -> Result<Tensor> {
-    x.contiguous()?.apply_op1_no_bwd(&AttentionPack { heads, transpose })
+    let pack = if transpose { Pack::Keys } else { Pack::Rows };
+    x.contiguous()?.apply_op1_no_bwd(&AttentionPack { heads, pack })
+}
+
+pub(crate) fn omni_keys(x: &Tensor, heads: usize) -> Result<Tensor> {
+    x.contiguous()?.apply_op1_no_bwd(&AttentionPack { heads, pack: Pack::OmniKeys })
 }
 
 /// BF16 inputs, FP32 accumulation and output. Scores may use packed keys
