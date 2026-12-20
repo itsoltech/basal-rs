@@ -197,6 +197,12 @@ aktywacje pozostają BF16 (W8A16). Ta ścieżka nie obsługuje Turinga ani
 wariantu W8A8. Pozostaw `quantization: none`. W YAML dla Mini ustaw
 `mode` i `table_offload` przy modelu.
 
+Przy ponad 256 wierszach projekcji W8A16 i wejściu wyrównanym do
+16 bajtów cztery warpy współdzielą odczyt aktywacji w kaflu 64 × 64.
+Ta zmiana obejmuje również wcześniejsze profile. Zachowuje format wag
+i kolejność sumowania. Liczba wierszy projekcji może uwzględniać
+kilka żądań i dopełnienie.
+
 ```yaml
 models:
   - repo: Remek/basal-omni-2.0-mini
@@ -241,7 +247,7 @@ Aby wrócić do poprzedniego profilu, pomiń opcję lub ustaw w YAML
 
 Profil `omni-last-token.v2` wybierasz zamiast v1 za pomocą
 `--omni-long-token` albo `omni_long_token: true`. Wymagania sprzętowe
-i opcje ładowania są takie same jak w v1. Oba profile są opcjonalne.
+i opcje ładowania są takie same jak w v1. Wszystkie profile są opcjonalne.
 Jawny wybór w CLI zastępuje wybór z YAML.
 
 ```sh
@@ -271,9 +277,40 @@ niż w odpowiednim trybie Basala 3.0.7. Przy 257 i 512 tokenach
 wynik zależał od modelu i karty. Sprawdź również ruch tuż powyżej
 4096 tokenów, gdzie czas odpowiedzi wyraźnie rośnie.
 
+### Profil dla długich dokumentów
+
+Jeśli obsługujesz także dokumenty powyżej 4096 tokenów, wybierz
+`--omni-document` albo ustaw w YAML `omni_document: true` przy modelu.
+Włącz tylko jeden z profili v1, v2 i v3. Wymagania sprzętowe i zasady
+ładowania są takie jak w v2.
+
+```sh
+basal serve --model omni-2.0-nano --table-offload on --omni-document
+basal serve --model omni-2.0-mini --mode int8 --table-offload on --omni-document
+```
+
+Profil `omni-last-token.v3` zachowuje obliczenia v2 dla tekstów
+dwukierunkowych. Dla oficjalnych Nano i Mini po przekroczeniu 4096
+tokenów model nadal czyta przyczynowo. Każda pozycja widzi bieżący
+token i wcześniejsze tokeny dozwolone przez maskę. Granicę wyznacza
+cały prompt, łącznie z pytaniem i opcjami.
+
+Serwer przetwarza taki dokument we fragmentach do 2048 tokenów.
+Pośrednie fragmenty zachowują klucze i wartości potrzebne w dalszej
+części tekstu. Silnik pomija wtedy końcowe warstwy, które tylko
+korzystają z gotowych kluczy i wartości. Na końcu dokumentu liczy
+te warstwy dla pozycji odczytu. Warstwy globalne zachowują cały
+wcześniejszy kontekst. Koszt ich obliczeń i pamięć na klucze i wartości
+rosną wraz z długością dokumentu.
+
+Profil nie zmienia limitu kontekstu. Zmienia kolejność obliczeń dla
+tekstu przyczynowego i ma własną sygnaturę. Ponownie dopasuj reguły
+i sprawdź próg automatyzacji na swoich danych. Zobacz
+[pomiary czasu i zgodności do 32 768 tokenów](../reports/omni-documents-2026-12-20/README.md).
+
 ### Powtórzenie przy progu
 
-W serwerze z profilem v1 lub v2 możesz włączyć `recheck` w konfiguracji
+W serwerze z profilem v1, v2 lub v3 możesz włączyć `recheck` w konfiguracji
 konkretnego modelu. W przykładzie aplikacja automatyzuje odpowiedzi od
 90% pewności. Serwer ponawia obliczenia dla wyników od 89,5% do 90,5%
 włącznie. Samo ustawienie progu nie wprowadza reguły automatyzacji.

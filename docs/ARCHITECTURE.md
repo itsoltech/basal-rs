@@ -238,7 +238,12 @@ wymaga jawnego włączenia. Używa `KernelSet::GemmaOmniV1`, ustala
 [Profil v2](EDGE.md#profil-dla-tekstów-do-4096-tokenów) używa osobnego
 `KernelSet::GemmaOmniV2`. Rozszerza odczyt na teksty dwukierunkowe
 do 4096 tokenów i grupuje zapytania według głowy KV. Limit jest częścią
-wersji obliczeń. [Powtórzenie przy progu](EDGE.md#powtórzenie-przy-progu)
+wersji obliczeń. [Profil v3](EDGE.md#profil-dla-długich-dokumentów)
+używa `KernelSet::GemmaOmniV3`. W uwadze przyczynowej przesuwa
+początek okna wraz z kolejnymi fragmentami i zachowuje bezwzględną
+pozycję RoPE. Po ostatniej warstwie tworzącej K/V wcześniejsze
+fragmenty nie wymagają przetwarzania warstw współdzielących K/V.
+[Powtórzenie przy progu](EDGE.md#powtórzenie-przy-progu)
 jest oddzielną opcją serwera. Pasmo trafia do sygnatury w `attn`.
 
 Plan powstaje w dwóch fazach. Najpierw CLI wybiera profil, ustala precyzję

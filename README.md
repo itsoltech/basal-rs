@@ -181,6 +181,10 @@ działają bez Pythona. Przykłady dotyczą [bieżących źródeł](#budowanie).
   Polecenie `basal serve --model omni-2.0-nano --table-offload auto`
   włącza je na kartach do 10 GiB włącznie. Dla Mini od SM80 możesz użyć
   `basal serve --model omni-2.0-mini --mode int8 --table-offload on` (W8A16).
+  Do długich dokumentów na pojedynczej karcie CUDA użyj
+  `--table-offload on --omni-document` z Nano lub Mini.
+  [Profil v3](docs/EDGE.md#profil-dla-długich-dokumentów) zmienia obliczenia
+  dla tekstu przyczynowego. Przed wdrożeniem sprawdź progi na własnych danych.
 
 ## Wyniki
 
