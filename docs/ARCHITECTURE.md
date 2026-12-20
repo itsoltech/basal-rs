@@ -95,6 +95,13 @@ Tłumaczy żądanie na ciało TypeSafe i wysyła je przez ten sam `dispatch` z d
 Potem zamienia odpowiedź na obiekt `Decision`. Log decyzji zapisuje hash przetłumaczonego ciała.
 Kontrakt: [OPENAI_DECISIONS.md](OPENAI_DECISIONS.md).
 
+`basal-cli/src/serve/gemini.rs` obsługuje `POST /v1beta/decisions`.
+Tłumaczy bloki wejścia i kryteria na żądanie natywne. Wspólny `dispatch`
+w trybie `Upstream` zwraca rozkłady, legendy i maksymalne prawdopodobieństwo
+używane przez [Gemini Decisions](GEMINI_DECISIONS.md). Adapter wybiera
+pola odpowiedzi SDK i przelicza liczniki użycia. Log decyzji dostaje
+przetłumaczone żądanie.
+
 `basal-cli/src/mcp.rs` dostarcza dwa narzędzia oficjalnego SDK `rmcp`.
 Opcjonalny stateless HTTP `/mcp` wywołuje konkretny dispatcher w `serve.rs`,
 wspólny z oboma adapterami HTTP: wybór modelu, admission, kolejki, health,

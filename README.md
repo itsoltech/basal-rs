@@ -36,8 +36,9 @@ oraz [Intel Arc przez Vulkan](docs/INTEL.md) (Linux; pomiary wyłącznie na zint
 Arc Meteor Lake). Inne karty Arc nie mają jeszcze potwierdzonej poprawności;
 [sprawdzony sprzęt i zakres weryfikacji](docs/INTEL.md#sprawdzony-sprzęt-i-zakres-weryfikacji)
 opisujemy osobno.
-Serwer obsługuje **TypeSafe System One**, [natywne API Basala 3.0.6](docs/SYSTEM_ONE.md#v1basal)
-oraz [OpenAI Decisions](docs/OPENAI_DECISIONS.md). Atrybucję portowanych elementów Basala
+Serwer obsługuje **TypeSafe System One**, [natywne API Basala 3.0.6](docs/SYSTEM_ONE.md#v1basal),
+[OpenAI Decisions](docs/OPENAI_DECISIONS.md) oraz [Gemini Decisions](docs/GEMINI_DECISIONS.md).
+Atrybucję portowanych elementów Basala
 i modeli bazowych zawiera [NOTICE](NOTICE).
 
 Rozwijamy ten silnik, by ułatwiać korzystanie z polskich modeli na NVIDIA,
@@ -745,6 +746,7 @@ Jeden model bez pliku konfiguracji:
 | `POST /v1/systemone` | TypeSafe System One: ścisła walidacja, odpowiedzi i confidence TypeSafe, rozszerzenia basal-1.5 |
 | `POST /v1/basal` | [Natywne decyzje Basala 3.0.6](docs/SYSTEM_ONE.md#v1basal) w JSON lub multipart. Błędy żądania zwracają 422, błędy silnika 500, rozpoznany brak pamięci 503, przeciążenie 503 `OVERLOADED` z `Retry-After`. |
 | `POST /v1/decisions` | [OpenAI Decisions API](docs/OPENAI_DECISIONS.md) dla oficjalnych SDK OpenAI (`client.decisions.create`): `predicate`/`choice`/`score` tłumaczone na ścieżkę TypeSafe, błędy w kopercie OpenAI |
+| `POST /v1beta/decisions` | [Gemini Decisions API](docs/GEMINI_DECISIONS.md) dla Google GenAI SDK w Pythonie i JavaScript. Metoda `decisions.create` obsługuje `noul`, `choice` i `score` na modelach Basal. |
 | `POST /v1/chat/completions` | [Opcjonalny czat](docs/CHAT.md). `--chat-classify on` zwraca numer kategorii wybranej przez Basal. `--chat sidecar` przekazuje rozmowę do osobnego serwera. |
 | `GET /v1/models` | lista modeli TypeSafe z polami upstream `mode` i `early_exit` |
 | `GET /v1/capabilities` | Obsługiwane trasy, typy pytań, opcje i limity dla wybranego modelu |
@@ -759,7 +761,7 @@ i pobierać strony dokumentów (`read_page`).
 już działającego serwera, bez ładowania wag. Oba korzystają z natywnego
 domyślnego modelu. Kontrakt, limity i Host/Origin: [MCP](docs/MCP.md).
 
-W odpowiedziach `/v1/systemone`, `/v1/basal` i `/v1/decisions` serwer podaje
+W odpowiedziach `/v1/systemone`, `/v1/basal`, `/v1/decisions` i `/v1beta/decisions` serwer podaje
 dostępne pomiary w nagłówkach `x-basal-queue-ms`, `x-basal-compute-ms` i
 `x-basal-batch-requests`. Trafienie w pamięci odpowiedzi zwraca `x-basal-cache: hit`
 bez nowych pomiarów inferencji.
@@ -1004,6 +1006,7 @@ zużycie pamięci i wpływ na decyzje w warunkach swojego wdrożenia.
 - [Routing natywny i kaskady modeli](docs/ROUTING.md) z przekazaniem niepewnych decyzji do oceny człowieka.
 - [Zgodność API](docs/SYSTEM_ONE.md) i [migracja starszych integracji](docs/TASKS.md).
 - [Thinking](docs/THINKING.md) i [early-exit](docs/EARLY_EXIT.md).
+- [Gemini Decisions API](docs/GEMINI_DECISIONS.md) z przykładami Google GenAI SDK i REST.
 - [OpenAI Decisions API](docs/OPENAI_DECISIONS.md): `POST /v1/decisions` dla SDK OpenAI, mapowanie pytań, obrazy, błędy.
 - [Klasyfikacja i czat](docs/CHAT.md) oraz [narzędzia MCP i wyszukiwanie w dokumentach](docs/MCP.md).
 - [Przegląd decyzji i pamięć odpowiedzi](docs/REVIEW.md), [logi i metryki](docs/OBSERVABILITY.md).

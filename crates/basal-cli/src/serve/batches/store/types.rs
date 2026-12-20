@@ -1261,7 +1261,7 @@ impl ApiKeyId {
 pub(crate) struct ApiScopes(u8);
 
 impl ApiScopes {
-    /// `/v1/basal`, `/v1/systemone`, `/v1/decisions`, `/v1/models`.
+    /// Decision routes (including Gemini), chat, models and capabilities.
     pub(crate) const INFERENCE: Self = Self(1);
     /// `/v1/files*`, `/v1/batches*`.
     pub(crate) const BATCHES: Self = Self(2);

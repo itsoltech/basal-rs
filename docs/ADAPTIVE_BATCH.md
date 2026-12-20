@@ -71,7 +71,7 @@ stan wraca do `open`, a liczniki w `totals` pozostają.
 
 ### Co wchodzi do pomiaru
 
-- Dla `POST /v1/basal`, `/v1/systemone`, `/v1/decisions` i lokalnego
+- Dla `POST /v1/basal`, `/v1/systemone`, `/v1/decisions`, `/v1beta/decisions` i lokalnego
   `/v1/chat/completions` z `--chat-classify on` czas biegnie od końca odbioru
   treści HTTP do zbudowania odpowiedzi. Obejmuje dekodowanie, planowanie,
   kolejkę i inferencję. Pomija transfer w obu kierunkach i uwierzytelnianie.
