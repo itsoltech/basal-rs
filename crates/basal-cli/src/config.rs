@@ -248,9 +248,8 @@ impl ModelConfig {
             ensure!(
                 self.dtype == "auto"
                     && self.inference_mode == "auto"
-                    && matches!(self.gemm_table.as_str(), "auto" | "none")
-                    && self.batch_window_ms.unwrap_or(0) == 0,
-                "Edge uses the GGUF dtype and native kernels without GEMM tables or a batch window"
+                    && matches!(self.gemm_table.as_str(), "auto" | "none"),
+                "Edge uses the GGUF dtype and native kernels without GEMM tables"
             );
         }
         if options.wants_tables() {

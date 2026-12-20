@@ -110,7 +110,7 @@ pub struct GemmPin {
 /// What a plan must provide for a scheduling feature to apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanFeature {
-    /// The operator selected an explicit window independently of the model profile.
+    /// The window is independent of the model profile.
     Explicit,
     /// The first stage computes Gemma attention products in FP16.
     F16AttentionProducts,
@@ -137,6 +137,19 @@ impl Profile {
 }
 
 impl SchedulingPolicy {
+    /// Collect returning clients after concurrent work, unless the window is disabled.
+    pub fn with_window_ms(ms: u64) -> Self {
+        if ms == 0 {
+            Self::Immediate
+        } else {
+            Self::CoalesceReturning {
+                window: Duration::from_millis(ms),
+                idle: Duration::from_millis(50),
+                requires: PlanFeature::Explicit,
+            }
+        }
+    }
+
     /// The policy for an instance with `plan`: features the plan lacks fall back to [`Self::Immediate`].
     pub fn resolve(self, plan: &ResolvedExecutionPlan) -> Self {
         match self {

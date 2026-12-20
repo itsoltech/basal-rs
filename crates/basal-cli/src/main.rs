@@ -846,17 +846,22 @@ pub(crate) struct PlannedEngine {
 impl PlannedEngine {
     /// The scheduling policy of `basal serve` for this instance: the profile's, with the features of the plan.
     pub fn scheduling_with_window(&self, ms: Option<u64>) -> models::SchedulingPolicy {
-        use models::{PlanFeature, SchedulingPolicy};
-        use std::time::Duration;
-        match ms {
-            None => self.profile.scheduling.resolve(&self.plan),
-            Some(0) => SchedulingPolicy::Immediate,
-            Some(ms) => SchedulingPolicy::CoalesceReturning {
-                window: Duration::from_millis(ms),
-                idle: Duration::from_millis(50),
-                requires: PlanFeature::Explicit,
-            },
-        }
+        ms.map_or_else(|| self.profile.scheduling.resolve(&self.plan), models::SchedulingPolicy::with_window_ms)
+    }
+}
+
+/// Use the measured window only when the loaded Nano Q8 backend verified CUDA row packing.
+fn edge_window_ms(name: &str, desc: &serde_json::Value) -> u64 {
+    let edge = desc["edge"].as_str().unwrap_or_default();
+    let has = |field: &str| edge.split_whitespace().any(|v| v == field);
+    if name == models::get(models::ModelId::Omni20Nano).name()
+        && desc["device"] == "cuda"
+        && has("blocks=q8_0")
+        && has("cuda_pack=verified")
+    {
+        1
+    } else {
+        0
     }
 }
 
@@ -1738,7 +1743,11 @@ fn run() -> Result<()> {
                         layer_split: placement.split().cloned(),
                     };
                     let (mut engine, scheduling) = if manifest.is_edge() {
-                        (edge_engine(manifest.clone(), &mg)?, models::SchedulingPolicy::Immediate)
+                        let engine = edge_engine(manifest.clone(), &mg)?;
+                        let window = mc
+                            .batch_window_ms
+                            .unwrap_or_else(|| edge_window_ms(&engine.manifest.name, &engine.backend.describe()));
+                        (engine, models::SchedulingPolicy::with_window_ms(window))
                     } else {
                         let planned = planned_engine_from_manifest(manifest.clone(), thinking.clone(), &mg)?;
                         let scheduling = planned.scheduling_with_window(mc.batch_window_ms);

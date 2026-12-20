@@ -127,6 +127,18 @@ models:
 | `--edge-gpu-mb` | `0` | Budżet GPU w MiB. Zero oznacza brak dodatkowego limitu. Zbyt mały budżet może zablokować start. |
 | `--edge-batch-tokens` | `8192` | Dodatni limit sumy długości promptów w jednym wywołaniu biblioteki. Ogranicza też pojedynczy prompt. |
 
+W Nano Q8 na CUDA serwer basal-rs daje powracającym klientom **1 ms**
+na zebranie kolejnej grupy żądań. Włącza to okno tylko wtedy, gdy biblioteka
+potwierdzi przy starcie pakowanie wierszy (`cuda_pack=verified`, `blocks=q8_0`).
+Po pojedynczym żądaniu, przy zaległej kolejce oraz po co najmniej 50 ms
+bezczynności serwer rusza od razu. Przy pozostałych konfiguracjach Edge
+domyślne okno wynosi zero.
+
+W YAML możesz ustawić `batch_window_ms` dla każdego modelu Edge.
+Wartość `0` wyłącza oczekiwanie. Dodatnia wartość do `1000` zastępuje
+domyślne okno, również na CPU. Przed zmianą porównaj przepustowość i p99
+przy typowej dla swojej aplikacji liczbie klientów.
+
 Prompt wraz z pytaniem i opcjami ma maksymalnie **8192 tokeny**.
 Warstwy globalne mogą czytać dwukierunkowo do **4096 tokenów** włącznie,
 z uwzględnieniem [limitu rekordu](UPSTREAM_3.0.md#odczyt-i-kalibracja).
