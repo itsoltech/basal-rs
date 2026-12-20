@@ -1,4 +1,4 @@
-//! Basal 3.0.5 experimental decision rules. File rules bind to a serving signature at startup and to the
+//! Basal 3.0.7 experimental decision rules. File rules bind to a serving signature at startup and to the
 //! question schema and request conditions before inference. Only the MAP methods use a confidence certificate.
 
 use std::path::Path;
@@ -31,6 +31,7 @@ pub const SIGNATURE_FIELDS: &[&str] = &[
     "quant",
     "dtype",
     "device",
+    "edge_threads",
     "vllm_preset",
     "vllm_fast_prefill",
     "eager_forward",
@@ -101,16 +102,54 @@ fn check_backend(manifest: &ModelManifest, served: &Value) -> Result<()> {
         "expected this build's basal-rs engine_version"
     );
     ensure!(
-        served["mode"].as_str().is_some_and(|m| !matches!(m, "" | "ollama" | "llamacpp" | "gguf")),
-        "decision rules require a native engine mode"
-    );
-    ensure!(
         digest(&served["model_content"], 16)
-            && served["model_content"] == served["model_weights"]
             && served["model_content"].as_str() == manifest.model_content_id()?.as_deref(),
-        "decision rules need a verified native checkpoint content digest"
+        "decision rules need a verified model content digest"
     );
-    for key in ["gguf", "nvfp4_amax", "exit_heads"] {
+    let edge = manifest.is_edge();
+    let w8a16 = manifest.is_int8_w8a16();
+    if edge || w8a16 {
+        let plan = &served["attn"]["execution_plan_sha256"];
+        ensure!(
+            digest(plan, 64) && plan.as_str() == manifest.execution_plan_sha256.as_deref(),
+            "decision rules require the loaded execution plan"
+        );
+    }
+    if edge {
+        ensure!(
+            served["mode"] == "edge"
+                && served["gguf"] == served["model_content"]
+                && served["model_weights"].is_null()
+                && served["model_files"].is_null(),
+            "Edge decision rules require the loaded GGUF digest"
+        );
+        // CPU attention splits long prompts across threads. GPU gather threads only copy rows.
+        let threads = &served["edge_threads"];
+        ensure!(
+            match served["device"].as_str() {
+                Some("cpu") => threads.as_u64().is_some_and(|n| n > 0),
+                Some("cuda" | "metal" | "vulkan") => threads.is_null(),
+                _ => false,
+            },
+            "Edge decision rules require a resolved device and CPU thread count"
+        );
+    } else {
+        ensure!(
+            served["mode"].as_str().is_some_and(|m| !matches!(m, "" | "ollama" | "llamacpp" | "gguf" | "edge"))
+                && served["model_content"] == served["model_weights"]
+                && served["gguf"].is_null()
+                && served["edge_threads"].is_null(),
+            "decision rules require a native checkpoint and engine mode"
+        );
+    }
+    ensure!(w8a16 == (served["quant"] == "int8_w8a16"), "W8A16 quantization differs from the loaded model");
+    if w8a16 {
+        ensure!(
+            served["mode"] == "int8" && served["attn"]["table_offload"] == true,
+            "W8A16 decision rules require int8 mode with table offload"
+        );
+    }
+    for key in ["nvfp4_amax", "exit_heads"] {
         ensure!(served[key].is_null() || digest(&served[key], 16), "{key} needs a content digest");
     }
     ensure!(served["dual_reading"].is_null(), "dual reading is not available on this runtime");
@@ -157,6 +196,7 @@ fn check_signature(fitted: &mut Value, served: &Value) -> Result<()> {
         "varloop_contrast_omega",
         "varloop_options",
         "prefix_layout",
+        "edge_threads",
     ] {
         fields.entry(field).or_insert(Value::Null);
     }

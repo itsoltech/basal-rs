@@ -44,6 +44,8 @@ pub enum KernelSet {
     V1,
     /// Expert Compact with BF16 online attention in fused mode and FP32 accumulation.
     GemmaExpertCompactV1,
+    /// Omni text with BF16 causal attention products and device-specific document tiles.
+    GemmaOmniV5,
     /// Opt-in CUDA Llama BF16 thinking: BF16 RoPE table and q/k stores (C1/C2), an f32 interior residual with
     /// layer-end rounding (C3'), BF16 readout (C4), f32 SiLU through multiply (K3), and GEMM bias epilogues (K4-E).
     /// Not a parity mode: GEMM/FA2/norm/readout reductions, transcendentals and other backends remain deferred.
@@ -55,6 +57,7 @@ impl KernelSet {
     pub const SUPPORTED: &'static [KernelSet] = &[
         KernelSet::V1,
         KernelSet::GemmaExpertCompactV1,
+        KernelSet::GemmaOmniV5,
         KernelSet::Qwen35V1,
         KernelSet::Qwen35V2,
         KernelSet::Qwen35V3,
@@ -65,6 +68,7 @@ impl KernelSet {
     pub fn id(self) -> &'static str {
         match self {
             Self::V1 => "basal-kernels.1",
+            Self::GemmaOmniV5 => "basal-gemma-omni-last-token.5",
             Self::GemmaExpertCompactV1 => "basal-gemma-expert-compact.1",
             Self::LlamaThinkBf16V1 => "basal-llama-think-bf16-pointwise.1",
             Self::Qwen35V1 => "basal-qwen35-reference.1",
@@ -450,7 +454,12 @@ impl DispatchRule {
         }
     }
 
-    fn policy(&self, o: &PlanOptions, gpus: &InstanceGpus) -> Result<ExecutionPolicy, PlanError> {
+    fn policy(
+        &self,
+        o: &PlanOptions,
+        gpus: &InstanceGpus,
+        kernel_set: KernelSet,
+    ) -> Result<ExecutionPolicy, PlanError> {
         let overrides = DiagnosticOverrides::process();
         match self {
             Self::Qwen35V1 | Self::Qwen35V2 | Self::Qwen35V3 | Self::Qwen35V4 => {
@@ -508,6 +517,9 @@ impl DispatchRule {
                 {
                     match o.precision {
                         Precision::F16 => GemmaOps::FusedF16,
+                        Precision::Bf16 if kernel_set == KernelSet::GemmaOmniV5 => {
+                            GemmaOps::OmniDocumentBf16 { wide: gpus.name(0) == Some("NVIDIA RTX 6000 Ada Generation") }
+                        }
                         Precision::Bf16 => GemmaOps::FusedBf16,
                         Precision::F32 => GemmaOps::Reference,
                     }
@@ -597,6 +609,30 @@ pub enum GemmaOps {
     FusedF16,
     /// Fused BF16 pointwise operations and short two-way text batches on CUDA.
     FusedBf16,
+    /// Nano/Mini two-way text and causal documents on a single CUDA device.
+    OmniDocumentBf16 { wide: bool },
+}
+
+impl GemmaOps {
+    pub(crate) fn is_omni(self) -> bool {
+        matches!(self, Self::OmniDocumentBf16 { .. })
+    }
+
+    pub(crate) fn prefill_chunk(self) -> usize {
+        if matches!(self, Self::OmniDocumentBf16 { wide: true }) {
+            4096
+        } else {
+            2048
+        }
+    }
+
+    pub(crate) fn score_mib(self) -> usize {
+        if matches!(self, Self::OmniDocumentBf16 { wide: true }) {
+            512
+        } else {
+            128
+        }
+    }
 }
 
 /// The policy of one Gemma stage, decided with that stage's GPU.
@@ -604,6 +640,29 @@ pub enum GemmaOps {
 pub struct GemmaStagePolicy {
     pub attention_products: AttentionProducts,
     pub ops: GemmaOps,
+}
+
+impl GemmaStagePolicy {
+    fn identity(&self) -> Value {
+        let ops = match self.ops {
+            GemmaOps::Reference => "reference",
+            GemmaOps::FusedF16 => "fused_f16",
+            GemmaOps::FusedBf16 => "fused_bf16",
+            GemmaOps::OmniDocumentBf16 { .. } => {
+                return json!({
+                    "ops": KernelSet::GemmaOmniV5.id(),
+                    "attention_products": "f32_bf16_causal_pv",
+                    "prefill_chunk": self.ops.prefill_chunk(),
+                    "score_workspace_mib": self.ops.score_mib(),
+                })
+            }
+        };
+        let products = match self.attention_products {
+            AttentionProducts::F32 => "f32",
+            AttentionProducts::F16 => "f16",
+        };
+        json!({"attention_products": products, "ops": ops})
+    }
 }
 
 /// The execution policy of a model family.
@@ -633,10 +692,9 @@ impl ExecutionPolicy {
                 "family": "llama", "backend": backend.as_str(), "attention": attention.as_str(),
                 "device_default": {"rule": device_default.id(), "kernels": default_kernels},
             }),
-            Self::Gemma { stages } => json!({"family": "gemma", "stages": stages.iter().map(|s| json!({
-                "attention_products": match s.attention_products { AttentionProducts::F32 => "f32", AttentionProducts::F16 => "f16" },
-                "ops": match s.ops { GemmaOps::Reference => "reference", GemmaOps::FusedF16 => "fused_f16", GemmaOps::FusedBf16 => "fused_bf16" },
-            })).collect::<Vec<_>>()}),
+            Self::Gemma { stages } => json!({
+                "family": "gemma", "stages": stages.iter().map(GemmaStagePolicy::identity).collect::<Vec<_>>(),
+            }),
         }
     }
 }
@@ -882,7 +940,16 @@ impl ResolvedExecutionPlan {
         }
         let pinned = options.reproducibility == Reproducibility::Pinned;
         let gpus = InstanceGpus::query(devices)?;
-        let policy = rule.policy(&options, &gpus)?;
+        let policy = rule.policy(&options, &gpus, kernel_set)?;
+        if kernel_set == KernelSet::GemmaOmniV5
+            && (options.quantization != Quantization::None
+                || !matches!(arch, Architecture::Gemma4(cfg) if !cfg.text_only && !cfg.unified
+                    && cfg.moe.is_none() && matches!((cfg.hidden, cfg.layers.len()), (1536,35) | (2560,42)))
+                || !matches!(&policy, ExecutionPolicy::Gemma { stages }
+                    if matches!(stages.as_slice(), [stage] if stage.ops.is_omni())))
+        {
+            return Err(PlanError::Option("The Omni document profile requires two-way Omni Nano or Mini on one CUDA GPU with BF16, auto inference and fused kernels without pinned GEMM".into()));
+        }
         let fallback = match arch {
             _ if !tables_apply => GemmFallback::NotApplicable,
             Architecture::Llama(_) if pinned => GemmFallback::Refused,

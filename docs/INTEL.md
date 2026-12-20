@@ -89,7 +89,7 @@ i ponownie buduj z `--features basal-cli/intel`.
   selektywny odczyt ostatniej warstwy oraz współdzielenie wag między workerami serwera.
 - [System One](SYSTEM_ONE.md) z obsługą `evidence`. Mała projekcja działa na CPU
   na stanach ukrytych wyliczonych na GPU. Dla starszych wejść zastosuj
-  [zasady migracji do API 3.0.6](TASKS.md).
+  [zasady migracji do API 3.0.7](TASKS.md).
 - Obsługiwane opcje to `--dtype f16` i `--kernels fused`. `bf16`, `f32`,
   kernele Candle, tablice GEMM CUDA i `--state-cache-mb` większe od zera kończą się błędem.
   Cache stałych szablonów działa domyślnie; cache stanów między requestami nie jest zaimplementowany.

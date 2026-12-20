@@ -8,7 +8,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use axum::body::Bytes;
@@ -22,7 +22,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{batches::config::hex, response_cache, JobPermits, LargeBodyPermit};
+use super::{api::RequestLog, batches::config::hex, response_cache, JobPermits, LargeBodyPermit};
 
 const ANSWER_FIELDS: &[&str] =
     &["type", "choice", "action", "selected", "tool", "tools", "probabilities", "confidence", "error", "code"];
@@ -30,7 +30,12 @@ const CASCADE_ANSWER_FIELDS: &[&str] = &["model", "level", "answered_by", "absta
 const QUEUE_RECORDS: usize = 32;
 
 tokio::task_local! {
-    static REQUEST_ID: String;
+    static REQUEST: RequestContext;
+}
+
+struct RequestContext {
+    id: String,
+    eligible: bool,
 }
 
 fn new_id() -> String {
@@ -38,7 +43,7 @@ fn new_id() -> String {
 }
 
 pub(super) fn current_id() -> String {
-    REQUEST_ID.try_with(Clone::clone).unwrap_or_else(|_| new_id())
+    REQUEST.try_with(|r| r.id.clone()).unwrap_or_else(|_| new_id())
 }
 
 /// Scope the ID to this HTTP future, including cache hits. In-process callers get a fresh ID in current_id.
@@ -52,7 +57,8 @@ pub(super) async fn request_id(request: Request, next: Next) -> Response {
         })
         .map_or_else(new_id, str::to_owned);
     let header = HeaderValue::from_str(&id).expect("validated ASCII request id");
-    let mut response = REQUEST_ID.scope(id, next.run(request)).await;
+    let eligible = request.uri().path() == "/v1/basal" && !request.headers().contains_key("x-basal-replay");
+    let mut response = REQUEST.scope(RequestContext { id, eligible }, next.run(request)).await;
     response.headers_mut().insert("x-request-id", header);
     response
 }
@@ -330,6 +336,7 @@ pub(super) struct Review {
     drawn: bool,
     actions: HashMap<String, String>,
     fields: Value,
+    replayable_since: Option<Instant>,
     // Limit stored plaintext awaiting its write, even if the request has already left the model queue.
     large: Option<LargeBodyPermit>,
 }
@@ -373,6 +380,11 @@ impl Review {
     }
 
     fn line(mut self, response: &Value, signatures: &HashMap<String, Value>) -> Result<Bytes> {
+        let sampled = self.replayable_since.is_some();
+        if let Some(started) = self.replayable_since {
+            self.fields["migration_sample"] = true.into();
+            self.fields["usage"] = json!({"latency_ms": started.elapsed().as_secs_f64() * 1000.0});
+        }
         let model = response["model"].as_str().context("missing model in decision response")?;
         let serving = signatures.get(model).context("missing serving signature")?;
         self.fields["model"] = model.into();
@@ -398,6 +410,11 @@ impl Review {
                 .iter()
                 .filter(|(k, _)| {
                     ANSWER_FIELDS.contains(&k.as_str())
+                        || (sampled
+                            && matches!(
+                                k.as_str(),
+                                "abstain" | "automated" | "deferred" | "decision" | "set_confidence" | "refused"
+                            ))
                         || (cascade && !cascade_error && CASCADE_ANSWER_FIELDS.contains(&k.as_str()))
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -425,18 +442,29 @@ pub(super) struct DecisionLog {
     tx: Option<mpsc::Sender<Record>>,
     sample: Option<Arc<Sample>>,
     log_requests: bool,
+    migration: Option<Arc<Sample>>,
 }
 
 impl DecisionLog {
     /// Move the incoming body and its permits through the blocking pool. Cancellation does not release the
     /// permits until hashing finishes. With sampling alone skip the stored request and the ordered join key.
-    pub(super) async fn hash_request(&self, body: Value, permits: JobPermits) -> Result<(Value, JobPermits, Review)> {
+    pub(super) async fn hash_request(
+        &self,
+        body: Value,
+        permits: JobPermits,
+        arrived: Option<Instant>,
+    ) -> Result<(Value, JobPermits, Review)> {
         let id = current_id();
         let sample = self.sample.clone();
         let logging = self.tx.is_some();
-        let keep = self.log_requests;
+        let keep_all = self.log_requests;
+        let migration = self.migration.clone();
+        let since = arrived.filter(|_| REQUEST.try_with(|r| r.eligible).unwrap_or(false));
         tokio::task::spawn_blocking(move || {
             let content = content_hash(&body);
+            let replayable_since = since
+                .filter(|_| migration.is_some_and(|s| s.drawn(&id, &content)) && crate::migration::replayable(&body));
+            let keep = keep_all || replayable_since.is_some();
             let own = body_id(&body["id"]);
             let drawn = sample.as_ref().is_some_and(|s| {
                 let ident = match own {
@@ -453,6 +481,11 @@ impl DecisionLog {
                 fields = json!({"request_sha256":content,"request_key":key,"id":own,"group":body_id(&body["group"]),
                     "reviewed":null});
                 if let Some(request) = request {
+                    // Only direct, non-replay HTTP requests can be sent to a migration candidate.
+                    // Other handlers also log transformed bodies that look like /v1/basal.
+                    if since.is_some() {
+                        fields["url"] = "/v1/basal".into();
+                    }
                     fields["request"] = request;
                 }
                 if let Some(s) = &sample {
@@ -464,6 +497,7 @@ impl DecisionLog {
                 drawn,
                 actions: defer_actions(&body),
                 fields,
+                replayable_since,
                 large: if keep { permits.large.clone() } else { None },
             };
             Ok((body, permits, hash))
@@ -550,15 +584,19 @@ pub(super) struct DecisionWriter {
 impl DecisionWriter {
     pub(super) fn open(
         path: Option<&Path>,
-        log_requests: bool,
+        log_requests: RequestLog,
         review_sample: Option<f64>,
         review_secret: Option<&Path>,
         signatures: &HashMap<String, Value>,
     ) -> Result<Option<Self>> {
-        ensure!(!log_requests || path.is_some(), "--log-requests needs --log-decisions");
         ensure!(review_secret.is_none() || review_sample.is_some(), "--review-secret needs --review-sample");
         let sample = review_sample.map(|p| Sample::new(p, review_secret).map(Arc::new)).transpose()?;
-        let mut log = DecisionLog { tx: None, sample, log_requests };
+        let migration = match log_requests {
+            RequestLog::Migration(p) => Some(Arc::new(Sample::new(p, None)?)),
+            _ => None,
+        };
+        let mut log =
+            DecisionLog { tx: None, sample, log_requests: matches!(log_requests, RequestLog::All), migration };
         let Some(path) = path else {
             return Ok(review_sample.map(|_| Self { log, thread: None }));
         };

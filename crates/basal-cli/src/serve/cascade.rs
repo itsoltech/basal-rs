@@ -347,7 +347,8 @@ impl Registry {
             }
             let (body, permits, review) = match &app.decisions {
                 Some(log) => {
-                    let (body, permits, hash) = permits.hash(log, body).await.map_err(Failure::Dispatch)?;
+                    let (body, permits, hash) =
+                        permits.hash(log, body, Some(input.arrived)).await.map_err(Failure::Dispatch)?;
                     (body, permits, Some(hash))
                 }
                 None => (body, permits, None),
@@ -385,7 +386,8 @@ impl Registry {
                 if let Some(metrics) = &app.metrics {
                     metrics.cascade_answers(&policy.name, &value);
                 }
-                ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+                let response = ([(header::CONTENT_TYPE, "application/json")], bytes).into_response();
+                super::stats::counted_response(&value, response)
             }
             Err(error) => {
                 obs.event = error.event();

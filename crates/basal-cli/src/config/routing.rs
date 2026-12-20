@@ -143,6 +143,7 @@ impl Routing {
         ensure!(options.overflow()?.policy() == ContextOverflow::Refuse, "{path} requires context_overflow: refuse");
         ensure!(!options.thinking_enabled()?, "{path} requires think: off");
         ensure!(!options.exits_enabled(), "{path} does not support early_exit or exit_heads");
+        ensure!(model.recheck.is_none(), "{path} does not support recheck");
         ensure!(!model.media, "{path} requires media: false");
         Ok(())
     }

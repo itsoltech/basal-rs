@@ -29,7 +29,13 @@ The copyright notices, redistribution conditions and disclaimer are reproduced i
 The FP16 GELU arithmetic in crates/basal-gpu/src/kernels.cu follows candle-kernels 0.11.0
 (https://github.com/huggingface/candle, MIT OR Apache-2.0), used under Apache-2.0 (see LICENSE).
 
-The NOTICE file of basal (v3.0.6) follows.
+The Rust server integrates the optional native basal-edge runtime from basal v3.0.7
+through its C ABI. The runtime and its ggml libraries are supplied separately.
+The CUDA table offload and blockwise W8A16 implementation in basal-rs follows
+the upstream work by Remigiusz Kinas (basal/gemma4.py, basal/gemma4_graph.py,
+basal/blockquant.py and basal/int8block.py).
+
+The NOTICE file of basal (v3.0.7) follows.
 
 --------------------------------------------------------------------------------
 
@@ -80,9 +86,42 @@ basal-1.5 models: released under the Apache License, Version 2.0.
 basal-2.0 models: released under the Apache License, Version 2.0.
 basal-omni-1.0 models: released under the Apache License, Version 2.0.
 
+The optional edge runtime links ggml (https://github.com/ggml-org/llama.cpp/tree/master/ggml).
+Edge uses a modified ggml build configuration and supplies its own CPU kernels,
+backend selection and precision policies. The ggml sources from llama.cpp
+revision 5e2a182d83913362371493031fe8f3a0c3aa1d82 are unchanged.
+See native/edge/PATCHES.md in the Edge source distribution for details.
+
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+Copyright 2024 Mozilla Foundation (llamafile matrix multiplication)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 Apache Arrow Object Store
 Copyright 2020-2026 The Apache Software Foundation
 
 This product includes software developed at
 The Apache Software Foundation (http://www.apache.org/).
 Basal uses a modified copy of object_store 0.14.2 with Jiff for time handling.
+
+The example workload in examples/optimize-massive-pl adapts Polish MASSIVE 1.1
+(Copyright Amazon.com Inc. or its affiliates) based on SLURP, under CC BY 4.0.
+See that directory's README.md, LICENSE, NOTICE.md and CITATION.md for changes and attribution.

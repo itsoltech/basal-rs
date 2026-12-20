@@ -8,7 +8,10 @@ przestrzeń danych.
 [Format rekordu i cykl życia zlecenia](../contracts/batches/openapi.json)
 nawiązują do OpenAI Batch API. Rekordy obsługują wyłącznie `POST /v1/basal`.
 `/v1/systemone` w batchu zwraca błąd. Przykłady obsługi plików i zleceń
-zawiera [dokumentacja czterech SDK dla API 3.0.6](SDK.md#batch-i-files-api).
+zawiera [dokumentacja czterech SDK dla API 3.0.7](SDK.md#batch-i-files-api).
+
+[Edge](EDGE.md) obsługuje wyłącznie ruch online. Opcja `--edge-batch-tokens`
+ogranicza liczbę tokenów na wywołanie biblioteki i nie włącza pracy w tle.
 
 Przed aktualizacją sprawdź [wersję planera w katalogu modeli](#zmiana-wersji-planera).
 W plikach JSONL zastosuj te same [zmiany pytań](TASKS.md) co w API online.
@@ -24,6 +27,10 @@ także przed ich zbliżającym się terminem. Okno wynosi 24 godziny od utworzen
 batcha i obejmuje walidację oraz oczekiwanie w kolejce. To termin wygaśnięcia,
 nie bezwarunkowa gwarancja ukończenia. Przy stałym obciążeniu online batch może
 wygasnąć z częściowymi wynikami.
+
+Opcjonalny [regulator p99 ruchu online](ADAPTIVE_BATCH.md) wstrzymuje i wznawia
+przyjmowanie pracy GPU w tle. Obserwuj go w **System health → Batch API** lub
+przez `GET /health/batches`. Samo ustawienie celu nie kwalifikuje modelu do pracy w tle.
 
 Implementacja jest w trakcie kwalifikacji. Włączenie API nie włącza wykonywania
 GPU: model wymaga osobnego `batch_profile` popartego pomiarami. Bez niego można

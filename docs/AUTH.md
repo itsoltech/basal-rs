@@ -5,11 +5,15 @@ jak dotąd: nie wymaga bazy danych, nie sprawdza nagłówka `Authorization` i ni
 otwiera bazy z powodu kluczy. Operator decyduje przy wdrożeniu, czy włącza bazę
 (`database:`) i klucze (`auth:`).
 
-Po włączeniu każda trasa poza `/health` i `/health/batches` wymaga nagłówka
-`Authorization: Bearer <token>`, także na adresie loopback. Klucze są
+Po włączeniu uwierzytelniania klient API podaje `Authorization: Bearer <token>`,
+także na adresie loopback. Tylko na trasie [Gemini Decisions](GEMINI_DECISIONS.md)
+może zamiast niego podać jeden nagłówek `x-goog-api-key: <token>`. Obie
+metody używają kluczy Basala. Serwer odrzuca żądanie z obiema metodami.
+Trasy `/health`, `/health/batches` oraz domyślnie `/metrics` są publiczne. Klucze są
 przechowywane w bazie z sekcji [`database:`](DATABASE.md) (SQLite, PostgreSQL,
-SQL Server albo MongoDB). Operator zarządza nimi poleceniami `basal users`
-i `basal keys`; serwer tylko je odczytuje.
+SQL Server albo MongoDB). Operator zarządza kontami i kluczami poleceniami
+`basal users` i `basal keys` lub w [panelu administratora](UI.md#konta).
+Użytkownik może zarządzać własnymi kluczami w widoku **My keys**.
 
 Użytkownik to klient API, np. firma albo zespół. Ma dowolnie wiele kluczy,
 np. osobny dla każdej aplikacji lub hosta. Wszystkie klucze jednego użytkownika
@@ -27,7 +31,7 @@ database:
 
 auth:
   enabled: true                      # domyślnie false
-  protect_metrics: false             # true: GET /metrics wymaga zakresu metrics
+  protect_metrics: false             # true: /metrics i /metrics/batches wymagają zakresu metrics
 ```
 
 `basal serve --auth` włącza klucze tak samo jak `auth.enabled: true`.
@@ -124,10 +128,10 @@ rozpoznać wyciek. Serwer porównuje SHA-256 całego tokenu w stałym czasie.
 
 | Zakres | Trasy |
 |---|---|
-| `inference` | `/v1/basal`, `/v1/systemone`, `/v1/decisions`, `/v1/models` |
+| `inference` | `/v1/basal`, `/v1/systemone`, `/v1/decisions`, `/v1beta/decisions`, `/v1/chat/completions`, `/v1/models`, `/v1/capabilities` |
 | `batches` | `/v1/files…`, `/v1/batches…` |
 | `mcp` | `/mcp`; narzędzia MCP wykonują inferencję, więc ten zakres też do niej uprawnia |
-| `metrics` | `/metrics`, tylko z `auth.protect_metrics: true` |
+| `metrics` | `/metrics` oraz [`/metrics/batches`](ADAPTIVE_BATCH.md#ochrona-metryk) dla aktywnego regulatora, przy `auth.protect_metrics: true` |
 
 Domyślne zakresy nowego klucza to `inference,batches`. Inne ścieżki wymagają
 dowolnego ważnego klucza, więc bez klucza nie da się sprawdzić, które trasy istnieją.

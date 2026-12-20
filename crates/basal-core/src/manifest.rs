@@ -14,6 +14,7 @@ use crate::prompt::{ChatStyle, Lang, OptionOrders, PromptFormat, PromptLayout, C
 use crate::request::QType;
 
 mod u1;
+pub use crate::calibration::gguf_content_sha256;
 pub use u1::U1Gauge;
 
 #[derive(Clone, Debug)]
@@ -87,13 +88,16 @@ impl TwoWay {
     }
 }
 
-/// Compact plans can carry thresholds and decision rules selected before execution.
+/// Compact, Edge and W8A16 plans can carry thresholds and decision rules selected before execution.
 /// Compare the actual files and model profile, including when calibration was disabled.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CompactPlan {
-    dir: std::path::PathBuf,
+    dir: PathBuf,
     name: String,
     layout: PromptLayout,
+    orders: OptionOrders,
+    gguf_sha256: Option<String>,
+    int8_w8a16: bool,
     calibration: Option<String>,
     unvalidated: bool,
     rules: Option<String>,
@@ -133,6 +137,7 @@ pub struct ModelManifest {
     /// A diagnostic fit cannot supply any thresholds until the backend confirms its arithmetic.
     pending_compact: Option<Box<Limits>>,
     calibration_prompt: PromptFormat,
+    int8_w8a16: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -149,14 +154,52 @@ pub struct ModelLoadOptions<'a> {
     pub layout: Option<PromptLayout>,
     pub calibration: CalibrationSource<'a>,
     pub strict_calibration: bool,
-    /// Select the FP8 temperature file for dense Cortex as well as Edge.
+    /// Select the FP8 temperature file for dense Cortex as well as Cortex Edge.
     pub row_fp8: bool,
-    /// Request fused U1 on Edge and Ultra Compact. Max and Expert Compact already require it.
+    /// Request fused U1 on Cortex Edge and Ultra Compact. Max and Expert Compact already require it.
     pub fused_u1: bool,
     /// Number of leading Gemma layers with MLP or expert weights on the host.
     pub gemma_host_layers: usize,
+    /// External weights for the two-way Gemma Edge runtime. The directory supplies metadata only.
+    pub edge_gguf: Option<&'a Path>,
+    /// Resolved Mini int8 mode with host table offload and BF16 activations.
+    pub int8_w8a16: bool,
     /// When unavailable here, the application must call `calibration_provenance.check_identity` later.
     pub served_identity: Option<ServedIdentity<'a>>,
+}
+
+impl ModelLoadOptions<'_> {
+    fn validate_gemma_mode(self, config: &crate::architecture::Architecture, two_way: Option<TwoWay>) -> Result<()> {
+        if self.edge_gguf.is_none() && !self.int8_w8a16 {
+            return Ok(());
+        }
+        ensure!(self.edge_gguf.is_none() || !self.int8_w8a16, "Gemma Edge and int8_w8a16 are mutually exclusive");
+        ensure!(
+            !self.row_fp8 && !self.fused_u1 && self.gemma_host_layers == 0,
+            "Gemma Edge and int8_w8a16 do not support FP8, fused U1 or host layers"
+        );
+        ensure!(two_way.is_some(), "use the base Gemma model metadata with two_way in basal.json");
+        let crate::architecture::Architecture::Gemma4(cfg) = config else {
+            bail!("Edge and int8_w8a16 require Gemma 4");
+        };
+        let shape = (cfg.hidden, cfg.layers.len());
+        ensure!(
+            !cfg.unified
+                && !cfg.text_only
+                && cfg.moe.is_none()
+                && (shape == (2560, 42) || (self.edge_gguf.is_some() && shape == (1536, 35))),
+            "Gemma Edge requires Omni Nano or Mini, int8_w8a16 requires Omni Mini"
+        );
+        if let Some(path) = self.edge_gguf {
+            ensure!(
+                two_way.is_some_and(|limits| limits.max_prompt <= 4096),
+                "Edge requires two_way.max_prompt <= 4096"
+            );
+            let metadata = path.metadata().with_context(|| format!("checking GGUF {}", path.display()))?;
+            ensure!(metadata.is_file(), "--gguf requires a regular file");
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn read_json(path: &Path) -> Result<Value> {
@@ -352,6 +395,18 @@ impl ModelManifest {
     ) -> Result<Self> {
         let cfg = read_json(&dir.join("config.json"))?;
         let config = crate::architecture::Architecture::parse(&cfg)?;
+        if options.edge_gguf.is_some() {
+            // Edge implements the two_way prompt contract on a causal checkpoint.
+            // A checkpoint with inherently non-causal text attention needs another forward.
+            for section in [&cfg, &cfg["text_config"]] {
+                ensure!(
+                    section["is_causal"] != false
+                        && section["use_bidirectional_attention"] != true
+                        && section["use_bidirectional_attention"] != "all",
+                    "Edge requires a causal text checkpoint"
+                );
+            }
+        }
         let mut chat_style = match &config {
             crate::architecture::Architecture::Llama(_) => ChatStyle::Llama,
             crate::architecture::Architecture::Gemma4(_) => ChatStyle::Gemma4,
@@ -472,6 +527,7 @@ impl ModelManifest {
             );
         }
         let name = basal.get("name").and_then(Value::as_str).context("basal.json: name")?;
+        options.validate_gemma_mode(&config, two_way)?;
         let cortex = name.starts_with("basal-cortex-");
         ensure!(settings == VarLoopSettings::default() || cortex, "VarLoop options require a Cortex checkpoint");
         if cortex {
@@ -521,6 +577,10 @@ impl ModelManifest {
                 _ => &[],
             };
             let point = if dir.join("varloop.json").try_exists()? {
+                ensure!(
+                    options.edge_gguf.is_none() && !options.int8_w8a16,
+                    "Gemma Edge and W8A16 do not support VarLoop"
+                );
                 Some(settings.resolve(dir, gauge.as_ref(), moe)?)
             } else {
                 None
@@ -606,6 +666,7 @@ impl ModelManifest {
             calibration_unvalidated,
             pending_compact,
             calibration_prompt,
+            int8_w8a16: options.int8_w8a16,
         })
     }
 
@@ -626,6 +687,42 @@ impl ModelManifest {
         ]
     }
 
+    /// External GGUF execution, distinct from Cortex Edge with native U1 projections.
+    pub fn is_edge(&self) -> bool {
+        self.calibration_provenance.edge_gguf.is_some()
+    }
+
+    /// Native Mini weights quantized at load time with table offload enabled.
+    pub fn is_int8_w8a16(&self) -> bool {
+        self.int8_w8a16
+    }
+
+    // A different weight source or quantization invalidates the entire serving identity, even with
+    // calibration disabled. Never run a native checkpoint with a GGUF manifest or vice versa.
+    pub(crate) fn check_weight_mode(&self, execution: &Value) -> Result<()> {
+        ensure!(self.is_edge() == (execution["backend"] == "edge"), "Edge backend and GGUF manifest must match");
+        ensure!(
+            self.is_int8_w8a16() == (execution["quantization"] == "int8_w8a16"),
+            "int8_w8a16 backend and manifest must match"
+        );
+        if self.is_edge() {
+            let expected = self.model_content_sha256()?.context("missing GGUF identity")?;
+            ensure!(
+                execution["model_content_sha256"].as_str() == Some(expected.as_str()),
+                "Edge backend loaded a different GGUF"
+            );
+        }
+        if self.is_int8_w8a16() {
+            ensure!(
+                execution["backend"] == "cuda"
+                    && execution["table_offload"] == true
+                    && execution["precision"] == "Bf16",
+                "int8_w8a16 requires CUDA with table offload and BF16 activations"
+            );
+        }
+        Ok(())
+    }
+
     fn matches_projections(&self, execution: &Value) -> bool {
         let native = self.varloop.as_ref().map(|point| &point.options["basal_rs"]);
         if native.and_then(|mode| mode.get("u1_host_mlp_layers")) != execution.get("u1_host_mlp_layers") {
@@ -643,11 +740,14 @@ impl ModelManifest {
     }
 
     pub(crate) fn compact_plan(&self) -> Option<Box<CompactPlan>> {
-        self.fused_u1_default.then(|| {
+        (self.fused_u1_default || self.is_edge() || self.is_int8_w8a16()).then(|| {
             Box::new(CompactPlan {
                 dir: self.dir.clone(),
                 name: self.name.clone(),
                 layout: self.layout,
+                orders: self.orders,
+                gguf_sha256: self.calibration_provenance.cached_gguf_sha256(),
+                int8_w8a16: self.int8_w8a16,
                 calibration: self.calibration_provenance.content_sha256.clone(),
                 unvalidated: self.calibration_unvalidated.is_some(),
                 rules: self.rules.as_ref().map(|rules| rules.sha256.clone()),
@@ -659,7 +759,7 @@ impl ModelManifest {
 
     /// Compare the advertised operating point with the backend's effective mode.
     pub fn matches_projection_mode(&self, execution: &Value) -> bool {
-        if !self.matches_projections(execution) {
+        if self.check_weight_mode(execution).is_err() || !self.matches_projections(execution) {
             return false;
         }
         if !self.fused_u1_default {
@@ -670,6 +770,7 @@ impl ModelManifest {
     }
 
     pub(crate) fn bind_projection_mode(&mut self, execution: &Value) -> Result<()> {
+        self.check_weight_mode(execution)?;
         ensure!(
             !self.fused_u1_default || self.rules.is_none() || self.matches_projection_mode(execution),
             "Compact decision rules were bound to a different execution mode"
@@ -700,7 +801,7 @@ impl ModelManifest {
         Ok(())
     }
 
-    /// Read and cache the current native checkpoint's identity. Call during startup, before serving requests.
+    /// Read and cache the current checkpoint or GGUF identity. Call during startup, before serving requests.
     pub fn model_content_id(&self) -> Result<Option<String>> {
         self.calibration_provenance.model_content_id(&self.dir)
     }

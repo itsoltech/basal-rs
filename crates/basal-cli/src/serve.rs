@@ -1,13 +1,14 @@
 //! `basal serve`: HTTP server: POST /v1/systemone (TypeSafe System One), POST /v1/basal (upstream basal conventions),
-//! POST /v1/decisions (OpenAI Decisions API over the TypeSafe path), GET /v1/models, GET /health, opt-in GET /metrics
+//! POST /v1/decisions (OpenAI), POST /v1beta/decisions (Gemini), GET /v1/models, GET /health, opt-in GET /metrics
 //! (Prometheus).
 //!
 //! One thread owns the GPU engine; HTTP handlers (tokio) send jobs to it over a channel. The scheduler plans arriving
 //! requests (validation errors are answered at once), orders the waiting ones (`--schedule`: highest response ratio
 //! next by default, or arrival order) and admits the first one and every other waiting request that fits
 //! `max_batch_tokens` packed tokens. Idle requests start immediately. Selected Omni profiles briefly collect
-//! returning clients after concurrent batches. `Engine::run_plans` executes the admitted requests together in
-//! each round. The budget counts shared prefixes once on causal models and full prompt lengths on two-way models.
+//! returning clients after concurrent batches. Verified Nano Q8 CUDA can also limit short batches to a native tile.
+//! `Engine::run_plans` executes the admitted requests together in each round. The budget counts shared prefixes
+//! once on causal models and full prompt lengths on two-way models.
 //! A request larger than the budget runs alone. Requests
 //! whose client disconnected while waiting are dropped. More than `max_inflight` waiting or running requests are
 //! refused with 529 (TypeSafe) or 503 (upstream) and `Retry-After: 1`.
@@ -34,7 +35,8 @@
 //! models on one of those GPUs take turns with the stage there, and its long lane yields on every GPU.
 //!
 //! Timing headers (not part of the System One body): `x-basal-queue-ms` (arrival to the start of its batch),
-//! `x-basal-compute-ms` (planning + forwards of its batch), `x-basal-batch-requests`.
+//! `x-basal-compute-ms` (planning + forwards of its batch and its own optional isolated recheck),
+//! `x-basal-batch-requests` (original batch size).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -63,15 +65,17 @@ pub(crate) mod batches;
 mod cascade;
 mod chat;
 mod decisions;
+mod gemini;
 mod http;
 mod metrics;
 mod native;
 mod openai;
 mod ranking;
+pub(crate) mod recheck;
 mod response_cache;
 mod stats;
 mod systemone;
-mod telemetry;
+pub(crate) mod telemetry;
 pub(crate) mod ui;
 use metrics::{LaneMetrics, Metrics, ReplicaMetrics, RequestModel};
 
@@ -138,6 +142,8 @@ pub struct ServedModel<B: Backend> {
     pub replicas: Vec<Replica<B>>,
     pub max_batch_tokens: usize,
     pub schedule: Schedule,
+    /// Optional isolated second pass for near-threshold choices in shared online batches.
+    pub recheck: Option<recheck::Recheck>,
     /// Requests above this many packed tokens run in a second lane that yields the GPU between layers (0 = one lane).
     pub long_tokens: usize,
     /// Captured before moving the online engine; hashing and CPU planning are independent of GPU execution.
@@ -167,19 +173,19 @@ struct JobPermits {
 }
 
 enum Submission {
-    Direct(Queued),
+    Direct { queued: Queued, native: bool },
     Rank { small: bool },
 }
 
 enum ReplyTo {
-    Direct(oneshot::Sender<Reply>),
+    Direct { tx: oneshot::Sender<Reply>, native: bool },
     Level(oneshot::Sender<(Value, JobPermits, Reply)>),
 }
 
 impl ReplyTo {
     fn is_closed(&self) -> bool {
         match self {
-            Self::Direct(tx) => tx.is_closed(),
+            Self::Direct { tx, .. } => tx.is_closed(),
             Self::Level(tx) => tx.is_closed(),
         }
     }
@@ -210,7 +216,7 @@ impl Job {
         drop(online_demand);
         drop(queued);
         match tx {
-            ReplyTo::Direct(tx) => {
+            ReplyTo::Direct { tx, .. } => {
                 let _ = tx.send(reply);
             }
             ReplyTo::Level(tx) => {
@@ -326,9 +332,9 @@ impl Route {
         permits: JobPermits,
         source: Submission,
     ) -> Result<Reply, DispatchError> {
-        let (queued, small_rank) = match source {
-            Submission::Direct(slot) => (Some(slot), false),
-            Submission::Rank { small } => (None, small),
+        let (queued, small_rank, native) = match source {
+            Submission::Direct { queued, native } => (Some(queued), false, native),
+            Submission::Rank { small } => (None, small, false),
         };
         let (reply, rx) = oneshot::channel();
         let job = Job {
@@ -336,7 +342,7 @@ impl Route {
             body,
             dialect,
             arrived,
-            reply: ReplyTo::Direct(reply),
+            reply: ReplyTo::Direct { tx: reply, native },
             load: None,
             online_demand: None,
             queued,
@@ -436,6 +442,7 @@ impl App {
 pub(crate) struct McpDispatch {
     app: Arc<App>,
     stop: tokio_util::sync::CancellationToken,
+    adaptive: Option<Arc<batches::adaptive::Controller>>,
 }
 
 impl McpDispatch {
@@ -453,8 +460,19 @@ impl McpDispatch {
             context.extensions.get::<axum::http::request::Parts>().context("MCP HTTP request context missing")?;
         let large = parts.extensions.get::<LargeBodyPermit>().cloned();
         let label = parts.extensions.get::<RequestModel>().cloned();
+        // MCP metadata calls do not use the GPU. Observe each actual decision, including errors inside HTTP 200.
+        let observation = self.adaptive.as_ref().map(|controller| controller.observe());
         tokio::select! {
             result = dispatch(self.app.clone(), body, Dialect::Upstream, Instant::now(), label, large) => {
+                if let Some(observation) = observation {
+                    use batches::adaptive::Outcome;
+                    observation.finish(match &result {
+                        Ok(_) => Outcome::Success,
+                        Err(DispatchError::Overloaded { .. }) => Outcome::Overload,
+                        Err(DispatchError::Stopped | DispatchError::Api(DecideError::Internal(_))) => Outcome::ServerError,
+                        Err(DispatchError::Api(_)) => Outcome::ClientError,
+                    });
+                }
                 result.map(|(value, _)| value).map_err(|error| anyhow::anyhow!(error.tool_message()))
             }
             _ = self.stop.cancelled() => anyhow::bail!("basal server shutting down"),
@@ -486,6 +504,7 @@ struct Waiting {
 struct Lane {
     /// Actual execution lane, reported only when this replica has an active long lane.
     usage_lane: Option<&'static str>,
+    recheck: Option<recheck::Recheck>,
     metrics: Option<LaneMetrics>,
     /// The UI's server view (with `ui` and `auth`).
     stats: Option<Arc<stats::LaneStats>>,
@@ -495,21 +514,56 @@ struct Lane {
     waiting: Vec<Waiting>,
 }
 
+// ABI 1 packs up to 256 CUDA columns. Changing the row count rebuilds its graph.
+// Use stable pairs for short prompts, or a full group when each row fits in 64
+// columns. Inspect every candidate, without changing HRRN or FIFO order.
+fn edge_group(waiting: &[Waiting], rows: usize) -> usize {
+    let mut count = 0;
+    let mut width = 0;
+    for request in waiting.iter().take(rows) {
+        let [item] = request.plan.prepared.as_slice() else { break };
+        let [order] = item.orders.as_slice() else { break };
+        let len = order.input_ids.len();
+        if len > 128 {
+            break;
+        }
+        width = width.max(len);
+        count += 1;
+    }
+    if count < 2 {
+        usize::MAX
+    } else if count == rows && width <= 64 {
+        rows
+    } else {
+        2
+    }
+}
+
 impl Lane {
     fn new(
         schedule: Schedule,
         max_batch_tokens: usize,
+        recheck: Option<recheck::Recheck>,
         metrics: Option<LaneMetrics>,
         stats: Option<Arc<stats::LaneStats>>,
     ) -> Self {
-        Self { usage_lane: None, metrics, stats, schedule, max_batch_tokens, rate: 3000.0, waiting: Vec::new() }
+        Self {
+            usage_lane: None,
+            recheck,
+            metrics,
+            stats,
+            schedule,
+            max_batch_tokens,
+            rate: 3000.0,
+            waiting: Vec::new(),
+        }
     }
 
     /// Take the next batch: the first waiting request in schedule order always, then every other one that still fits
     /// the budget (packed tokens of the batch, a state shared by several requests counted once).
-    fn admit(&mut self, start: Instant) -> (Vec<(Job, RequestPlan)>, usize) {
+    fn admit(&mut self, start: Instant, edge_rows: Option<usize>) -> (Vec<(Job, RequestPlan)>, usize) {
         self.waiting.retain(|w| !w.job.reply.is_closed()); // clients gone (their handlers were dropped)
-        let (batch, tokens) = self.take(start);
+        let (batch, tokens) = self.take(start, edge_rows);
         if let Some(metrics) = &self.metrics {
             metrics.waiting(self.waiting.len());
         }
@@ -519,17 +573,20 @@ impl Lane {
         (batch, tokens)
     }
 
-    fn take(&mut self, start: Instant) -> (Vec<(Job, RequestPlan)>, usize) {
+    fn take(&mut self, start: Instant, edge_rows: Option<usize>) -> (Vec<(Job, RequestPlan)>, usize) {
         if self.schedule == Schedule::Hrrn {
             let rate = self.rate;
             let ratio = |w: &Waiting| (start - w.job.arrived).as_secs_f64() * rate / w.tokens as f64;
             self.waiting.sort_by(|a, b| ratio(b).total_cmp(&ratio(a)));
         }
+        let limit = edge_rows.map_or(usize::MAX, |rows| edge_group(&self.waiting, rows));
         let mut batch = Vec::new();
         let mut size = TrieSize::default();
         let mut rest = Vec::with_capacity(self.waiting.len());
         for mut w in self.waiting.drain(..) {
-            if batch.is_empty() || size.tokens + size.plan_growth(&w.plan) <= self.max_batch_tokens {
+            if batch.is_empty()
+                || (batch.len() < limit && size.tokens + size.plan_growth(&w.plan) <= self.max_batch_tokens)
+            {
                 size.insert_plan(&w.plan);
                 // Both lanes leave queued only on admission, after planning and any long-lane handoff.
                 drop(w.job.queued.take());
@@ -553,25 +610,29 @@ impl Lane {
         let plans: Vec<&RequestPlan> = batch.iter().map(|(_, p)| p).collect();
         let result = engine.run_plans(&plans);
         let compute_ms = start.elapsed().as_secs_f64() * 1e3;
-        if let Some(metrics) = &self.metrics {
-            metrics.batch(compute_ms / 1e3, result.is_ok(), batch.iter().map(|(job, _)| start - job.arrived));
-        }
-        if compute_ms > 1.0 {
-            self.rate = 0.8 * self.rate + 0.2 * (tokens as f64 / (compute_ms / 1e3));
-        }
         let n = batch.len();
+        let ok = result.is_ok();
+        let recheck = self.recheck.filter(|_| ok && n > 1 && recheck::shared(&plans));
+        // Keep queue times only when the final batch duration may include additional forwards.
+        let deferred_metrics = self.metrics.as_ref().and_then(|metrics| {
+            let times = batch.iter().map(|(job, _)| start - job.arrived);
+            if recheck.is_some() {
+                Some((metrics, times.collect::<Vec<_>>()))
+            } else {
+                metrics.batch(compute_ms / 1e3, ok, times);
+                None
+            }
+        });
         let queued: std::time::Duration = if self.stats.is_some() {
             batch.iter().map(|(job, _)| start - job.arrived).sum()
         } else {
             Default::default()
         };
-        let ok = result.is_ok();
+        let mut batch_ms = compute_ms;
         let mut usage = (0, 0);
         match result {
             Ok(outs) => {
-                for ((job, plan), out) in batch.into_iter().zip(outs) {
-                    let mut resp = plan_response(&engine.manifest.name, &plan, &out);
-                    drop((plan, out));
+                let mut answer = |job: Job, mut resp: Result<Value, DecideError>, compute_ms| {
                     // Input validation is already complete for native review questions.
                     if matches!(job.reply, ReplyTo::Level(_)) && matches!(resp, Err(DecideError::Validation(_))) {
                         resp = resp.map_err(|e| {
@@ -590,6 +651,28 @@ impl Lane {
                     }
                     let queue_ms = (start - job.arrived).as_secs_f64() * 1e3;
                     job.answer((resp, Some(Timing { queue_ms, compute_ms, batch: n })));
+                };
+                // Return unaffected replies before starting any isolated work. Keep the original
+                // permits and reservation with each pending plan, discarding its first readout.
+                let mut pending = Vec::new();
+                for ((job, plan), out) in batch.into_iter().zip(outs) {
+                    let resp = plan_response(&engine.manifest.name, &plan, &out);
+                    drop(out);
+                    if recheck.is_some_and(|check| check.needed(&job.reply, &plan, &resp)) {
+                        pending.push((job, plan));
+                        continue;
+                    }
+                    drop(plan);
+                    answer(job, resp, compute_ms);
+                }
+                for (job, plan) in pending {
+                    if job.reply.is_closed() {
+                        continue;
+                    }
+                    let (resp, ms) = recheck::run(engine, &plan);
+                    batch_ms += ms;
+                    drop(plan);
+                    answer(job, resp, compute_ms + ms);
                 }
             }
             Err(e) => {
@@ -601,8 +684,14 @@ impl Lane {
                 }
             }
         }
+        if let Some((metrics, times)) = deferred_metrics {
+            metrics.batch(batch_ms / 1e3, ok, times.into_iter());
+        }
+        if batch_ms > 1.0 {
+            self.rate = 0.8 * self.rate + 0.2 * (tokens as f64 / (batch_ms / 1e3));
+        }
         if let Some(stats) = &self.stats {
-            stats.batch(compute_ms / 1e3, ok, n, queued, usage, engine.backend.cache_stats());
+            stats.batch(batch_ms / 1e3, ok, n, queued, usage, engine.backend.cache_stats());
         }
     }
 }
@@ -619,11 +708,20 @@ fn scheduler<B: Backend>(
     // `CoalesceReturning` (a profile policy, resolved with the engine's plan): a model idle for at least `idle` still
     // starts immediately; after a concurrent batch, collect its returning clients for at most `window`, avoiding
     // repeated 1+(N-1) forwards. This runs on the dedicated GPU thread, never on a Tokio executor worker.
-    let coalesce = match scheduling {
-        crate::models::SchedulingPolicy::CoalesceReturning { window, idle, .. } => Some((window, idle)),
-        crate::models::SchedulingPolicy::Immediate => None,
+    use crate::models::{PlanFeature, SchedulingPolicy};
+    let (coalesce, edge_rows) = match scheduling {
+        SchedulingPolicy::CoalesceReturning { window, idle, requires } => {
+            let rows = match requires {
+                // chunks_with_budget rounds 3–4 short rows up to 4 × 128.
+                PlanFeature::EdgeCuda { rows } if lane.max_batch_tokens >= 512 => Some(rows),
+                PlanFeature::EdgeCuda { .. } if lane.max_batch_tokens >= 256 => Some(2),
+                _ => None,
+            };
+            (Some((window, idle)), rows)
+        }
+        SchedulingPolicy::Immediate => (None, None),
     };
-    let mut last_batch = 1;
+    let mut concurrent = false;
     let mut deferred = None;
     loop {
         let mut arrived: Vec<Job> = Vec::new();
@@ -641,10 +739,11 @@ fn scheduler<B: Backend>(
             arrived.push(j);
         }
         if let Some((window, _)) =
-            coalesce.filter(|&(_, idle)| last_batch > 1 && !had_backlog && wait_start.elapsed() < idle)
+            coalesce.filter(|&(_, idle)| !had_backlog && concurrent && wait_start.elapsed() < idle)
         {
             let until = Instant::now() + window;
-            while Instant::now() < until {
+            // For a verified Edge pack, release the pair as soon as both clients arrive.
+            while (edge_rows.is_none() || arrived.len() < 2) && Instant::now() < until {
                 match rx.try_recv() {
                     Ok(job) => arrived.push(job),
                     Err(mpsc::error::TryRecvError::Disconnected) => break,
@@ -712,11 +811,14 @@ fn scheduler<B: Backend>(
             }
         }
         let start = Instant::now();
-        let (batch, tokens) = lane.admit(start);
-        last_batch = batch.len().max(1);
-        if !batch.is_empty() {
+        let (batch, tokens) = lane.admit(start, edge_rows);
+        let n = batch.len();
+        if n > 0 {
             lane.run(&mut engine, batch, tokens, start);
         }
+        // Two clients can otherwise alternate singletons indefinitely. Pending work
+        // after a forward is evidence of concurrency even for a batch of one.
+        concurrent = n > 1 || (edge_rows.is_some() && n == 1 && !rx.is_empty());
     }
 }
 
@@ -734,7 +836,7 @@ fn long_lane<B: Backend>(mut engine: Engine<B>, rx: std::sync::mpsc::Receiver<Wa
             lane.waiting.push(w);
         }
         let start = Instant::now();
-        let (batch, tokens) = lane.admit(start);
+        let (batch, tokens) = lane.admit(start, None);
         if !batch.is_empty() {
             lane.run(&mut engine, batch, tokens, start);
         }
@@ -889,8 +991,8 @@ async fn decide(
     label: Option<RequestModel>,
     large: Option<LargeBodyPermit>,
 ) -> Response {
-    match dispatch(app, body, dialect, arrived, label, large).await {
-        Ok((value, timing)) => (StatusCode::OK, timing_headers(timing), Json(value)).into_response(),
+    match dispatch_inner(app, body, dialect, arrived, label, large, true).await {
+        Ok((value, timing)) => (StatusCode::OK, timing_headers(timing), stats::counted_json(value)).into_response(),
         Err(error) => error.response(dialect),
     }
 }
@@ -948,7 +1050,7 @@ async fn openai_decisions(
     }
     match dispatch(app, body, Dialect::TypeSafe, arrived, label.map(|Extension(l)| l), large).await {
         Ok((value, timing)) => match answers.decision(&value, model) {
-            Ok(decision) => (StatusCode::OK, timing_headers(timing), Json(decision)).into_response(),
+            Ok(decision) => (StatusCode::OK, timing_headers(timing), stats::counted_json(decision)).into_response(),
             Err(error) => error.into_response(),
         },
         Err(error) => error.openai_response(),
@@ -1048,11 +1150,14 @@ impl JobPermits {
         self,
         log: &decisions::DecisionLog,
         body: Value,
+        arrived: Option<Instant>,
     ) -> Result<(Value, Self, decisions::Review), DispatchError> {
-        log.hash_request(body, self).await.map_err(|error| DispatchError::Api(DecideError::Internal(error)))
+        log.hash_request(body, self, arrived).await.map_err(|error| DispatchError::Api(DecideError::Internal(error)))
     }
 }
 
+/// OpenAI and MCP adapters can drop the native usage object. Only direct HTTP
+/// decisions opt into the model's recheck policy.
 async fn dispatch(
     app: Arc<App>,
     body: Value,
@@ -1060,6 +1165,18 @@ async fn dispatch(
     arrived: Instant,
     label: Option<RequestModel>,
     large: Option<LargeBodyPermit>,
+) -> std::result::Result<(Value, Option<Timing>), DispatchError> {
+    dispatch_inner(app, body, dialect, arrived, label, large, false).await
+}
+
+async fn dispatch_inner(
+    app: Arc<App>,
+    body: Value,
+    dialect: Dialect,
+    arrived: Instant,
+    label: Option<RequestModel>,
+    large: Option<LargeBodyPermit>,
+    native: bool,
 ) -> std::result::Result<(Value, Option<Timing>), DispatchError> {
     // The request's model, or the default one when the field is missing or not a string (/v1/systemone then
     // answers the schema error of the field). Once decoded, an overload also carries the model label;
@@ -1095,7 +1212,7 @@ async fn dispatch(
     };
     let queued = slot.queue();
     let (body, permits, request_sha256) = if let Some(log) = &app.decisions {
-        let (body, permits, hash) = permits.hash(log, body).await?;
+        let (body, permits, hash) = permits.hash(log, body, Some(arrived)).await?;
         (body, permits, Some(hash))
     } else {
         (body, permits, None)
@@ -1105,7 +1222,7 @@ async fn dispatch(
         drop(queued);
         (ranking::execute(&app, route, body, settings, permits, request_sha256.as_ref()).await?, None)
     } else {
-        route.request(body, dialect, arrived, permits, Submission::Direct(queued)).await?
+        route.request(body, dialect, arrived, permits, Submission::Direct { queued, native }).await?
     };
     // Rank records its individual readings under the original sampling decision.
     let result = match (result, &app.decisions, request_sha256) {
@@ -1220,12 +1337,14 @@ async fn models_list(State(app): State<Arc<App>>) -> Json<Value> {
 /// Admit large or chunked inference bodies before reading/allocating them.
 async fn large_body_admission(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
     let mcp = request.uri().path() == "/mcp";
+    let gemini = request.uri().path() == gemini::PATH;
     let openai = matches!(request.uri().path(), "/v1/decisions" | "/v1/chat/completions");
     let typesafe =
         request.uri().path() == "/v1/systemone" && matches!(app.systemone_dialect, SystemOneDialect::TypeSafe);
-    if typesafe || mcp || openai {
+    if typesafe || mcp || openai || gemini {
         let permit = match app.reserve_decoder() {
             Ok(permit) => permit,
+            Err(error) if gemini => return gemini::failure(error),
             Err(_) if openai => {
                 return openai::Error::overloaded("Too many requests decoding. Retry after a short delay.")
                     .into_response()
@@ -1244,6 +1363,9 @@ async fn large_body_admission(State(app): State<Arc<App>>, mut request: Request,
     let _permit = if large {
         match app.large_bodies.clone().try_acquire_owned() {
             Ok(permit) => Some(Arc::new(permit)),
+            Err(_) if gemini => {
+                return gemini::error(StatusCode::SERVICE_UNAVAILABLE, "Too many large requests in flight.")
+            }
             Err(_) if openai => {
                 return openai::Error::overloaded("Too many large requests in flight. Retry after a short delay.")
                     .into_response()
@@ -1515,8 +1637,16 @@ fn serve_inner<B: Backend + Send + 'static>(
             (e.manifest.name.clone(), e.rank_settings())
         })
         .collect();
-    let model_metadata =
-        models.iter().map(|m| api::entry(&m.replicas[0].engine, m.long_tokens)).collect::<Result<Vec<_>>>()?;
+    let model_metadata = models
+        .iter()
+        .map(|m| {
+            let mut entry = api::entry(&m.replicas[0].engine, m.long_tokens)?;
+            if let Some(band) = m.recheck {
+                entry["attn"]["recheck"] = json!({"threshold":band.threshold,"margin":band.margin});
+            }
+            Ok(entry)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let capabilities = models
         .iter()
         .zip(&model_metadata)
@@ -1589,8 +1719,15 @@ fn serve_inner<B: Backend + Send + 'static>(
         let mut batch_profiles = Vec::new();
         let mut background_lanes = Vec::new();
         for m in models {
-            let ServedModel { replicas, max_batch_tokens, schedule, long_tokens, batch_profile, batch_qualification } =
-                m;
+            let ServedModel {
+                replicas,
+                max_batch_tokens,
+                schedule,
+                recheck,
+                long_tokens,
+                batch_profile,
+                batch_qualification,
+            } = m;
             if let Some(profile) = batch_profile {
                 batch_profiles.push(profile);
             }
@@ -1611,6 +1748,7 @@ fn serve_inner<B: Backend + Send + 'static>(
                     Lane::new(
                         schedule,
                         max_batch_tokens,
+                        recheck,
                         metrics.as_ref().map(|m| m.lane(&name, kind, index)),
                         stats.as_ref().map(|s| s.lane(&name, index, kind, &devices)),
                     )
@@ -1631,10 +1769,9 @@ fn serve_inner<B: Backend + Send + 'static>(
                                 basal_core::WorkClass::Background,
                             )?;
                         }
-                        anyhow::ensure!(
-                            background.background_support().is_supported(),
-                            "{label}: background is unsupported"
-                        );
+                        if let basal_core::BackgroundSupport::Unsupported(reason) = background.background_support() {
+                            anyhow::bail!("{label}: background is unsupported: {reason}");
+                        }
                         background_lanes.push(batches::executor::ExecutionLane {
                             model: name.clone(),
                             worker: batches::bg_lane::BgLane::start(&label, background)?,
@@ -1678,19 +1815,22 @@ fn serve_inner<B: Backend + Send + 'static>(
                 if let Some(stats) = &main_lane.stats {
                     stats.set_cache(engine.backend.cache_stats());
                 }
-                threads.push(
-                    std::thread::Builder::new()
-                        .name(label)
-                        .spawn(move || scheduler(engine, rx, main_lane, long, scheduling))
-                        .context("starting a GPU thread")?,
-                );
                 let on = match devices.as_slice() {
+                    _ if engine.manifest.is_edge() => {
+                        format!("Edge {}", engine.backend.describe()["device"].as_str().unwrap_or("unknown"))
+                    }
                     [device] => format!("GPU {device}"),
                     stages => format!(
                         "GPUs {} (layer split)",
                         stages.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
                     ),
                 };
+                threads.push(
+                    std::thread::Builder::new()
+                        .name(label)
+                        .spawn(move || scheduler(engine, rx, main_lane, long, scheduling))
+                        .context("starting a GPU thread")?,
+                );
                 crate::note!(
                     "serving {name}{} on {on} (batch {max_batch_tokens} tokens, {schedule:?}{})",
                     if group { format!(" replica {index}") } else { String::new() },
@@ -1754,9 +1894,12 @@ fn serve_inner<B: Backend + Send + 'static>(
                 route
             }
         };
-        let typesafe = cached(post(systemone))
-            .layer(axum::extract::DefaultBodyLimit::max(basal_core::systemone::MAX_BODY_BYTES))
-            .layer(axum::middleware::from_fn_with_state(app.clone(), large_body_admission));
+        let decision_route = |route| {
+            cached(route)
+                .layer(axum::extract::DefaultBodyLimit::max(basal_core::systemone::MAX_BODY_BYTES))
+                .layer(axum::middleware::from_fn_with_state(app.clone(), large_body_admission))
+        };
+        let typesafe = decision_route(post(systemone));
         let basal = if supports_media {
             cached(post(basal))
                 .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024))
@@ -1768,11 +1911,11 @@ fn serve_inner<B: Backend + Send + 'static>(
             SystemOneDialect::TypeSafe => typesafe,
             SystemOneDialect::Upstream => basal.clone(),
         };
-        let decisions = cached(post(openai_decisions))
-            .layer(axum::extract::DefaultBodyLimit::max(basal_core::systemone::MAX_BODY_BYTES))
-            .layer(axum::middleware::from_fn_with_state(app.clone(), large_body_admission));
-        let router =
-            Router::new().route("/v1/systemone", systemone).route("/v1/basal", basal).route("/v1/decisions", decisions);
+        let router = Router::new()
+            .route("/v1/systemone", systemone)
+            .route("/v1/basal", basal)
+            .route("/v1/decisions", decision_route(post(openai_decisions)))
+            .route(gemini::PATH, decision_route(post(gemini::create)));
         let router = if app.chat.is_some() {
             router.route(
                 "/v1/chat/completions",
@@ -1783,10 +1926,28 @@ fn serve_inner<B: Backend + Send + 'static>(
         } else {
             router
         };
+        let local_chat = app.chat.as_ref().is_some_and(chat::Chat::uses_local_model);
         // inside the Prometheus middleware (added below), so both see the same model label
         let router = match &stats {
-            Some(stats) => router.route_layer(axum::middleware::from_fn_with_state(stats.clone(), stats::observe)),
+            Some(stats) => {
+                router.route_layer(axum::middleware::from_fn_with_state((stats.clone(), local_chat), stats::observe))
+            }
             None => router,
+        };
+        // Observe the original body even if the UI captures it before admission.
+        let protect_metrics = opts.auth.as_ref().is_some_and(|auth| auth.protect_metrics);
+        let adaptive = opts
+            .batches
+            .as_ref()
+            .and_then(|b| b.online_p99_ms)
+            .map(|ms| batches::adaptive::Controller::new(ms, protect_metrics));
+        let router = if let Some(controller) = &adaptive {
+            router.route_layer(axum::middleware::from_fn_with_state(
+                (Arc::clone(controller), local_chat),
+                batches::adaptive::observe_http,
+            ))
+        } else {
+            router
         };
         let router = if opts.metrics {
             router
@@ -1800,6 +1961,14 @@ fn serve_inner<B: Backend + Send + 'static>(
             .route("/v1/models", get(models_list))
             .route("/health", get(health))
             .with_state(app.clone());
+        let router = if let Some(controller) = adaptive.as_ref().filter(|_| protect_metrics) {
+            router.route(
+                batches::adaptive::METRICS_PATH,
+                get(batches::adaptive::metrics).with_state(Arc::clone(controller)),
+            )
+        } else {
+            router
+        };
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         rt.block_on(async move {
             let (listener, stop) = match owned {
@@ -1816,7 +1985,7 @@ fn serve_inner<B: Backend + Send + 'static>(
             let _mcp_guard = mcp_stop.clone().map(tokio_util::sync::CancellationToken::drop_guard);
             let router = if let Some(stop) = &mcp_stop {
                 let service = crate::mcp::http_service(
-                    McpDispatch { app: app.clone(), stop: stop.clone() },
+                    McpDispatch { app: app.clone(), stop: stop.clone(), adaptive: adaptive.clone() },
                     bound_addr,
                     app.default_model.clone(),
                     stop.clone(),
@@ -1841,7 +2010,10 @@ fn serve_inner<B: Backend + Send + 'static>(
             let batch_service = match opts.batches {
                 Some(settings) => {
                     let database = opts.database.clone().context("the Batch API has no database")?;
-                    Some(batches::BatchService::start(settings, database, batch_profiles, batch_default_model).await?)
+                    Some(
+                        batches::BatchService::start(settings, database, batch_profiles, batch_default_model, adaptive)
+                            .await?,
+                    )
                 }
                 None => None,
             };
@@ -1975,6 +2147,10 @@ fn stats_config<B: Backend>(models: &[ServedModel<B>], opts: &ServeOptions) -> V
                 "name": m.replicas[0].engine.manifest.name,
                 "instances": m.replicas.iter().map(|r| &r.devices).collect::<Vec<_>>(),
                 "max_batch_tokens": m.max_batch_tokens,
+                "batch_window_ms": m.replicas.iter().map(|r| match r.scheduling {
+                    crate::models::SchedulingPolicy::Immediate => 0,
+                    crate::models::SchedulingPolicy::CoalesceReturning { window, .. } => window.as_millis(),
+                }).collect::<Vec<_>>(),
                 "schedule": format!("{:?}", m.schedule).to_lowercase(),
                 "long_tokens": m.long_tokens,
                 "engine": m.replicas[0].engine.backend.describe(),

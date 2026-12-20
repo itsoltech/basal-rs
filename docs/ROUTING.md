@@ -11,6 +11,10 @@ w tej samej odpowiedzi.** Przed użyciem wyniku sprawdź
 [całą odpowiedź i oba znaczniki każdego pytania](#kiedy-wolno-użyć-wyniku).
 Serwer nie zakłada sprawy w kolejce recenzentów.
 
+Jeśli masz oznaczone pytania i czasy odczytów, [`basal optimize-policy`](OPTIMIZE_POLICY.md)
+dobierze progi dla zadanej kolejności modeli, dziennego limitu ręcznych ocen,
+ryzyka i czasu. Przed włączeniem polityki sprawdź jej działanie przez HTTP.
+
 [Pomiary na RTX 4060](../reports/cascade-edge-2026-12-12/README.md#natywny-routing-v1)
 pokazują koszt drugiego poziomu, wyniki częściowe i zachowanie przy przeciążeniu.
 
@@ -85,7 +89,7 @@ podzbiór pytań danego poziomu. Każdy model sam tokenizuje wejście.
 Wyślij dokładny alias w polu `model` do `POST /v1/basal`. Druga trasa
 `POST /v1/systemone` obsługuje taki sam JSON wyłącznie przy
 `systemone_dialect: upstream`. W przykładzie zachowuje domyślny kontrakt
-TypeSafe. OpenAI Decisions, czat, wbudowane HTTP MCP, Batch/Files i lokalna
+TypeSafe. OpenAI Decisions, Gemini Decisions, czat, wbudowane HTTP MCP, Batch/Files i lokalna
 inferencja nie wybierają kaskad. [Router Python](TOOLS.md#router-i-kaskady)
 ma własną politykę błędów i eskalacji.
 

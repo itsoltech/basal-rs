@@ -1,5 +1,9 @@
-"""Export Basal 3.0.6 or 3.0.5 readouts for basal compare. Set BASAL_UPSTREAM to
+"""Export Basal 3.0.5, 3.0.6 or 3.0.7 readouts for basal compare. Set BASAL_UPSTREAM to
 the checkout (and BASAL_UPSTREAM_REVISION for a copy without .git). --out must be new.
+
+For Omni 2.0 Nano and Mini on 3.0.7, use --mode edge --gguf FILE with the
+base model directory and a trusted Edge library. Edge defaults to CPU.
+CUDA graphs accept --table-offload on. For Mini W8A16 add --mode int8.
 
 Eager Omni and Cortex use upstream forwards. --cortex-stream-fp32 keeps the
 original BF16 layers on CPU for eager FP32 on CPU or CUDA. This adaptation is
@@ -7,10 +11,10 @@ required for eager Cortex Edge. It decodes the shipped U1 cache into FP32
 weights and does not simulate FP8 serving. Eager Bielik uses Hugging Face Llama
 with an explicit two-way mask. Use --mode fast or fast-nocompile on CUDA for
 the upstream LlamaGraph forward and Cortex Compact (BF16 text only).
-Max Compact and Expert Compact require 3.0.6. Ultra Compact also runs on 3.0.5.
+Max Compact and Expert Compact require 3.0.6 or 3.0.7. Ultra Compact also runs on 3.0.5.
 Use --orders 1 for the shipped Compact calibration and BASAL_DEVICE=cuda:N to
-select a GPU. For adaptive Compact readouts on 3.0.6, orders[].varloop records
-the selected pass, exit mode and padded batch shape alongside each order's logits.
+select a GPU. For Compact since 3.0.6, orders[].varloop records the selected pass,
+exit mode and padded batch shape alongside each order's logits.
 
 For Cortex, omitted --varloop-* options keep the upstream checkpoint defaults.
 At one pass, early exit and LoopCD have no effect. The manifest records the
@@ -262,9 +266,22 @@ def capture_logits(backend):
     owner._code_readout = lambda: readout
     logits = readout.logits
 
-    if backend.KIND == "eager":
+    if backend.KIND in ("eager", "edge"):
         # probs_each multiplies each prompt by its own code rows in code order.
         probs_each = readout.probs_each
+        edge_codes = None
+        if backend.KIND == "edge":
+            # Edge copies Codes into plain lists after sorting prompts by length.
+            # Keep the original objects for each chunk in exactly that order.
+            chunks = backend._chunks
+
+            def track_chunks(units):
+                nonlocal edge_codes
+                for indices in chunks(units):
+                    edge_codes = [units[i][1][0] for i in indices]
+                    yield indices
+
+            backend._chunks = track_chunks
 
         def capture_each(h, lids):
             captured = []
@@ -279,6 +296,10 @@ def capture_logits(backend):
                 probs = probs_each(h, lids)
             finally:
                 readout.logits = logits
+            if edge_codes is not None:
+                if edge_codes != lids:
+                    raise RuntimeError("Edge readout codes disagree with the current chunk")
+                lids = edge_codes
             for codes, z in zip(lids, captured, strict=True):
                 codes.logits = z.tolist()
             return probs
@@ -440,8 +461,9 @@ async def export(srv, args):
 
 
 def revision():
-    if Path(basal.__file__).resolve().parent != UPSTREAM / "basal" or basal.__version__ not in ("3.0.5", "3.0.6"):
-        raise SystemExit("BASAL_UPSTREAM must point to a 3.0.6 or 3.0.5 source tree")
+    supported = ("3.0.5", "3.0.6", "3.0.7")
+    if Path(basal.__file__).resolve().parent != UPSTREAM / "basal" or basal.__version__ not in supported:
+        raise SystemExit(f"BASAL_UPSTREAM must point to a supported source tree ({', '.join(supported)})")
     if (UPSTREAM / ".git").exists():
         rev = subprocess.check_output(["git", "-C", str(UPSTREAM), "rev-parse", "HEAD"], text=True).strip()
         return rev, "git"
@@ -458,8 +480,8 @@ def build_server(args):
     model_type = json.loads((md / "config.json").read_text())["model_type"]
     llama = model_type == "llama"
     name = meta["name"]
-    if name in ("basal-cortex-1.0-max-compact", "basal-cortex-1.0-expert-compact") and basal.__version__ != "3.0.6":
-        raise SystemExit(f"{name} requires upstream 3.0.6")
+    if name in ("basal-cortex-1.0-max-compact", "basal-cortex-1.0-expert-compact") and basal.__version__ == "3.0.5":
+        raise SystemExit(f"{name} requires upstream 3.0.6 or 3.0.7")
     packed = is_u1a16_compact(md)
     if packed or name.endswith("-compact"):
         # Without the physical marker the HF loader could initialise missing
@@ -468,10 +490,9 @@ def build_server(args):
             raise SystemExit("Cortex Compact requires physical_compact metadata and varloop.json")
         # GraphBackend clears the FP8 override for physical weights, but the
         # server may still select CALIBRATION.fp8.json. Keep 3.0.5 replays intact.
-        if basal.__version__ == "3.0.6" and args.mode not in ("fast", "fast-nocompile"):
+        if basal.__version__ != "3.0.5" and args.mode not in ("fast", "fast-nocompile"):
             raise SystemExit("Cortex Compact reference requires --mode fast or fast-nocompile on CUDA with BF16")
-    argv = ["--model", str(md), "--name", name, "--mode", args.mode, "--device", args.device,
-            "--dtype", args.dtype, "--orders", args.orders, "--stall-s", "off"]
+    argv = ["--model", str(md), "--name", name, "--mode", args.mode, "--orders", args.orders, "--stall-s", "off"]
     # Let the upstream server parser validate tau and omega. Both zero and "off"
     # are explicit overrides, distinct from an omitted option.
     varloop = []
@@ -487,6 +508,18 @@ def build_server(args):
                 or not name.startswith("basal-cortex-1.0-") or meta.get("option_isolation") or args.media):
             raise SystemExit("VarLoop requires Cortex 1.0 Gemma 4 text inputs without media")
         argv += varloop
+    if args.mode in ("edge", "int8") or args.table_offload != "off":
+        if basal.__version__ != "3.0.7" or name not in ("basal-omni-2.0-nano", "basal-omni-2.0-mini"):
+            raise SystemExit("Edge, W8A16 and table offload require upstream 3.0.7 and Omni 2.0 Nano or Mini")
+    if args.mode == "edge":
+        argv += ["--gguf", str(args.gguf), "--edge-device", args.device, "--edge-threads", str(args.edge_threads),
+                 "--edge-gpu-mb", str(args.edge_gpu_mb), "--edge-batch-tokens", str(args.edge_batch_tokens)]
+        return ExportServer(server.parser().parse_args(argv))
+    if args.mode == "int8" and (name != "basal-omni-2.0-mini" or args.table_offload == "off"):
+        raise SystemExit("W8A16 reference requires Omni 2.0 Mini with --table-offload on or auto")
+    if args.table_offload != "off":
+        argv += ["--table-offload", args.table_offload]
+    argv += ["--device", args.device, "--dtype", args.dtype]
     if args.media:
         argv += ["--media", "on"]
     if args.mode != "eager":
@@ -526,8 +559,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
-    ap.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
-    ap.add_argument("--mode", choices=["eager", "fast", "fast-nocompile", "fp8"], default="eager")
+    device = ap.add_mutually_exclusive_group()
+    device.add_argument("--device", choices=["cpu", "cuda"])
+    device.add_argument("--edge-device", choices=["auto", "cpu", "cuda", "metal", "vulkan"])
+    ap.add_argument("--mode", choices=["eager", "fast", "fast-nocompile", "fp8", "edge", "int8"], default="eager")
+    ap.add_argument("--gguf", type=Path, help="local GGUF weights for --mode edge")
+    ap.add_argument("--edge-threads", type=int, default=0)
+    ap.add_argument("--edge-gpu-mb", type=int, default=0)
+    ap.add_argument("--edge-batch-tokens", type=int, default=8192)
+    ap.add_argument("--table-offload", choices=["off", "on", "auto"], default="off")
     ap.add_argument("--dtype", choices=["float32", "bfloat16"])
     ap.add_argument("--cortex-stream-fp32", action="store_true",
                     help="eager Cortex FP32 on CPU or CUDA, one layer at a time; decode the shipped Edge U1 cache")
@@ -552,10 +592,24 @@ def main():
         ap.error("--n must be positive")
     if a.n is None and not a.questions:
         a.n = 44
-    a.dtype = a.dtype or ("float32" if a.mode == "eager" else "bfloat16")
+    if a.mode == "edge":
+        if not a.gguf or not a.gguf.is_file() or a.media or a.dtype or a.table_offload != "off":
+            ap.error("Edge requires a local --gguf, text inputs and no --dtype or --table-offload")
+        # ctypes would silently truncate out-of-range integers at the Edge ABI.
+        if not (0 <= a.edge_threads < 2**31 and 0 <= a.edge_gpu_mb < 2**63 and 0 < a.edge_batch_tokens < 2**31):
+            ap.error("Edge needs nonnegative int32 threads, nonnegative int64 MiB and a positive int32 token limit")
+        a.device = a.edge_device or a.device or "cpu"
+        a.dtype = "GGUF"
+    else:
+        if a.gguf or a.edge_device or a.edge_threads or a.edge_gpu_mb or a.edge_batch_tokens != 8192:
+            ap.error("--gguf and --edge-* require --mode edge")
+        a.device = a.device or "cuda"
+        a.dtype = a.dtype or ("float32" if a.mode == "eager" else "bfloat16")
+        if a.mode == "eager" and a.table_offload != "off":
+            ap.error("--table-offload requires a CUDA graph reference")
     if a.cortex_stream_fp32 and (a.mode != "eager" or a.dtype != "float32" or a.media):
         ap.error("--cortex-stream-fp32 requires --mode eager --dtype float32 and text inputs")
-    if a.mode != "eager" and (a.device != "cuda" or a.dtype != "bfloat16" or a.media):
+    if a.mode not in ("eager", "edge") and (a.device != "cuda" or a.dtype != "bfloat16" or a.media):
         ap.error("graph reference requires --device cuda --dtype bfloat16 and text inputs")
     rev, provenance = revision()
     if a.out.exists():
@@ -566,14 +620,20 @@ def main():
     start = time.monotonic()
     srv = build_server(a)
     be = srv.backend
+    if a.mode == "int8" and srv.quant != "int8_w8a16":
+        raise SystemExit("W8A16 requires active table offload. Use --table-offload on.")
     if a.dtype == "float32" and any(p.is_floating_point() and p.dtype != torch.float32 for p in be.model.parameters()):
         raise RuntimeError("FP32 reference contains non-FP32 parameters")
-    compact = basal.__version__ == "3.0.6" and getattr(be, "u1a16_compact", False)
+    compact = basal.__version__ != "3.0.5" and getattr(be, "u1a16_compact", False)
     if compact:
         capture_compact(be.varloop_graph)
     capture_logits(be)
     a.out.mkdir(parents=True, exist_ok=False)
-    asyncio.run(export(srv, a))
+    try:
+        asyncio.run(export(srv, a))
+    finally:
+        if a.mode == "edge":
+            be.close()
     warning = server.without_local_paths(srv.cal_unvalidated, (a.model,)) if srv.cal_unvalidated else None
     execution = dict(mode=a.mode, forward_device=a.device, backend=type(be).__name__,
                      forward="adapted HF Llama eager with upstream two_way_rows" if isinstance(be, BielikBackend)
@@ -581,6 +641,13 @@ def main():
                      quant=srv.quant, matmul_precision=torch.get_float32_matmul_precision(),
                      cuda_tf32_allowed=torch.backends.cuda.matmul.allow_tf32,
                      cudnn_tf32_allowed=torch.backends.cudnn.allow_tf32)
+    if a.mode == "edge":
+        from basal.edge import numerics
+
+        execution.update(forward_device=be.edge_device, edge_threads=be.edge_threads, edge=numerics(be.device_desc),
+                         edge_batch_tokens=be.max_batch_tokens, gguf=a.gguf.name, gguf_sha256=sha256(a.gguf))
+    if a.table_offload != "off":
+        execution.update(table_offload=be.table_offload)
     if compact:
         graph = be.varloop_graph
         execution.update(forward="basal.varloop_graph_compact.VarLoopGemma4Graph", forward_device=str(graph.dev),

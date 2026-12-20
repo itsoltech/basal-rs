@@ -3,11 +3,11 @@
 //! ```yaml
 //! auth:
 //!   enabled: true          # default false: no key is checked, every route is open
-//!   protect_metrics: false # true: GET /metrics needs a key with scope `metrics`
+//!   protect_metrics: false # true: /metrics and /metrics/batches require the `metrics` scope
 //! ```
 //!
 //! With `enabled`, every route except `/health`, `/health/batches` and (by default) `/metrics` needs
-//! `Authorization: Bearer bsk_<key_id>_<secret>`, also on a loopback listener; the listener address, forwarding
+//! `Authorization: Bearer bsk_<key_id>_<secret>` (or `x-goog-api-key` on Gemini), even on loopback. The address, forwarding
 //! headers and request fields never authenticate. A key carries scopes (route groups, [`ApiScopes`]) and belongs to
 //! a user: the Batch/Files routes use the user's id as their storage namespace instead of `batches.owner`, so all keys
 //! of one user share its files and batches. A missing, malformed, unknown, revoked or expired key, or a key of a
@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
@@ -129,11 +129,12 @@ fn need(path: &str, protect_metrics: bool, ui: bool) -> Need {
     match path {
         "/health" | "/health/batches" => Need::Nothing,
         "/metrics" if !protect_metrics => Need::Nothing,
-        "/metrics" => Need::Scope(ApiScopes::METRICS),
+        "/metrics" | super::batches::adaptive::METRICS_PATH => Need::Scope(ApiScopes::METRICS),
         "/mcp" => Need::Scope(ApiScopes::MCP),
         "/v1/basal"
         | "/v1/systemone"
         | "/v1/decisions"
+        | super::gemini::PATH
         | "/v1/chat/completions"
         | "/v1/capabilities"
         | "/v1/models" => Need::Scope(ApiScopes::INFERENCE),
@@ -319,13 +320,27 @@ impl Authenticator {
     }
 }
 
-/// The token of the single `Authorization: Bearer <token>` header (scheme case-insensitive).
-fn bearer(request: &Request) -> Option<&str> {
-    let mut values = request.headers().get_all(AUTHORIZATION).iter();
+const GOOGLE_KEY: &str = "x-goog-api-key";
+
+fn google_key(path: &str, headers: &HeaderMap) -> bool {
+    path == super::gemini::PATH && headers.contains_key(GOOGLE_KEY)
+}
+
+/// Authentication and cache partitioning must agree on exactly one credential.
+pub(super) fn token<'a>(path: &str, headers: &'a HeaderMap) -> Option<&'a str> {
+    let google = google_key(path, headers);
+    if google && headers.contains_key(AUTHORIZATION) {
+        return None;
+    }
+    let mut values = headers.get_all(if google { GOOGLE_KEY } else { AUTHORIZATION.as_str() }).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
         return None;
     };
-    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    let value = value.to_str().ok()?;
+    if google {
+        return Some(value);
+    }
+    let (scheme, token) = value.split_once(' ')?;
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
 }
 
@@ -344,9 +359,11 @@ pub(crate) async fn require_key(State(auth): State<Arc<Authenticator>>, request:
 }
 
 async fn authenticate(auth: &Authenticator, need: Need, mut request: Request) -> Result<Request, Refusal> {
-    let session = match session::cookie_session(request.headers()) {
-        Some(id) if auth.ui && !request.headers().contains_key(AUTHORIZATION) => Some(id),
-        _ => None,
+    let headers = request.headers();
+    let session = if auth.ui && !headers.contains_key(AUTHORIZATION) && !google_key(request.uri().path(), headers) {
+        session::cookie_session(headers)
+    } else {
+        None
     };
     let (owner, scopes) = match session {
         Some(id) => {
@@ -361,7 +378,8 @@ async fn authenticate(auth: &Authenticator, need: Need, mut request: Request) ->
         }
         None if need == Need::Session => return Err(Refusal::Unauthenticated),
         None => {
-            let record = auth.verify(bearer(&request).ok_or(Refusal::Unauthenticated)?).await?;
+            let key = token(request.uri().path(), headers).ok_or(Refusal::Unauthenticated)?;
+            let record = auth.verify(key).await?;
             (record.user, record.scopes)
         }
     };

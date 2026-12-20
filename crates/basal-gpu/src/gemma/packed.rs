@@ -33,6 +33,8 @@ pub(super) enum Matrix {
     #[cfg(feature = "cuda")]
     Fp8(Box<super::fp8::Weight>),
     #[cfg(feature = "cuda")]
+    W8A16(Box<super::w8a16::Weight>),
+    #[cfg(feature = "cuda")]
     U1 {
         shape: (usize, usize),
         weights: Box<cuda::Packed>,
@@ -50,7 +52,7 @@ impl Matrix {
         match self {
             Self::Dense(weight) => weight.dims2().ok(),
             Self::U1 { shape, fused: None, .. } => Some(*shape),
-            Self::Fp8(_) | Self::U1 { .. } => None,
+            Self::Fp8(_) | Self::W8A16(_) | Self::U1 { .. } => None,
         }
     }
 
@@ -62,6 +64,10 @@ impl Matrix {
         #[cfg(feature = "cuda")]
         if let Self::Fp8(weight) = self {
             return weight.project(x, shared.map(|s| &mut s.fp8)).map(Some);
+        }
+        #[cfg(feature = "cuda")]
+        if let Self::W8A16(weight) = self {
+            return weight.project(x).map(Some);
         }
         #[cfg(not(feature = "cuda"))]
         let _ = (x, shared);
@@ -76,6 +82,8 @@ impl Matrix {
             Self::U1 { shape, weights, .. } => weights.unpack(*shape),
             #[cfg(feature = "cuda")]
             Self::Fp8(_) => bail!("row FP8 weights require native FP8 projection"),
+            #[cfg(feature = "cuda")]
+            Self::W8A16(_) => bail!("int8 weights require native W8A16 projection"),
         }
     }
 }
@@ -83,6 +91,7 @@ impl Matrix {
 /// The input and the tied code head share unscaled rows. Gemma scales only the input.
 pub(super) enum Embedding {
     Dense(Tensor),
+    Offloaded(super::offload::Table),
     #[cfg(feature = "cuda")]
     U1 {
         codes: Tensor,
@@ -90,13 +99,33 @@ pub(super) enum Embedding {
     },
 }
 
+/// Share one device index tensor between token and PLE lookups. File-backed
+/// tables need only the host IDs, and media replacements use a fresh set.
+pub(super) struct Indices<'a> {
+    host: &'a [u32],
+    tensor: Option<Tensor>,
+}
+
+impl<'a> Indices<'a> {
+    pub(super) fn new(host: &'a [u32]) -> Self {
+        Self { host, tensor: None }
+    }
+
+    fn on(&mut self, device: &Device) -> Result<&Tensor> {
+        if self.tensor.as_ref().is_none_or(|ids| !ids.device().same_device(device)) {
+            self.tensor = Some(Tensor::from_slice(self.host, self.host.len(), device)?);
+        }
+        self.tensor.as_ref().context("missing Gemma indices")
+    }
+}
+
 impl Embedding {
-    /// `read_prompt` and `read_batch` validate every token and code ID before upload.
-    pub(super) fn rows(&self, ids: &Tensor) -> Result<Tensor> {
+    pub(super) fn rows(&self, ids: &mut Indices<'_>, dev: &Device) -> Result<Tensor> {
         match self {
-            Self::Dense(weight) => Ok(weight.index_select(ids, 0)?),
+            Self::Dense(weight) => Ok(weight.index_select(ids.on(weight.device())?, 0)?.to_device(dev)?),
+            Self::Offloaded(table) => table.rows(ids.host, dev),
             #[cfg(feature = "cuda")]
-            Self::U1 { codes, scales } => cuda::embedding_rows(codes, scales, ids),
+            Self::U1 { codes, scales } => cuda::embedding_rows(codes, scales, ids.on(dev)?),
         }
     }
 }

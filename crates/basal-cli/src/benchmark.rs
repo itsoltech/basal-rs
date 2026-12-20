@@ -1,8 +1,11 @@
 //! Hardware characterization through the production HTTP router, batching scheduler and long-request lane.
 
 mod http;
+mod optimize;
 mod resources;
 mod workload;
+
+pub(crate) use optimize::{optimize, OptimizeOptions};
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -30,7 +33,7 @@ enum Scenario {
     Mixed,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub(crate) struct Options {
     /// Replay your traffic: JSONL lines {id?, class?, request}. Replaces both workloads embedded in the binary
     #[arg(long)]
@@ -154,6 +157,7 @@ impl Server {
             max_batch_tokens: options.max_batch_tokens,
             schedule: options.schedule,
             long_tokens: options.long_tokens,
+            recheck: None,
             batch_profile: None,
             batch_qualification: crate::serve::batches::config::BackgroundQualification::not_configured(),
         };
@@ -241,6 +245,7 @@ impl PoolTelemetry {
 }
 
 pub(crate) fn run(model: &ModelArgs, gpu_options: &GpuArgs, options: &Options) -> Result<()> {
+    ensure!(!gpu_options.model_options.is_edge(), "Edge has no GPU memory probe. Use bench-requests or export");
     options.validate()?;
     gpu_options.model_options.validate()?;
     // an unsupported weight format or layer split fails before any GPU check or download
@@ -276,7 +281,7 @@ pub(crate) fn run(model: &ModelArgs, gpu_options: &GpuArgs, options: &Options) -
             "Load generator and server share this host and process; CPU/RSS include both.",
             "Memory is sampled, not a true allocation peak; reserve checks cannot prevent an OOM inside a forward.",
             "No sustained thermal/power guarantee. Answer consistency is not upstream FP32 quality validation."]});
-    let result = execute(model, gpu_options, quantization, options, raw, &mut report);
+    let result = execute(model, gpu_options, quantization, options, raw, &mut report, None);
     if let Err(e) = &result {
         report["reason"] = json!(format!("{e:#}"));
     }
@@ -325,6 +330,22 @@ pub(crate) fn gemma_decoder_bytes(
     host_layers: usize,
     precision: basal_gpu::Precision,
 ) -> Result<WeightBytes> {
+    decoder_bytes(cfg, gauge, host_layers, precision, None)
+}
+
+/// Offloaded token and PLE tables are read from the checkpoint through the OS page cache.
+/// Their file size is not an allocation of persistent host or GPU memory.
+pub(crate) fn gemma_table_bytes(cfg: &basal_core::architecture::GemmaConfig, w8a16: bool) -> Result<WeightBytes> {
+    decoder_bytes(cfg, None, 0, basal_gpu::Precision::Bf16, Some(w8a16))
+}
+
+fn decoder_bytes(
+    cfg: &basal_core::architecture::GemmaConfig,
+    gauge: Option<&U1Gauge>,
+    host_layers: usize,
+    precision: basal_gpu::Precision,
+    offload: Option<bool>,
+) -> Result<WeightBytes> {
     ensure!(host_layers <= cfg.layers.len(), "gemma_host_layers exceeds the layer count");
     let packed_experts = gauge.is_some_and(U1Gauge::packed_experts);
     ensure!(!packed_experts || host_layers == 0, "packed experts require gemma_host_layers: 0");
@@ -345,12 +366,15 @@ pub(crate) fn gemma_decoder_bytes(
         embedding * dense_bytes(gauge.is_some_and(U1Gauge::u1_embed))
     };
     // The global PLE projection plus two per layer stay on device. Any offload moves the full PLE table.
-    let mut bytes = WeightBytes::gpu_only(embedding + 2 * h * ple * 3);
-    let table = 2 * ple * cfg.per_layer_vocab as u64;
-    if host_layers == 0 {
-        bytes.gpu += table;
-    } else {
-        bytes.host += table;
+    let mut bytes = WeightBytes::gpu_only(2 * h * ple * 3);
+    if offload.is_none() {
+        bytes.gpu += embedding;
+        let table = 2 * ple * cfg.per_layer_vocab as u64;
+        if host_layers == 0 {
+            bytes.gpu += table;
+        } else {
+            bytes.host += table;
+        }
     }
     let fp8 = crate::row_fp8()
         && !gauge.is_some_and(U1Gauge::physical_compact)
@@ -374,6 +398,9 @@ pub(crate) fn gemma_decoder_bytes(
         }
         bytes.gpu += if packed {
             u1_bytes(projections)
+        } else if offload == Some(true) && (2..40).contains(&i) {
+            // All eligible Mini projections are aligned to 128. One FP32 scale per block.
+            projections + 4 * (projections / 128)
         } else if fp8 && (2..cfg.layers.len().saturating_sub(2)).contains(&i) {
             // FP8 codes plus one FP32 scale per output row of Q, K, V, O, gate, up and down.
             let rows = (heads - layer.heads as u64) * layer.head_dim as u64 + 2 * h + 2 * layer.intermediate as u64;
@@ -403,7 +430,9 @@ fn execute(
     options: &Options,
     raw: workload::RawWorkload,
     report: &mut Value,
+    trial: Option<&mut optimize::Trial<'_>>,
 ) -> Result<()> {
+    let tuning = trial.is_some();
     // The guards' host baseline (host counters only, no device) precedes the model files, so swap growth during a
     // download still counts; the later checks sample the host again.
     let host = host_memory()?;
@@ -480,13 +509,21 @@ fn execute(
     }
     // quantization exists for Llama only: an Omni (Gemma) model is refused before the preflight
     crate::config::check_architecture(&manifest, quantization, g.layer_split.is_some())?;
-    let precision = crate::config::model_precision(&g.dtype, &manifest, devices[0])?;
+    let precision = crate::config::model_precision(g.model_options.effective_dtype(&g.dtype), &manifest, devices[0])?;
+    let offload = g.table_offload()?;
+    if g.model_options.wants_tables() {
+        report["model"]["table_offload"] = json!(offload);
+    }
     // Intel (always none): the resident weight buffers from the validated checkpoint header
     #[cfg(all(feature = "intel", not(feature = "cuda"), not(target_os = "macos")))]
     let (mut weights, method) = (WeightBytes::gpu_only(GpuBackend::estimated_weight_bytes(&dir, &manifest.config)?),
         "Intel: resident FP16 weight buffers estimated from the validated checkpoint header (embedding and lm_head rows are read on demand and excluded), not a measurement");
     #[cfg(not(all(feature = "intel", not(feature = "cuda"), not(target_os = "macos"))))]
     let (mut weights, method) = match &manifest.config {
+        basal_core::architecture::Architecture::Gemma4(cfg) if offload => {
+            (gemma_table_bytes(cfg, manifest.is_int8_w8a16())?,
+             "Resident decoder matrices excluding file-backed tables, norms and temporary buffers")
+        }
         basal_core::architecture::Architecture::Gemma4(cfg)
             if cfg!(feature = "cuda") && manifest.two_way.is_some() && g.layer_split.is_none() => {
             let host_layers = g.model_options.gemma_host_layers.unwrap_or(0);
@@ -512,8 +549,7 @@ fn execute(
         .and_then(|n| n.checked_add(report["model"]["exit_head_resident_bytes"].as_u64().unwrap_or(0)))
         .context("resident model/head weight estimate overflow")?;
     weights.host = weights.host.checked_mul(resident_models).context("host weight estimate overflow")?;
-    report["model"]["estimated_weight_bytes"] =
-        json!({"bytes": weights.gpu, "quantization": quantization.as_str(), "method": method});
+    report["model"]["estimated_weight_bytes"] = json!({"bytes": weights.gpu, "quantization": if manifest.is_int8_w8a16() { "int8_w8a16" } else { quantization.as_str() }, "method": method});
     report["model"]["estimated_resident_weight_bytes"] = json!(weights.gpu);
     report["model"]["estimated_host_weight_bytes"] = json!(weights.host);
     match &g.layer_split {
@@ -571,6 +607,13 @@ fn execute(
     // Same automatic / bundled GEMM selection as serve, without ambient server configuration; a layer split resolves
     // it on its first device and checks it on every device before loading.
     let mut config = crate::config::model_ref(&model.model)?;
+    if tuning {
+        if let Some((repo, revision)) = basal_core::calibration::snapshot_identity(&dir) {
+            if config.repo.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&repo)) {
+                config.revision = Some(revision.to_owned());
+            }
+        }
+    }
     report["model"]["resolved_revision"] = json!(config.revision);
     if let Some(table) = &g.gemm_table {
         config.gemm_table = table.to_string_lossy().into_owned();
@@ -579,7 +622,7 @@ fn execute(
     let resolved = crate::gemm_artifact::resolve(
         &crate::gemm_artifact::TableRequest::parse(&config.gemm_table)?,
         &manifest,
-        crate::models::profile_for(&manifest),
+        crate::models::execution_profile(&manifest, &g.model_options),
         precision,
         &crate::config::default_gemm_cache(),
         &devices,
@@ -599,8 +642,8 @@ fn execute(
         pool.reset("reset before load");
     }
     let planned = crate::planned_engine_from_manifest(manifest.clone(), thinking, &gpu_settings)?;
-    let scheduling = planned.scheduling();
-    report["execution_plan"] = planned.plan.identity();
+    let scheduling = planned.scheduling_with_window(trial.as_ref().and_then(|t| t.batch_window_ms));
+    report["execution_plan"] = crate::model_options::plan_identity(&planned.engine.manifest, &planned.plan);
     let engine = planned.engine;
     // The prefix precomputation queues its temporaries' stream-ordered frees without a final synchronisation:
     // synchronise the context first (after load_s, before any measured work) so `used` counts only what stays.
@@ -661,7 +704,14 @@ fn execute(
         monitored.push((d, other, probe));
     }
     // Hash the checkpoint before monitoring and the HTTP readiness deadline.
-    engine.manifest.model_content_id()?;
+    let content = engine.manifest.model_content_sha256()?;
+    if tuning {
+        report["model"]["content_sha256"] = json!(content.context("missing model content hash")?);
+        report["settings"]["effective_batch_window_ms"] = match scheduling {
+            crate::models::SchedulingPolicy::Immediate => json!(0),
+            crate::models::SchedulingPolicy::CoalesceReturning { window, .. } => json!(window.as_millis()),
+        };
+    }
     // runtime watermarks: from here through the drained shutdown of every phase
     for pool in &mut pools {
         pool.reset("reset before the workloads");
@@ -675,12 +725,22 @@ fn execute(
     let mut workloads = Vec::new();
     report["workloads"] = json!({});
     if options.scenario != Scenario::Mixed {
-        let (work, description) = workload::prepare(raw.sequential, &engine, false)?;
+        let (work, description) = workload::prepare(raw.sequential, &engine, workload::Mode::Sequential)?;
         report["workloads"]["sequential"] = description;
         workloads.push(("sequential", work, vec![1]));
     }
     if options.scenario != Scenario::Sequential {
-        let (work, description) = workload::prepare(raw.mixed, &engine, true)?;
+        let mode = if tuning { workload::Mode::Optimize } else { workload::Mode::Mixed };
+        let (mut work, description) = workload::prepare(raw.mixed, &engine, mode)?;
+        // The hash describes one ordered input. Extend only the Arc list for the HTTP
+        // phase, after planning and before warmup, timers and device energy readings.
+        if let Some(trial) = &trial {
+            let rows = work.len();
+            work.reserve(rows * (trial.repeats - 1));
+            for _ in 1..trial.repeats {
+                work.extend_from_within(..rows);
+            }
+        }
         report["workloads"]["mixed"] = description;
         workloads.push(("mixed", work, options.concurrency.clone()));
     }
@@ -693,7 +753,7 @@ fn execute(
     report["status"] = json!("running");
     let measured = runtime.block_on(async {
         tokio::select! {
-            result = http::phases(&server.url, &workloads, options, &mut phases, &monitor.abort, &server.done) => result,
+            result = http::phases(&server.url, &workloads, options, &mut phases, &monitor.abort, &server.done, trial) => result,
             signal = tokio::signal::ctrl_c() => { signal.context("Ctrl-C handler")?; anyhow::bail!("benchmark interrupted"); }
         }
     });
@@ -728,7 +788,7 @@ fn execute(
     report["phases"] = json!(phases
         .iter()
         .map(|p| {
-            let mut r = p.report();
+            let mut r = p.report(tuning);
             r["resources"] = resources.window(p.started, p.ended.unwrap_or(now));
             r
         })

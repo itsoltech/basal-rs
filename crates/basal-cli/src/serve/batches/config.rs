@@ -92,6 +92,9 @@ pub(crate) struct BatchConfig {
     /// settlement, finalization, GC, cleanup, retention and lease recovery continue. Read at start.
     #[serde(default)]
     processing: Option<bool>,
+    /// Optional server-side latency target for admitting new background GPU work on this host.
+    #[serde(default)]
+    online_p99_ms: Option<u64>,
     /// Directory of local state (default: `<data dir>/batches`, `paths::data_dir`).
     #[serde(default)]
     pub(crate) data_dir: Option<PathBuf>,
@@ -134,6 +137,8 @@ pub(crate) struct BatchSettings {
     pub(crate) accepting: bool,
     /// Operator flag: take new discovery, validation and execution claims.
     pub(crate) processing: bool,
+    /// Absent keeps the existing device-gate scheduling without adaptive admission.
+    pub(crate) online_p99_ms: Option<u64>,
     pub(crate) artifacts: ArtifactSettings,
     /// Shared storage namespace for every HTTP caller; not authentication.
     pub(crate) owner: store::OwnerId,
@@ -253,6 +258,7 @@ impl BatchConfig {
         if !self.enabled {
             return Ok(None);
         }
+        let online_p99_ms = self.online_p99_ms.map(|ms| within("batches.online_p99_ms", ms, 1, 600_000)).transpose()?;
         let profile = self.profile;
         let data_dir = match (&self.data_dir, profile) {
             (Some(dir), _) => Some(absolute("batches.data_dir", dir)?),
@@ -290,6 +296,7 @@ impl BatchConfig {
             data_dir,
             accepting: self.accepting.unwrap_or(true),
             processing: self.processing.unwrap_or(true),
+            online_p99_ms,
             artifacts,
             owner,
             quota,

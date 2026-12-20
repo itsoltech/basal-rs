@@ -1,5 +1,11 @@
 # Przegląd decyzji i pamięć odpowiedzi
 
+Do porównania wersji lub modeli służy [`basal migration`](MIGRATION.md).
+Opcja serwera `--log-request-sample P` zapisuje treść wybranych żądań
+tekstowych `/v1/basal` bez oznaczania odpowiedzi do recenzji. Zwykłe pola
+logu decyzji pozostają także poza próbką. Losowanie do recenzji opisane
+poniżej ma osobny cel i oddzielny klucz.
+
 ## Próbka dla `basal-feedback`
 
 Do polecenia `basal serve` dodaj opcje `--review-sample 0.05 --log-decisions decisions.jsonl --log-requests`.
@@ -24,7 +30,7 @@ Bez `--log-requests` w logu nadal mogą być wrażliwe identyfikatory, nazwy pyt
 
 W pliku `labels.jsonl` umieść po jednej etykiecie w wierszu, np.
 `{"id":"req_123","gold":{"kategoria":"zwrot"}}`. Identyfikator pochodzi z `request_id` albo `id`.
-Uruchom narzędzie upstream 3.0.6 poleceniem
+Uruchom narzędzie upstream 3.0.7 poleceniem
 `basal-feedback decisions.jsonl labels.jsonl -o labelled.jsonl`. Domyślnie wybiera konfigurację
 z ostatniego wiersza, zachowuje próbkę z zapisanym żądaniem i pomija media oraz powtórzenia.
 
@@ -34,7 +40,7 @@ z ostatniego wiersza, zachowuje próbkę z zapisanym żądaniem i pomija media o
 ważności 600 sekund od zapisu (domyślny TTL). **Nie łącz jej z `--review-sample`**. Losowanie może
 zależeć od identyfikatora bieżącego żądania. Obie funkcje są domyślnie wyłączone.
 
-Dla `/v1/systemone`, `/v1/basal` i `/v1/decisions` klucz zależy od trasy i bajtów żądania.
+Dla `/v1/systemone`, `/v1/basal`, `/v1/decisions` i `/v1beta/decisions` klucz zależy od trasy i bajtów żądania.
 W multipart liczą się nazwy, typy i zawartość części w kolejności wysłania, bez losowej granicy.
 Z włączoną autoryzacją każdy klucz API i każda sesja UI mają osobne wpisy we wspólnym budżecie.
 **Bez autoryzacji klienci współdzielą wpisy** i mogą rozpoznać wcześniejsze identyczne żądanie.

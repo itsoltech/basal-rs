@@ -5,7 +5,7 @@
 import { api, send, errorMessage } from './api.js';
 import {
   h, button, pill, bar, fmtNum, fmtBytes, mono, toast, openDialog, confirmDialog, copyButton, tabs, table, callout,
-  pageHeader, loading, kv,
+  pageHeader, loading, kv, field, fmtPct,
 } from './ui.js';
 import { timeChart, sparkline } from './charts.js';
 
@@ -302,6 +302,8 @@ function telemetry(state) {
           ['Memory', finite(g.memory_total_bytes) ? `${fmtBytes(g.memory_used_bytes)} / ${fmtBytes(g.memory_total_bytes)}${g.unified ? ' (shared with the host)' : ''}` : '—'],
           ['This server', fmtBytes(g.process_memory_bytes)],
           ['Power / limit', `${w(g.power_w, 'W')} / ${w(g.power_limit_w, 'W')}`],
+          ['Energy', finite(g.energy_shared_with) ? `Counted on GPU ${g.energy_shared_with}`
+            : finite(g.energy_wh) ? `${fmtNum(g.energy_wh, 4)} Wh in ${fmtNum(g.energy_seconds, 1)} s` : '—'],
           ['Temperature', finite(g.temperature_c) ? `${g.temperature_c} °C` : '—'],
           ['SM clock', w(g.sm_clock_mhz, 'MHz')],
           ['Source', g.source || '—'],
@@ -316,6 +318,181 @@ function telemetry(state) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Energy counters cover the whole physical device, including other processes.
+
+function energy(state) {
+  const cards = h('div', { class: 'stat-cards' });
+  const details = h('div');
+  const coverage = h('div');
+  const costs = h('div');
+  const price = h('input', { type: 'number', min: 0, step: 'any', placeholder: 'Price in your currency' });
+  const chart = timeChart({ title: 'Online decisions per second', format: (v) => fmtNum(v, 1),
+    series: [{ label: 'decisions/s', cls: 'series-1', value: (p) => p.decisions_per_second }] });
+  const energyChart = timeChart({ title: 'GPU energy per interval', format: (v) => `${fmtNum(v * 1000, 2)} mWh`,
+    series: [{ label: 'energy', cls: 'series-2', value: (p) => p.energy_wh }] });
+  const energyPanel = h('section', { class: 'card' }, energyChart.el);
+  const el = h('div', { class: 'server-view' }, coverage, cards,
+    h('div', { class: 'chart-grid' }, h('section', { class: 'card' }, chart.el), energyPanel),
+    h('div', { class: 'chart-grid' },
+      card('Measurement window', details),
+      card('Electricity cost', h('div', { class: 'form' },
+        field('Price per kWh', price, 'Estimates use the observed workload. The price stays in this tab.'), costs))));
+
+  function estimate() {
+    const e = state.snap?.energy;
+    const rate = price.valueAsNumber;
+    const cost = (v, factor = 1) => e && price.validity.valid && finite(rate) && finite(v)
+      ? fmtNum(rate * v * factor, 6) : '—';
+    costs.replaceChildren(kv([
+      ['Per million decisions', cost(e?.wh_per_1000_decisions)],
+      ['Per million documents¹', cost(e?.wh_per_1000_requests)],
+      ['Idle per hour', cost(e?.idle_power_w, 0.001)],
+      ['Measured idle time', cost(e?.idle_wh, 0.001)],
+    ]), h('p', { class: 'hint' }, '¹ Assumes one document per local HTTP 200 inference response.'));
+  }
+  price.addEventListener('input', estimate);
+
+  function update() {
+    const e = state.snap.energy;
+    if (!e) {
+      coverage.replaceChildren(noData('Waiting for energy readings.'));
+      return;
+    }
+    const scope = 'Includes all work on the GPUs, even other processes. Counts online decisions only.';
+    const notes = [];
+    if (!e.measured_seconds) notes.push('No complete GPU energy samples yet. Requires NVML energy counters.');
+    else if (e.gaps) notes.push('Partial GPU coverage. Only measured intervals contribute to efficiency.');
+    if (e.missing_decisions) notes.push(`Decision counts unavailable for ${fmtNum(e.missing_decisions)} responses.`);
+    coverage.replaceChildren(notes.length ? callout('warn', [...notes, scope].join(' ')) : noData(scope));
+    cards.replaceChildren(
+      statCard('Total energy', fmtNum(e.energy_wh, 4), 'Wh across GPUs'),
+      statCard('Energy per 1,000', fmtNum(e.wh_per_1000_decisions, 4), 'Wh per 1,000 decisions'),
+      statCard('Efficiency', fmtNum(e.decisions_per_joule, 4), 'decisions per joule'),
+      statCard('Throughput', fmtNum(e.decisions_per_second, 2), 'decisions per second'));
+    details.replaceChildren(kv([
+      ['Decisions counted', fmtNum(e.decisions)],
+      ['Decisions with energy data', fmtNum(e.measured_decisions)],
+      ['Requests with energy data', fmtNum(e.measured_requests)],
+      ['GPU coverage', `${fmtNum(e.measured_seconds, 1)} of ${fmtNum(e.seconds, 1)} s`],
+      ['Mean power', finite(e.avg_power_w) ? `${fmtNum(e.avg_power_w, 2)} W` : '—'],
+      ['Idle time', `${fmtNum(e.idle_seconds, 1)} s`],
+      ['Idle energy', finite(e.idle_wh) ? `${fmtNum(e.idle_wh, 4)} Wh` : '—'],
+    ]));
+    chart.update(state.points);
+    energyPanel.hidden = !state.points.some((p) => finite(p.energy_wh));
+    if (!energyPanel.hidden) energyChart.update(state.points);
+    estimate();
+  }
+  return { el, update };
+}
+
+// Open a local migration report without sending IDs or answers to the server.
+function migration() {
+  const file = h('input', { type: 'file', accept: '.json,application/json' });
+  const result = h('div', { class: 'server-view' });
+  const clear = button('Clear', () => {
+    file.value = '';
+    result.replaceChildren();
+  });
+  const el = h('div', { class: 'server-view' },
+    card('Compare a migration', h('div', { class: 'toolbar' },
+      field('Local report from basal migration --out', file), clear),
+    h('p', { class: 'hint' }, 'The report stays in this browser tab. Switching tabs clears the view.')),
+    result);
+  file.addEventListener('change', async () => {
+    const selected = file.files[0];
+    result.replaceChildren();
+    if (!selected) return;
+    if (selected.size > 32 * 1024 * 1024) {
+      result.append(callout('error', 'Choose a JSON report up to 32 MiB.'));
+      return;
+    }
+    try {
+      const text = await selected.text();
+      if (file.files[0] !== selected) return;
+      const report = JSON.parse(text, (_, value, context) => {
+        if (!Number.isInteger(value) || Number.isSafeInteger(value)) return value;
+        // Never show distinct large numeric IDs or choices rounded to the same value.
+        if (!context?.source || !JSON.rawJSON) throw new Error();
+        return JSON.rawJSON(context.source);
+      });
+      if (report.version !== 1 || !Array.isArray(report.review) || !finite(report.threshold)
+          || ![report.compared, report.changed, report.manual_to_auto, report.auto_to_manual].every(Number.isSafeInteger)) {
+        throw new Error();
+      }
+      result.replaceChildren(...migrationReport(report));
+    } catch {
+      result.replaceChildren(callout('error', 'Cannot read this file. Select a JSON report from basal migration --out.'));
+    }
+  });
+  return { el, update() {} };
+}
+
+function migrationReport(r) {
+  const totals = h('div', { class: 'stat-cards' },
+    statCard('Answers compared', fmtNum(r.compared), `Threshold ${fmtPct(r.threshold, 3)}`),
+    statCard('Changed answers', fmtNum(r.changed)),
+    statCard('Manual → automatic', fmtNum(r.manual_to_auto)),
+    statCard('Automatic → manual', fmtNum(r.auto_to_manual)));
+  const metrics = [
+    ['Automatic', (s) => fmtNum(s.automatic)], ['Manual', (s) => fmtNum(s.manual)],
+    ['Unknown', (s) => fmtNum(s.unknown)], ['Errors', (s) => fmtNum(s.errors)],
+    ['Skipped', (s) => fmtNum(s.skipped)],
+    ['Missing', (s) => fmtNum(s.missing)],
+    ['Correct / labeled', (s) => s.labeled ? `${fmtNum(s.correct)} / ${fmtNum(s.labeled)}` : '—'],
+  ];
+  const performance = [
+    ['Cache hits', (s) => fmtNum(s.cache_hits)], ['Timed requests', (s) => fmtNum(s.latency_ms?.n)],
+    ['Latency p95', (s) => fmtMs(s.latency_ms?.p95)], ['Latency p99', (s) => fmtMs(s.latency_ms?.p99)],
+    ['Mean GPU time', (s) => fmtMs(s.resources?.gpu_ms)],
+    ['Peak RAM (MB)', (s) => fmtNum(s.resources?.rss_mb, 2)], ['Peak VRAM (MB)', (s) => fmtNum(s.resources?.vram_mb, 2)],
+  ];
+  const comparison = (title, items) => card(title, table([
+    { label: 'Metric', render: ([name]) => name },
+    { label: 'Baseline', class: 'num', render: ([, format]) => format(r.baseline) },
+    { label: 'Candidate', class: 'num', render: ([, format]) => format(r.candidate) },
+  ], items));
+  const jsonValue = (value) => value === undefined ? '—' : JSON.stringify(value);
+  const answer = (s) => s?.status ? `${s.status} ${s.http_status ?? ''}` : s ? h('span', null, jsonValue(s.answer),
+    h('span', { class: 'block muted small' }, fmtPct(s.confidence, 4), ' · ',
+      s.automated === true ? 'automatic' : s.automated === false ? 'manual' : 'unknown')) : '—';
+  const rows = h('div');
+  const page = h('span', { class: 'muted small', 'aria-live': 'polite' });
+  const prev = button('Previous', () => render(start - 50), { small: true });
+  const next = button('Next', () => render(start + 50), { small: true });
+  let start;
+  function render(offset) {
+    start = offset;
+    const end = Math.min(start + 50, r.review.length);
+    prev.disabled = start === 0;
+    next.disabled = end === r.review.length;
+    page.textContent = r.review.length ? `${start + 1}–${end} of ${fmtNum(r.review.length)}` : '';
+    rows.replaceChildren(table([
+      { label: 'ID', render: (item) => jsonValue(item?.id) },
+      { label: 'Question', render: (item) => String(item?.question ?? '—') },
+      { label: 'Baseline', render: (item) => answer(item?.baseline) },
+      { label: 'Candidate', render: (item) => answer(item?.candidate) },
+      { label: 'Review reason', render: (item) => Array.isArray(item?.reasons)
+        ? item.reasons.map((s) => String(s).replaceAll('_', ' ')).join(', ') : '—' },
+    ], r.review.slice(start, end), { empty: 'No entries flagged for review.' }));
+  }
+  render(0);
+  const scope = card('Comparison scope', kv([
+    ['Matched requests', fmtNum(r.matched_requests)], ['Excluded records', fmtNum(r.excluded)],
+    ['Unchanged automation', fmtNum(r.automation_unchanged)],
+    ['Threshold crossings', fmtNum(r.threshold_crossings)],
+    ['Mean absolute probability change', fmtPct(r.mean_abs_probability_delta, 4)],
+    ['Regressions / improvements', r.baseline.labeled ? `${fmtNum(r.regressions)} / ${fmtNum(r.improvements)}` : 'No labels'],
+  ]));
+  const views = [totals, h('div', { class: 'chart-grid' }, scope, comparison('Impact', metrics))];
+  if ([r.baseline, r.candidate].some((s) => s.cache_hits || s.latency_ms?.n || finite(s.resources?.gpu_ms)
+      || finite(s.resources?.rss_mb) || finite(s.resources?.vram_mb))) {
+    views.push(comparison('Latency and resources', performance));
+  }
+  views.push(card('Review', rows, r.review.length > 50 ? h('div', { class: 'toolbar' }, prev, page, next) : null));
+  return views;
+}
+
 // Configuration
 
 function scalar(v) {
@@ -351,6 +528,7 @@ function configuration(state) {
           kv([
             ['Instances (GPU)', m.instances.map((d) => d.join('+')).join(', ')],
             ['max_batch_tokens', fmtNum(m.max_batch_tokens)],
+            ['batch_window_ms per instance', m.batch_window_ms?.join(', ') || '—'],
             ['schedule', m.schedule],
             ['long_tokens', m.long_tokens ? fmtNum(m.long_tokens) : 'off'],
             ...flat.map(([k, v]) => [k, show(v)]),
@@ -456,6 +634,8 @@ export async function renderServer(root, ctx) {
     { id: 'overview', label: 'Overview', render: view(overview) },
     { id: 'profile', label: 'Profile', render: view(profile) },
     { id: 'telemetry', label: 'Telemetry', render: view(telemetry) },
+    { id: 'energy', label: 'Energy', render: view(energy) },
+    { id: 'migration', label: 'Migration', render: view(migration) },
     { id: 'configuration', label: 'Configuration', render: view(configuration) },
     { id: 'requests', label: 'Requests', render: view(requests) },
   ], { label: 'Server view' });

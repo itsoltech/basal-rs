@@ -33,10 +33,13 @@ mod gemm_share;
 mod keys;
 mod large_eval;
 mod mcp;
+mod migration;
 mod model_options;
 mod models;
 mod native_input;
+mod omni;
 mod paths;
+mod policy;
 mod reference;
 mod serve;
 mod setup;
@@ -88,25 +91,30 @@ pub fn cuda_command(bin: &Path) -> std::process::Command {
 #[cfg(all(target_os = "linux", not(feature = "cuda")))]
 fn delegate_gpu_command(cmd: &Cmd) {
     use std::os::unix::process::CommandExt;
-    // Parse the command first: global flags may precede its name.
-    if !matches!(
-        cmd,
-        Cmd::Decide { .. }
-            | Cmd::Export { .. }
-            | Cmd::BenchRequests { .. }
-            | Cmd::EvalLargeChoice { .. }
-            | Cmd::EvalChoiceSet { .. }
-            | Cmd::Profile { .. }
-            | Cmd::Serve { .. }
-            | Cmd::GemmSearch { .. }
-            | Cmd::Gemm { .. }
-            | Cmd::GemmShare { .. }
-            | Cmd::Bench { .. }
-            | Cmd::Benchmark { .. }
-    ) {
-        return;
-    }
-    if let Some(bin) = paths::cuda_binary() {
+    let Some(bin) = paths::cuda_binary() else { return };
+    // Edge loads ggml directly. Do not require the packaged CUDA runtime on CPU hosts.
+    let delegate = match cmd {
+        Cmd::Serve { config, models, g, .. } => {
+            !g.model_options.is_edge()
+                && (!models.is_empty()
+                    || !config::select(config.clone(), models)
+                        .is_ok_and(|(_, c)| c.models.iter().all(|m| m.model_options.is_edge())))
+        }
+        Cmd::Decide { g, .. }
+        | Cmd::Export { g, .. }
+        | Cmd::BenchRequests { g, .. }
+        | Cmd::EvalLargeChoice { g, .. }
+        | Cmd::EvalChoiceSet { g, .. }
+        | Cmd::Bench { g, .. }
+        | Cmd::Profile { g, .. } => !g.model_options.is_edge(),
+        Cmd::GemmSearch { .. }
+        | Cmd::Gemm { .. }
+        | Cmd::GemmShare { .. }
+        | Cmd::Benchmark { .. }
+        | Cmd::Optimize { .. } => true,
+        _ => false,
+    };
+    if delegate {
         let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
         let err = cuda_command(&bin).args(&args[1..]).exec();
         crate::warn!("running {}: {err} (`basal doctor` checks the installation)", crate::term::P(&bin));
@@ -266,8 +274,47 @@ struct GpuArgs {
 }
 
 impl GpuArgs {
+    fn apply_device_settings(&self, m: &mut config::ModelConfig) {
+        if self.dtype != "auto" {
+            m.dtype.clone_from(&self.dtype);
+        }
+        m.inference_mode.clone_from(&self.inference_mode);
+        m.quantization = self.quantization.clone().unwrap_or_else(|| "none".into());
+        m.device = self.device;
+        m.layer_split.clone_from(&self.layer_split);
+        m.gemm_table = self.gemm_table.as_ref().map_or_else(|| "auto".into(), |t| t.display().to_string());
+        m.state_cache_mb = self.state_cache_mb;
+    }
+
+    fn configure_model(&mut self, model: &ModelArgs) -> Result<config::ModelConfig> {
+        let mut m = config::model_ref(&model.model)?;
+        m.model_options = self.model_options.clone();
+        m.media = self.media;
+        self.apply_device_settings(&mut m);
+        m.resolve_omni(&self.kernels, &self.readout)?;
+        self.model_options.clone_from(&m.model_options);
+        Ok(m)
+    }
+
     fn prefix_cache_enabled(&self, engine: &Engine<GpuBackend>) -> bool {
         !self.no_prefix_cache && engine.manifest.two_way.is_none() && engine.backend.supports_prefix_cache()
+    }
+
+    fn table_offload(&self) -> Result<bool> {
+        if !self.model_options.wants_tables() {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            cfg!(feature = "cuda") && self.layer_split.is_none() && !self.media,
+            "table offload requires text input on one CUDA GPU"
+        );
+        let enabled = self.model_options.table_offload.as_deref() != Some("auto")
+            || omni::auto_table_offload(basal_gpu::gpu_memory(self.device())?.budget_bytes);
+        anyhow::ensure!(
+            enabled || !self.model_options.is_w8a16(),
+            "int8 requires active table offload. Use --table-offload on above 10 GiB"
+        );
+        Ok(enabled)
     }
 
     /// The GPU ordinal (`--device`, default 0).
@@ -334,9 +381,22 @@ enum Cmd {
         #[command(flatten)]
         options: benchmark::Options,
     },
+    /// Measure serving configurations on this hardware and recommend one for a workload
+    Optimize {
+        #[command(flatten)]
+        m: ModelArgs,
+        #[command(flatten)]
+        g: GpuArgs,
+        #[command(flatten)]
+        options: Box<benchmark::OptimizeOptions>,
+    },
+    /// Compare answers and changes in automation before switching serving configurations
+    Migration(migration::Options),
+    /// Fit cascade thresholds under error, review and latency budgets on labeled scores
+    OptimizePolicy(policy::Options),
     /// Answer one System One request and print the response
     Decide {
-        /// Use the native 3.0.6 dialect of /v1/basal
+        /// Use the native 3.0.7 dialect of /v1/basal
         #[arg(long)]
         upstream: bool,
         #[command(flatten)]
@@ -579,7 +639,8 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// System One HTTP server: POST /v1/systemone, POST /v1/basal, GET /v1/models, GET /health. Models from --model,
+    /// Decision server with /v1/systemone, /v1/basal, OpenAI /v1/decisions and Gemini /v1beta/decisions.
+    /// GET /v1/models lists models and GET /health reports readiness. Models from --model,
     /// --config, basal-serve.yml in the working directory, else basal-2.0-4.5B from Hugging Face
     Serve {
         #[command(flatten)]
@@ -748,9 +809,9 @@ fn gpu_engine(m: &ModelArgs, g: &GpuArgs) -> Result<Engine<GpuBackend>> {
     // an unsupported weight format or layer split fails before the model is downloaded
     g.quantization(&m.model)?;
     g.check_layer_split(&m.model)?;
-    let mut model = config::model_ref(&m.model)?;
-    model.model_options = g.model_options.clone();
-    gpu_engine_at(&config::model_dir(&model)?, g, &model.source_name())
+    let mut g = g.clone();
+    let model = g.configure_model(m)?;
+    gpu_engine_at(&config::model_dir(&model)?, &g, &model.source_name())
 }
 
 /// Prompt planning without a GPU: the manifest with `options` and their adaptive-order thresholds, no weights.
@@ -801,13 +862,81 @@ pub(crate) struct PlannedEngine {
 
 impl PlannedEngine {
     /// The scheduling policy of `basal serve` for this instance: the profile's, with the features of the plan.
-    pub fn scheduling(&self) -> models::SchedulingPolicy {
-        self.profile.scheduling.resolve(&self.plan)
+    pub fn scheduling_with_window(&self, ms: Option<u64>) -> models::SchedulingPolicy {
+        ms.map_or_else(|| self.profile.scheduling.resolve(&self.plan), models::SchedulingPolicy::with_window_ms)
     }
 }
 
+/// Only the native Edge backend can verify CUDA row packing, after loading the weights.
+fn edge_scheduling(name: &str, desc: &serde_json::Value) -> models::SchedulingPolicy {
+    let edge = desc["edge"].as_str().unwrap_or_default();
+    let has = |field: &str| edge.split_whitespace().any(|v| v == field);
+    if name == models::get(models::ModelId::Omni20Nano).name()
+        && desc["device"] == "cuda"
+        && has("blocks=q8_0")
+        && has("cuda_pack=verified")
+    {
+        let Some(rows @ 2..=4) = edge.split_whitespace().find_map(|s| s.strip_prefix("cuda_rows=")?.parse().ok())
+        else {
+            return models::SchedulingPolicy::Immediate;
+        };
+        models::SchedulingPolicy::CoalesceReturning {
+            window: std::time::Duration::from_millis(1),
+            idle: std::time::Duration::from_millis(50),
+            requires: models::PlanFeature::EdgeCuda { rows },
+        }
+    } else {
+        models::SchedulingPolicy::Immediate
+    }
+}
+
+fn edge_engine(mut manifest: ModelManifest, g: &GpuArgs) -> Result<Engine<GpuBackend>> {
+    let opts = &g.model_options;
+    anyhow::ensure!(
+        !g.media
+            && g.layer_split.is_none()
+            && g.device.is_none()
+            && !g.state_store.enabled()
+            && g.state_cache_mb == 0
+            && g.inference_mode == "auto"
+            && g.dtype == "auto"
+            && g.readout == "f32"
+            && g.kernels == "fused"
+            && g.gemm_table.as_deref().is_none_or(|t| t == Path::new("none") || t == Path::new("auto"))
+            && g.quantization(&manifest.name)? == Quantization::None,
+        "Edge needs text, --edge-device and default precision, kernels and cache settings"
+    );
+    let basal_core::architecture::Architecture::Gemma4(cfg) = &manifest.config else {
+        bail!("Edge requires Gemma 4");
+    };
+    let backend = basal_gpu::edge::EdgeBackend::load(
+        opts.gguf.as_deref().context("missing --gguf")?,
+        cfg,
+        opts.edge_device.as_deref().unwrap_or("auto"),
+        opts.edge_threads.unwrap_or(0),
+        opts.edge_gpu_mb.unwrap_or(0),
+        opts.edge_batch_tokens.unwrap_or(8192),
+        &manifest.model_content_sha256()?.context("missing GGUF identity")?,
+    )?;
+    let description = backend.describe();
+    model_options::bind_edge_plan(&mut manifest, &description)?;
+    crate::done!("{} loaded via Edge in {:.1}s ({})", manifest.name, backend.load_s, description["edge"]);
+    let mut engine = Engine::new(manifest, GpuBackend::Edge(Box::new(backend)))?;
+    engine.set_auto_orders(opts.auto_orders()?);
+    engine.set_context_overflow(opts.overflow()?);
+    engine.tree_max_tokens = g.tree_max_tokens;
+    Ok(engine)
+}
+
 fn gpu_engine_at(dir: &Path, g: &GpuArgs, source: &str) -> Result<Engine<GpuBackend>> {
-    Ok(planned_engine_at(dir, g, source)?.engine)
+    check_thinking_gpu_options(g)?;
+    g.state_store.check_location(dir)?;
+    let manifest = g.model_options.load_manifest(dir, g.orders.as_deref(), source)?;
+    if manifest.is_edge() {
+        return edge_engine(manifest, g);
+    }
+    let thinking = g.model_options.load_thinking(&manifest)?;
+    Ok(planned_engine_from_manifest(manifest, thinking, g)?.engine)
 }
 
 /// Reject unsupported opt-in thinking settings before checkpoint digests or GPU weight loading.
@@ -834,14 +963,6 @@ fn check_thinking_gpu_options(g: &GpuArgs) -> Result<()> {
 /// Load the model of `dir` with `g`: resolve its profile, freeze the execution plan (precision, kernels, attention,
 /// GEMM table and fallbacks for the instance's GPUs) before any weight is loaded, load the backend from the plan,
 /// then precompute the template prefixes.
-fn planned_engine_at(dir: &Path, g: &GpuArgs, source: &str) -> Result<PlannedEngine> {
-    check_thinking_gpu_options(g)?;
-    g.state_store.check_location(dir)?;
-    let manifest = g.model_options.load_manifest(dir, g.orders.as_deref(), source)?;
-    let thinking = g.model_options.load_thinking(&manifest)?;
-    planned_engine_from_manifest(manifest, thinking, g)
-}
-
 fn planned_engine_from_manifest(
     manifest: ModelManifest,
     thinking: Option<model_options::LoadedThinking>,
@@ -867,7 +988,7 @@ fn planned_engine_from_manifest(
     // Validate architecture-specific quantization and split constraints before any weight is read.
     config::check_architecture(&manifest, quantization, g.layer_split.is_some())?;
     let readout = g.readout()?;
-    let profile = models::profile_for(&manifest);
+    let profile = models::execution_profile(&manifest, &g.model_options);
     let kernels = Kernels::parse(&g.kernels)?;
     // Before precision/device/GEMM work below, heads are validated from the exact published model.
     if g.model_options.exits_enabled() {
@@ -884,7 +1005,7 @@ fn planned_engine_from_manifest(
     if let Some(artifacts) = &exits {
         GpuBackend::early_exit_resident_bytes(artifacts, &manifest.config)?;
     }
-    let precision = config::model_precision(&g.dtype, &manifest, g.devices()[0])?;
+    let precision = config::model_precision(g.model_options.effective_dtype(&g.dtype), &manifest, g.devices()[0])?;
     if let Some(split) = &g.layer_split {
         // the stages must cover the model's layers exactly: checked before any weight is read
         config::check_split_coverage(&manifest.name, split, manifest.config.num_layers())?;
@@ -923,8 +1044,12 @@ fn planned_engine_from_manifest(
         gemm.tables_apply,
     )
     .with_context(|| format!("model {} (profile {})", manifest.name, profile.id))?;
-    crate::note!("{}: execution plan {}", manifest.name, plan_summary(&plan));
+    crate::note!("{}: execution plan {}", manifest.name, plan_summary(&manifest, &plan));
+    let tables = g.table_offload()?;
     let placement = match (&g.layer_split, g.model_options.gemma_host_layers.unwrap_or(0)) {
+        (None, 0) if tables => {
+            basal_gpu::PlannedPlacement::GemmaTables { device: g.device(), w8a16: manifest.is_int8_w8a16() }
+        }
         (None, 0) => basal_gpu::PlannedPlacement::Single(g.device()),
         (None, layers) => basal_gpu::PlannedPlacement::GemmaHost { device: g.device(), layers },
         (Some(split), 0) => basal_gpu::PlannedPlacement::Split(split),
@@ -958,7 +1083,7 @@ fn planned_engine_from_manifest(
                 tables_apply,
             )?;
             if bf16 {
-                crate::note!("{}: thinking execution plan {}", manifest.name, plan_summary(&think_plan));
+                crate::note!("{}: thinking execution plan {}", manifest.name, plan_summary(&t.manifest, &think_plan));
             }
             t.sources["execution_plan"] = think_plan.identity();
             let (backend, _) =
@@ -1061,9 +1186,9 @@ fn planned_engine_from_manifest(
 }
 
 /// Profile, digest of the plan identity and its main decisions, for the log.
-fn plan_summary(plan: &basal_gpu::ResolvedExecutionPlan) -> String {
+fn plan_summary(manifest: &ModelManifest, plan: &basal_gpu::ResolvedExecutionPlan) -> String {
     use sha2::Digest;
-    let identity = plan.identity();
+    let identity = model_options::plan_identity(manifest, plan);
     let hash = sha2::Sha256::digest(identity.to_string().as_bytes());
     let hex: String = hash.iter().take(8).map(|b| format!("{b:02x}")).collect();
     let gemm = plan.gemm().table.as_ref().map_or_else(|| identity["gemm"]["fallback"].to_string(), |t| t.label());
@@ -1131,7 +1256,16 @@ fn run() -> Result<()> {
                 std::process::exit(i32::from(code));
             }
         }
-        Cmd::Benchmark { m, g, options } => benchmark::run(&m, &g, &options)?,
+        Cmd::Benchmark { m, mut g, options } => {
+            g.configure_model(&m)?;
+            benchmark::run(&m, &g, &options)?;
+        }
+        Cmd::Optimize { m, mut g, options } => {
+            g.configure_model(&m)?;
+            benchmark::optimize(&m, &g, &options)?;
+        }
+        Cmd::Migration(options) => migration::run(&options)?,
+        Cmd::OptimizePolicy(options) => policy::run(&options)?,
         Cmd::Decide { m, g, request, timing, upstream } => {
             let body = read_request(&request, upstream)?;
             let mut engine = gpu_engine(&m, &g)?;
@@ -1178,6 +1312,17 @@ fn run() -> Result<()> {
             let mut engine = gpu_engine(&m, &g)?;
             let load_s = engine.backend.load_s();
             let mut run = json!({"dtype": g.dtype, "inference_mode": g.inference_mode, "quantization": g.quantization(&m.model)?.as_str(), "readout": g.readout, "kernels": g.kernels, "prefix_cache": g.prefix_cache_enabled(&engine), "load_s": load_s});
+            let execution = engine.backend.describe();
+            if engine.manifest.is_edge() || g.model_options.wants_tables() || execution["table_offload"] == true {
+                run["table_offload"] = json!(execution["table_offload"] == true);
+                run["dtype"] = execution["precision"].clone();
+                if engine.manifest.is_edge() {
+                    run["mode"] = json!("edge");
+                    run["kernels"] = execution["edge"].clone();
+                } else if engine.manifest.is_int8_w8a16() {
+                    run["quantization"] = json!("int8_w8a16");
+                }
+            }
             if let Some(n) = g.model_options.gemma_host_layers {
                 run["gemma_host_layers"] = json!(n);
             }
@@ -1398,22 +1543,11 @@ fn run() -> Result<()> {
             } else {
                 // models from the command line: the options of the command line
                 for m in &mut c.models {
-                    if g.dtype != "auto" {
-                        m.dtype = g.dtype.clone();
-                    }
-                    m.inference_mode = g.inference_mode.clone();
-                    m.quantization = g.quantization.clone().unwrap_or_else(|| Quantization::None.as_str().into());
-                    m.device = g.device;
+                    g.apply_device_settings(m);
                     m.replica_devices.clone_from(&replica_devices);
-                    m.layer_split.clone_from(&g.layer_split);
-                    m.gemm_table = match &g.gemm_table {
-                        Some(t) => t.display().to_string(),
-                        None => "auto".into(),
-                    };
                     m.max_batch_tokens = max_batch_tokens;
                     m.schedule = schedule;
                     m.long_tokens = long_tokens;
-                    m.state_cache_mb = g.state_cache_mb;
                     m.tree_max_tokens = g.tree_max_tokens;
                     m.no_prefix_cache = g.no_prefix_cache;
                 }
@@ -1464,6 +1598,21 @@ fn run() -> Result<()> {
                 .iter()
                 .map(|model| model.batch_profile.validate(&config::describe(model)))
                 .collect::<Result<Vec<_>, _>>()?;
+            for m in &mut c.models {
+                m.resolve_omni(&g.kernels, &g.readout)?;
+                m.check_serving_mode()?;
+                if m.recheck.is_some() {
+                    anyhow::ensure!(
+                        m.model_options.omni_document,
+                        "recheck requires the automatic Omni document profile (one SM80+ CUDA GPU, text, BF16, host tables)"
+                    );
+                    api.check_recheck()?;
+                }
+                if m.model_options.is_edge() {
+                    anyhow::ensure!(batch_settings.is_none(), "Edge does not support background batches");
+                    m.long_tokens = 0;
+                }
+            }
             // devices of every model's instances, its weight format and layer split; the GPUs of a replica group or
             // a layer split are compared before any download
             let placements: Vec<config::Placement> = c
@@ -1570,9 +1719,13 @@ fn run() -> Result<()> {
             // every device of the model before anything loads
             let mut tables = Vec::new();
             for ((mc, manifest), placement) in c.models.iter().zip(&manifests).zip(&placements) {
+                if manifest.is_edge() {
+                    tables.push(gemm_artifact::ResolvedGemm::none(false));
+                    continue;
+                }
                 let device = placement.first_device();
-                let precision = config::model_precision(&mc.dtype, manifest, device)?;
-                let profile = models::profile_for(manifest);
+                let precision = config::model_precision(mc.model_options.effective_dtype(&mc.dtype), manifest, device)?;
+                let profile = models::execution_profile(manifest, &mc.model_options);
                 let table = gemm_artifact::resolve(
                     &gemm_artifact::TableRequest::parse(&mc.gemm_table)?,
                     manifest,
@@ -1616,12 +1769,29 @@ fn run() -> Result<()> {
                         tree_max_tokens: mc.tree_max_tokens,
                         gemm_table: None,
                         resolved_gemm: Some(table.clone()),
-                        device: placement.split().is_none().then(|| devices[0]),
+                        device: (placement.split().is_none() && !manifest.is_edge()).then(|| devices[0]),
                         layer_split: placement.split().cloned(),
                     };
-                    let planned = planned_engine_from_manifest(manifest.clone(), thinking.clone(), &mg)?;
-                    let scheduling = planned.scheduling();
-                    let mut engine = planned.engine;
+                    let (mut engine, scheduling) = if manifest.is_edge() {
+                        let engine = edge_engine(manifest.clone(), &mg)?;
+                        let scheduling = mc.batch_window_ms.map_or_else(
+                            || edge_scheduling(&engine.manifest.name, &engine.backend.describe()),
+                            models::SchedulingPolicy::with_window_ms,
+                        );
+                        (engine, scheduling)
+                    } else {
+                        let planned = planned_engine_from_manifest(manifest.clone(), thinking.clone(), &mg)?;
+                        let scheduling = planned.scheduling_with_window(mc.batch_window_ms);
+                        (planned.engine, scheduling)
+                    };
+                    if mc.recheck.is_some() {
+                        let choice = basal_core::QType::Choice;
+                        anyhow::ensure!(
+                            engine.manifest.temperatures.contains_key(&choice)
+                                || engine.manifest.temperature_buckets.get(&choice).is_some_and(|t| !t.is_empty()),
+                            "recheck requires choice calibration"
+                        );
+                    }
                     engine.forward_max_tokens = mc.max_batch_tokens;
                     engine.set_reread(api.reread)?;
                     if let Some(path) = &api.decision_rules {
@@ -1647,6 +1817,7 @@ fn run() -> Result<()> {
                 served.push(serve::ServedModel {
                     replicas,
                     max_batch_tokens: mc.max_batch_tokens,
+                    recheck: mc.recheck,
                     schedule: mc.schedule,
                     long_tokens: mc.long_tokens,
                     batch_profile,
@@ -1746,11 +1917,14 @@ fn run() -> Result<()> {
                 let r = basal_gpu::gemm_microbench(&[480], &[(2048, 11008)], "f16", 30, device)?;
                 Ok(r.iter().filter_map(|x| x["tflops"].as_f64()).fold(0.0, f64::max))
             };
-            let devices = g.devices();
+            // Edge owns its device selection and may run without a GPU.
+            let devices = if engine.manifest.is_edge() { Vec::new() } else { g.devices() };
             let before = devices.iter().map(|&d| probe(d)).collect::<Result<Vec<_>>>()?;
             let mut r = bench::bench(&mut engine, &reference, lat_n, batch)?;
             let after = devices.iter().map(|&d| probe(d)).collect::<Result<Vec<_>>>()?;
-            r["gpu_probe_tflops"] = json!({"before": before[0], "after": after[0]});
+            if let Some((b, a)) = before.first().zip(after.first()) {
+                r["gpu_probe_tflops"] = json!({"before": b, "after": a});
+            }
             if g.layer_split.is_some() {
                 r["gpu_probe_tflops_per_device"] = json!(devices
                     .iter()

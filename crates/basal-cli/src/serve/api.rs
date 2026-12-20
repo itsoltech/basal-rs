@@ -34,6 +34,9 @@ pub(crate) struct Options {
     /// Include the original request in the decision log (may contain personal data)
     #[arg(long)]
     log_requests: bool,
+    /// Keep a sample of /v1/basal text requests for migration replay (may contain personal data)
+    #[arg(long, conflicts_with_all = ["log_requests", "response_cache_mb"])]
+    log_request_sample: Option<f64>,
     /// Probability of selecting a request for review
     #[arg(long)]
     review_sample: Option<f64>,
@@ -48,16 +51,34 @@ pub(crate) struct Options {
     response_cache_ttl: Option<f64>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RequestLog {
+    Omit,
+    All,
+    Migration(f64),
+}
+
 pub(crate) struct Features {
     pub(super) chat: Option<chat::Chat>,
     pub(super) navigation: Option<crate::mcp::Navigation>,
     pub(super) rank_max_candidates: usize,
     pub(crate) decision_rules: Option<PathBuf>,
     pub(crate) reread: Option<basal_core::reread::Settings>,
-    pub(super) log_requests: bool,
+    pub(super) log_requests: RequestLog,
     pub(super) review_sample: Option<f64>,
     pub(super) review_secret: Option<PathBuf>,
     pub(super) cache: Option<response_cache::ResponseCache>,
+}
+
+impl Features {
+    pub(crate) fn check_recheck(&self) -> Result<()> {
+        ensure!(self.cache.is_none(), "recheck cannot be combined with a response cache");
+        ensure!(
+            self.reread.is_none() && self.decision_rules.is_none(),
+            "recheck cannot be combined with reread or decision rules"
+        );
+        Ok(())
+    }
 }
 
 impl Default for Features {
@@ -68,7 +89,7 @@ impl Default for Features {
             rank_max_candidates: basal_core::rank::MAX_CANDIDATES,
             decision_rules: None,
             reread: None,
-            log_requests: false,
+            log_requests: RequestLog::Omit,
             review_sample: None,
             review_secret: None,
             cache: None,
@@ -83,6 +104,15 @@ impl Options {
         );
         ensure!(self.decision_rules.is_none() || models == 1, "--decision-rules requires a single model");
         ensure!(!self.log_requests || log.is_some(), "--log-requests needs --log-decisions");
+        let log_requests = if let Some(p) = self.log_request_sample {
+            ensure!(log.is_some(), "--log-request-sample needs --log-decisions");
+            ensure!(p > 0.0 && p <= 1.0, "--log-request-sample must be in (0, 1]");
+            RequestLog::Migration(p)
+        } else if self.log_requests {
+            RequestLog::All
+        } else {
+            RequestLog::Omit
+        };
         ensure!(self.review_secret.is_none() || self.review_sample.is_some(), "--review-secret needs --review-sample");
         ensure!(
             self.review_sample.is_none() || self.response_cache_mb.is_none(),
@@ -101,7 +131,7 @@ impl Options {
                 self.reread_max_tokens,
                 self.reread_image,
             )?,
-            log_requests: self.log_requests,
+            log_requests,
             review_sample: self.review_sample,
             review_secret: self.review_secret,
             cache: response_cache::ResponseCache::new(self.response_cache_mb, self.response_cache_ttl)?,
@@ -114,16 +144,35 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
     let mut entry = super::metadata_for_model(engine);
     let config = engine.backend.describe();
     let cache = engine.backend.cache_stats().unwrap_or_default();
-    let identifier = manifest.model_content_id()?;
+    let edge = manifest.is_edge();
+    let w8a16 = manifest.is_int8_w8a16();
     entry["engine_version"] = concat!("basal-rs/", env!("CARGO_PKG_VERSION")).into();
-    entry["model_content"] = json!(identifier);
-    entry["model_weights"] = identifier.into();
+    entry["model_content"] = manifest.model_content_id()?.into();
+    if edge || w8a16 || config["backend"] == "edge" || config["quantization"] == "int8_w8a16" {
+        ensure!(
+            manifest.matches_projection_mode(&config),
+            "weight source or quantization differs from the loaded backend"
+        );
+    }
+    entry["model_weights"] = if edge { Value::Null } else { entry["model_content"].clone() };
     entry["revision"] = basal_core::calibration::snapshot_identity(&manifest.dir).map(|(_, rev)| rev).into();
     entry["model_files"] = manifest.calibration_provenance.model_files.clone().into();
     entry["calibration_sha256"] = manifest.calibration_provenance.content_sha256.clone().into();
-    entry["device"] = config["backend"].clone();
+    entry["device"] = if edge { config["device"].clone() } else { config["backend"].clone() };
+    entry["edge_threads"] = if edge { config["edge_threads"].clone() } else { Value::Null };
     entry["dtype"] = config.get("precision").unwrap_or(&config["activations"]).clone();
     entry["quant"] = config.get("quantization").unwrap_or(&config["weights"]).clone();
+    if edge {
+        // The model directory supplies the tokenizer. Only the external GGUF identifies the weights.
+        entry["mode"] = "edge".into();
+        entry["gguf"] = entry["model_content"].clone();
+        entry["serving_numerics"] = json!({
+            "gpu": null, "graph_memory_gb": null, "graph_shapes": null, "edge": config["edge"]
+        });
+    } else if w8a16 {
+        // basal-calibrate --url selects CALIBRATION.int8_w8a16.json from the mode and resolved quant.
+        entry["mode"] = "int8".into();
+    }
     // The upstream fitter keeps attn and think in the signature and drops unknown top-level fields.
     let plan = manifest.execution_plan_sha256.as_deref().context("missing serving execution plan identity")?;
     entry["attn"] = json!({
@@ -131,6 +180,13 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
         "readout": config["readout"], "fused": config["fused_rope"], "products": config["attention_products"],
         "execution_plan_sha256": plan,
     });
+    if config["table_offload"] == true {
+        entry["table_offload"] = true.into();
+        // Dense offload only changes storage. Preserve the existing inference signature.
+        if w8a16 {
+            entry["attn"]["table_offload"] = true.into();
+        }
+    }
     if entry["think"].is_object() {
         let mut thinking = engine.thinking_profile();
         let identity = thinking.pointer_mut("/sources/execution_plan").context("missing thinking execution plan")?;
@@ -194,8 +250,15 @@ pub(super) fn capabilities_for<B: Backend>(
     let manifest = &engine.manifest;
     let config = engine.backend.describe();
     let cache = engine.backend.cache_stats().unwrap_or_default();
-    let mut endpoints =
-        vec!["/v1/systemone", "/v1/basal", "/v1/decisions", "/v1/models", "/v1/capabilities", "/health"];
+    let mut endpoints = vec![
+        "/v1/systemone",
+        "/v1/basal",
+        "/v1/decisions",
+        super::gemini::PATH,
+        "/v1/models",
+        "/v1/capabilities",
+        "/health",
+    ];
     if opts.metrics {
         endpoints.push("/metrics");
     }
@@ -217,6 +280,7 @@ pub(super) fn capabilities_for<B: Backend>(
         "version":crate::upstream::VERSION,"engine_version":entry["engine_version"],"model":manifest.name,"mode":entry["mode"],"endpoints":endpoints,
         "question_types":["choice","noul","score","act","multi","tool","rank"],
         "decisions_question_types":["predicate","choice","score"],
+        "gemini_decisions_question_types":["noul","choice","score"],
         "options":{"min":2,"max":manifest.prompt_format.max_options()},
         "request":{"lang":["pl","en"],"media":media,
             "detail":if has_media{vec!["default","high"]}else{vec![]},
@@ -229,6 +293,7 @@ pub(super) fn capabilities_for<B: Backend>(
             "max_prompt_bytes":32<<20,"max_requests":opts.max_inflight,"request_timeout_s":null,
             "rank_max_candidates":opts.api.rank_max_candidates,"context_tokens":manifest.config.max_positions(),
             "max_depth":127,"decisions_max_questions":super::openai::MAX_QUESTIONS,
+            "gemini_decisions_max_questions":super::gemini::MAX_QUESTIONS,
             "response_cache":opts.api.cache.as_ref().map(response_cache::ResponseCache::metadata)},
         "state_cache":state_cache
     })

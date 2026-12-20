@@ -1,5 +1,5 @@
 //! HTTP response bytes for a single immutable set of served models. Mount inside authentication and request
-//! admission, outside the three decision handlers. A cache never outlives (or belongs to) another App.
+//! admission, outside the decision handlers. A cache never outlives (or belongs to) another App.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::{
-    batches::store::OwnerId, native, openai, ui::api::UiSession, App, BodyLimits, Dialect, DispatchError, Inflight,
-    LargeBodyPermit, RequestModel, SystemOneDecodePermit, SystemOneDialect,
+    auth, batches::store::OwnerId, gemini, native, openai, ui::api::UiSession, App, BodyLimits, Dialect, DispatchError,
+    Inflight, LargeBodyPermit, RequestModel, SystemOneDecodePermit, SystemOneDialect,
 };
 
 type Key = [u8; 32];
@@ -105,6 +105,7 @@ struct Cached {
     body: Bytes,
     lines: Arc<[Bytes]>,
     model: Option<Arc<str>>,
+    decisions: Option<super::stats::DecisionCount>,
     limits: BodyLimits,
 }
 
@@ -178,14 +179,21 @@ impl ResponseCache {
         None
     }
 
-    async fn put(&self, key: Key, body: Bytes, mut pending: Pending, model: Option<Arc<str>>) {
+    async fn put(
+        &self,
+        key: Key,
+        body: Bytes,
+        mut pending: Pending,
+        model: Option<Arc<str>>,
+        decisions: Option<super::stats::DecisionCount>,
+    ) {
         let Some(limits) = pending.limits else { return };
         let payload = body.len() + model.as_deref().map_or(0, str::len);
         if payload > pending.remaining {
             return;
         }
         let size = self.max_bytes - pending.remaining + payload;
-        let response = Cached { body, lines: std::mem::take(&mut pending.lines).into(), model, limits };
+        let response = Cached { body, lines: std::mem::take(&mut pending.lines).into(), model, limits, decisions };
         // A single large response may displace many small entries. Yield between short critical sections.
         loop {
             {
@@ -235,15 +243,20 @@ fn prefix(parts: &Parts) -> Option<Sha256> {
         hash.update(b"session");
         hash.update(session.id.0);
     } else if parts.extensions.get::<OwnerId>().is_some() {
-        let (_, token) = parts.headers.get(header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+        let token = auth::token(parts.uri.path(), &parts.headers)?;
         hash.update(b"key");
-        hash.update(Sha256::digest(token.trim().as_bytes()));
+        hash.update(Sha256::digest(token.as_bytes()));
     } else {
         hash.update(b"shared");
     }
     hash.update(b"\0");
     hash.update(parts.uri.path());
     hash.update(b"\0");
+    // A cached decision log also carries replay eligibility. Never share that
+    // record between an original native call and a replay of the same body.
+    if parts.uri.path() == "/v1/basal" {
+        hash.update([u8::from(parts.headers.contains_key("x-basal-replay"))]);
+    }
     // These headers can change validation or interpretation of identical body bytes on TypeSafe routes.
     for name in ["content-encoding", "typesafe-danger-zone-images"] {
         let values = parts.headers.get_all(name);
@@ -324,9 +337,12 @@ pub(super) async fn serve(State(app): State<Arc<App>>, request: Request, next: N
     // on the request we pass to the handler without cloning authentication state.
     let (parts, body) = request.with_limited_body().into_parts();
     let openai = parts.uri.path() == "/v1/decisions";
+    let gemini = parts.uri.path() == gemini::PATH;
     let typesafe = parts.uri.path() == "/v1/systemone" && matches!(app.systemone_dialect, SystemOneDialect::TypeSafe);
     let failure = |error: DispatchError| {
-        if openai {
+        if gemini {
+            gemini::failure(error)
+        } else if openai {
             error.openai_response()
         } else {
             error.response(if typesafe { Dialect::TypeSafe } else { Dialect::Upstream })
@@ -337,7 +353,9 @@ pub(super) async fn serve(State(app): State<Arc<App>>, request: Request, next: N
         Err(error) => return failure(error),
     };
     let internal = || {
-        if openai {
+        if gemini {
+            gemini::error(StatusCode::INTERNAL_SERVER_ERROR, "Response cache error.")
+        } else if openai {
             openai::Error::internal("response cache error").into_response()
         } else {
             super::error_body(
@@ -350,6 +368,7 @@ pub(super) async fn serve(State(app): State<Arc<App>>, request: Request, next: N
     DefaultBodyLimit::disable().apply(&mut input);
     let raw = match Bytes::from_request(input, &()).await {
         Ok(bytes) => bytes,
+        Err(e) if gemini => return gemini::error(e.status(), &e.body_text()),
         Err(e) if openai => return openai::Error::body(e.status(), e.body_text()).into_response(),
         Err(e) => return e.into_response(),
     };
@@ -371,8 +390,12 @@ pub(super) async fn serve(State(app): State<Arc<App>>, request: Request, next: N
                 }
             }
         }
-        return ([(header::CONTENT_TYPE.as_str(), "application/json"), ("x-basal-cache", "hit")], hit.body)
-            .into_response();
+        let mut response =
+            ([(header::CONTENT_TYPE.as_str(), "application/json"), ("x-basal-cache", "hit")], hit.body).into_response();
+        if let Some(count) = hit.decisions {
+            response.extensions_mut().insert(count);
+        }
+        return response;
     }
     let request = Request::from_parts(parts, raw.into());
     let pending = Pending {
@@ -398,11 +421,12 @@ pub(super) async fn serve(State(app): State<Arc<App>>, request: Request, next: N
     if response.body().size_hint().lower() > pending.remaining as u64 {
         return response;
     }
-    // Only the three buffered JSON handlers use this middleware. Serialize once and replay those exact bytes.
+    // Only buffered JSON handlers use this middleware. Serialize once and replay those exact bytes.
     let (parts, body) = response.into_parts();
     let Ok(bytes) = to_bytes(body, usize::MAX).await else { return internal() };
     let body = Bytes::from(Vec::from(bytes).into_boxed_slice());
     let model = label.and_then(|m| m.0.get().map(|s| Arc::from(s.as_str())));
-    cache.put(key, body.clone(), pending, model).await;
+    let decisions = parts.extensions.get::<super::stats::DecisionCount>().copied();
+    cache.put(key, body.clone(), pending, model, decisions).await;
     Response::from_parts(parts, body.into())
 }

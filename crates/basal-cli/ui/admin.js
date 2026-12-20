@@ -302,6 +302,10 @@ function batchesCard(r) {
     h('div', { class: 'section-row' }, title, pill(statusOf(r))),
     kv([['Profile', d.profile], ['Ready', yes(d.ready)], ['Accepting', yes(d.accepting)], ['Processing', yes(d.processing)],
       ['Storage', comp(d.storage, 'engine')], ['Artifacts', comp(d.artifacts, 'backend')],
+      d.adaptive && ['Background admission', `${d.adaptive.state}${d.adaptive.reason ? ' · ' + d.adaptive.reason : ''}`],
+      d.adaptive?.totals && ['Online p99 / target', `${fmtNum(d.adaptive.p99_ms, 2)} / ${fmtNum(d.adaptive.online_p99_ms)} ms`],
+      d.adaptive?.totals && ['Background outputs', fmtNum(d.adaptive.totals.background_outputs)],
+      d.adaptive?.totals && ['Pauses / resumes', `${fmtNum(d.adaptive.totals.pauses)} / ${fmtNum(d.adaptive.totals.resumes)}`],
       ['Execution profiles', Array.isArray(d.profiles) ? d.profiles.map((p) => `${p.model}${p.qualification && p.qualification.qualified ? '' : ' (not qualified)'}`).join(', ') || 'None' : '—'],
       d.backlog_error ? ['Backlog', h('span', { class: 'warn-text' }, d.backlog_error)] : null,
       Array.isArray(d.backlog) && !d.backlog.length ? ['Backlog', 'Empty'] : null]));
@@ -359,6 +363,10 @@ export async function renderHealth(root, ctx) {
         config.batches ? safe(send('/health/batches')) : null,
         config.metrics ? safe(send('/metrics')) : null,
       ]);
+      if (batches?.data?.adaptive && !batches.data.adaptive.totals) {
+        const details = await safe(send('/metrics/batches'));
+        if (details.ok && details.data?.totals) batches.data.adaptive = details.data;
+      }
       if (disposed) return;
       grid.replaceChildren(...[serverCard(health, config.version), batches && batchesCard(batches),
         metrics && metricsCard(metrics), batches && backlogCard(batches), modelsCard(models)].filter(Boolean));

@@ -381,23 +381,28 @@ impl Engine<NoBackend> {
 impl<B: Backend> Engine<B> {
     pub fn new(mut manifest: ModelManifest, backend: B) -> Result<Self> {
         // A library caller can load a generic manifest before choosing a CUDA implementation.
-        if manifest.two_way.is_some() {
-            let execution = backend.describe();
-            if let Some(point) = manifest.varloop() {
-                ensure!(
-                    point.matches_execution(&execution["varloop"]),
-                    "VarLoop settings differ from the loaded backend"
-                );
-            }
-            if manifest.fused_u1_default || manifest.calibration_provenance.content_sha256.is_some() {
-                manifest.bind_projection_mode(&execution)?;
-            }
+        let execution = backend.describe();
+        if let Some(point) = manifest.varloop() {
+            ensure!(point.matches_execution(&execution["varloop"]), "VarLoop settings differ from the loaded backend");
+        }
+        if manifest.two_way.is_some()
+            && (manifest.fused_u1_default || manifest.calibration_provenance.content_sha256.is_some())
+        {
+            manifest.bind_projection_mode(&execution)?;
+        } else {
+            manifest.check_weight_mode(&execution)?;
         }
         Self::from_manifest(manifest, backend)
     }
 
     fn from_manifest(manifest: ModelManifest, backend: B) -> Result<Self> {
         let tok = BasalTokenizer::load_for(&manifest.dir.join("tokenizer.json"), manifest.chat_style)?;
+        if manifest.is_edge() {
+            let crate::architecture::Architecture::Gemma4(cfg) = &manifest.config else {
+                bail!("Edge requires Gemma 4");
+            };
+            ensure!(tok.vocab_size() <= cfg.vocab, "Edge tokenizer exceeds the GGUF vocabulary");
+        }
         if manifest.chat_style != ChatStyle::Qwen35 && tok.token_id(&manifest.bos_token).is_none() {
             bail!("bos token {} is not in the vocabulary", manifest.bos_token);
         }
@@ -1042,7 +1047,10 @@ impl<B: Backend> Engine<B> {
         self.check_stop()?;
         let compact = self.manifest.compact_plan();
         for plan in plans {
-            ensure!(plan.compact == compact, "request plan and engine disagree on Compact model or calibration");
+            ensure!(
+                plan.compact == compact,
+                "request plan and engine disagree on model, execution mode or calibration"
+            );
             ensure!(
                 plan.isolated_prompts == self.manifest.two_way.is_some(),
                 "request plan and engine disagree on two-way reading"

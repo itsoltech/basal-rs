@@ -1724,7 +1724,12 @@ pub(crate) fn qwen35_masked_softmax(scores: &Tensor, groups: &Tensor, mask: Gemm
 }
 
 #[cfg(feature = "cuda")]
-fn positional_masked_softmax(scores: &Tensor, groups: &Tensor, mask: GemmaMask, dtype: DType) -> Result<Tensor> {
+pub(crate) fn positional_masked_softmax(
+    scores: &Tensor,
+    groups: &Tensor,
+    mask: GemmaMask,
+    dtype: DType,
+) -> Result<Tensor> {
     let (heads, queries, keys) = scores.dims3()?;
     let group_len = groups.dims1()?;
     let query_end = mask.query_start.checked_add(queries);

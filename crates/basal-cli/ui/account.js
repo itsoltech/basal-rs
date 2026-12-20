@@ -55,7 +55,7 @@ export function openCreateKeyDialog(ctx, { users, user, onCreated }) {
   const name = h('input', { type: 'text', required: true, maxlength: 200, placeholder: 'e.g. CRM integration' });
   const userSel = forUser ? select(users.map((u) => [u.id, `${u.id}${u.name ? ` (${u.name})` : ''}`]), { value: user }) : null;
   const scopes = [
-    ['inference', 'Inference: /v1/systemone, /v1/basal, /v1/decisions, /v1/models', true],
+    ['inference', 'Inference: System One, Basal, OpenAI and Gemini Decisions, chat, models and capabilities', true],
     ['batches', 'Batches: /v1/files and /v1/batches', true],
     ['mcp', `MCP: /mcp${ctx.config.mcp ? '' : ' (MCP is currently disabled on this server)'}`, false],
   ];

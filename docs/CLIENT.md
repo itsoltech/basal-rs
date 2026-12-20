@@ -10,7 +10,7 @@ Przykłady z `jq` wymagają jego instalacji. Modele i semantyka decyzji: [SYSTEM
 ## Wybór interfejsu
 
 Domyślnie klient używa TypeSafe System One. Flaga `--upstream` wybiera
-[natywne API Basal 3.0.6](SYSTEM_ONE.md#v1basal) dla `--ask`, `--template`
+[natywne API Basal 3.0.7](SYSTEM_ONE.md#v1basal) dla `--ask`, `--template`
 i `--request`. Działa również z `--local`. Klient HTTP zawsze wysyła JSON
 na ścieżkę wybraną flagą, niezależnie od ustawienia `--systemone-dialect` serwera.
 
