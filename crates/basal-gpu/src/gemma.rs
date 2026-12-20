@@ -1419,7 +1419,25 @@ impl GemmaBackend {
             let len = (n - start).min(query_tile);
             let scores = query.narrow(1, start, len)?.contiguous()?.matmul(&key)?.to_dtype(DType::F32)?;
             let probabilities = self.attention_probs(&scores, kv, c, offset, mask, start)?;
-            tiles.push(probabilities.to_dtype(attention_dtype)?.matmul(&value)?.to_dtype(q.dtype())?);
+            let out = probabilities.to_dtype(attention_dtype)?.matmul(&value)?;
+            // A single full Omni tile can round FP32 to BF16 while merging heads.
+            #[cfg(feature = "cuda")]
+            if self.ops == GemmaOps::OmniDocumentBf16
+                && mask.two_way
+                && len == n
+                && n == k_len
+                && matches!(n, 64 | 128 | 192 | 256)
+                && batch <= 32
+                && matches!((c.heads, c.head_dim), (8, 256 | 512))
+                && out.dtype() == DType::F32
+                && q.dtype() == DType::BF16
+            {
+                let dims = crate::fused::HeadDims { b: batch, l: n, nh: c.heads, nkv: c.kv_heads, hd: c.head_dim };
+                let heads = out.reshape((batch, c.heads, n, c.head_dim))?;
+                let merged = crate::fused::merge_heads(&heads, dims, DType::BF16)?;
+                return Ok(merged.reshape((batch, n, c.heads * c.head_dim))?);
+            }
+            tiles.push(out.to_dtype(q.dtype())?);
         }
         Ok(Tensor::cat(&tiles, 1)?
             .reshape((batch, c.heads, n, c.head_dim))?
