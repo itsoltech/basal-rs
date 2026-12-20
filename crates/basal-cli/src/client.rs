@@ -510,6 +510,7 @@ fn load_local(args: &ClientArgs, name: &str) -> Result<basal_core::Engine<crate:
     if let Some(table) = &args.gemm_table {
         model.gemm_table = table.display().to_string();
     }
+    model.resolve_omni("fused", "f32")?;
     model.check_serving_mode()?;
     let dir = crate::config::model_dir(&model)?;
     let source = model.source_name();

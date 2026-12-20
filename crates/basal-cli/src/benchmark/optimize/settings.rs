@@ -122,7 +122,7 @@ impl Candidate {
         let fields = json!({
             "repo": source.repo, "revision": source.revision, "path": serde_json::to_value(&source.path)?,
             "device": g.device, "layer_split": g.layer_split.as_ref().map(|split| split.stages()),
-            "dtype": g.dtype, "inference_mode": g.inference_mode, "quantization": g.quantization.as_deref().unwrap_or("none"),
+            "dtype": m.effective_dtype(&g.dtype), "inference_mode": g.inference_mode, "quantization": g.quantization.as_deref().unwrap_or("none"),
             "gemm_table": gemm, "max_batch_tokens": s.max_batch_tokens, "batch_window_ms": self.batch_window_ms,
             "schedule": match s.schedule { Schedule::Fifo => "fifo", Schedule::Hrrn => "hrrn" },
             "long_tokens": s.long_tokens, "state_cache_mb": g.state_cache_mb, "tree_max_tokens": g.tree_max_tokens,

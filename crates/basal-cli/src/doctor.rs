@@ -592,6 +592,15 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             Some(name) => crate::models::by_name(name),
             None => m.repo.as_deref().and_then(crate::models::by_repo),
         };
+        let mut configured = m.clone();
+        if cuda {
+            if let (Some(entry), Some(gpu)) = (entry, gpus.and_then(|gs| gs.get(m.device()))) {
+                if let (Some(cap), Some(bytes)) = (gpu.cap, gpu.memory) {
+                    configured.select_omni(entry.id, cap, bytes);
+                }
+            }
+        }
+        let m = &configured;
         if let (Some(routing), Some(name)) = (&c.routing, name) {
             if let Err(e) = routing.validate_model_options(&name, m) {
                 r.fail("models", format!("{e:#}"), "correct this model's options or remove it from the cascade");
@@ -1040,17 +1049,9 @@ fn check_omni(
 
 /// Read only the identity used for placement and routing. A full manifest can hash checkpoint weights.
 fn manifest_name(r: &mut Report, model: &config::ModelConfig, snapshot: Option<&Path>) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Manifest {
-        name: String,
-    }
-
     let dir = model.path.as_deref().or_else(|| snapshot.filter(|d| d.join("basal.json").is_file()))?;
-    let manifest = std::fs::File::open(dir.join("basal.json")).context("reading basal.json").and_then(|file| {
-        serde_json::from_reader::<_, Manifest>(std::io::BufReader::new(file)).context("parsing basal.json")
-    });
-    match manifest {
-        Ok(manifest) => Some(manifest.name),
+    match crate::omni::manifest_name(dir) {
+        Ok(name) => Some(name),
         Err(e) => {
             r.fail(
                 "models",

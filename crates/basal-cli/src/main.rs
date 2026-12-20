@@ -37,6 +37,7 @@ mod migration;
 mod model_options;
 mod models;
 mod native_input;
+mod omni;
 mod paths;
 mod policy;
 mod reference;
@@ -292,7 +293,7 @@ impl GpuArgs {
             cfg!(feature = "cuda") && self.layer_split.is_none() && !self.media,
             "table offload requires text input on one CUDA GPU"
         );
-        let enabled = self.model_options.table_offload.as_deref() == Some("on")
+        let enabled = self.model_options.table_offload.as_deref() != Some("auto")
             || basal_gpu::gpu_memory(self.device())?.budget_bytes <= 10 << 30;
         anyhow::ensure!(
             enabled || !self.model_options.is_w8a16(),
@@ -792,9 +793,9 @@ fn gpu_engine(m: &ModelArgs, g: &GpuArgs) -> Result<Engine<GpuBackend>> {
     // an unsupported weight format or layer split fails before the model is downloaded
     g.quantization(&m.model)?;
     g.check_layer_split(&m.model)?;
-    let mut model = config::model_ref(&m.model)?;
-    model.model_options = g.model_options.clone();
-    gpu_engine_at(&config::model_dir(&model)?, g, &model.source_name())
+    let mut g = g.clone();
+    let model = g.configure_model(m)?;
+    gpu_engine_at(&config::model_dir(&model)?, &g, &model.source_name())
 }
 
 /// Prompt planning without a GPU: the manifest with `options` and their adaptive-order thresholds, no weights.
@@ -1237,8 +1238,14 @@ fn run() -> Result<()> {
                 std::process::exit(i32::from(code));
             }
         }
-        Cmd::Benchmark { m, g, options } => benchmark::run(&m, &g, &options)?,
-        Cmd::Optimize { m, g, options } => benchmark::optimize(&m, &g, &options)?,
+        Cmd::Benchmark { m, mut g, options } => {
+            g.configure_model(&m)?;
+            benchmark::run(&m, &g, &options)?;
+        }
+        Cmd::Optimize { m, mut g, options } => {
+            g.configure_model(&m)?;
+            benchmark::optimize(&m, &g, &options)?;
+        }
         Cmd::Migration(options) => migration::run(&options)?,
         Cmd::OptimizePolicy(options) => policy::run(&options)?,
         Cmd::Decide { m, g, request, timing, upstream } => {
@@ -1287,8 +1294,8 @@ fn run() -> Result<()> {
             let mut engine = gpu_engine(&m, &g)?;
             let load_s = engine.backend.load_s();
             let mut run = json!({"dtype": g.dtype, "inference_mode": g.inference_mode, "quantization": g.quantization(&m.model)?.as_str(), "readout": g.readout, "kernels": g.kernels, "prefix_cache": g.prefix_cache_enabled(&engine), "load_s": load_s});
-            if engine.manifest.is_edge() || g.model_options.wants_tables() {
-                let execution = engine.backend.describe();
+            let execution = engine.backend.describe();
+            if engine.manifest.is_edge() || g.model_options.wants_tables() || execution["table_offload"] == true {
                 run["table_offload"] = json!(execution["table_offload"] == true);
                 run["dtype"] = execution["precision"].clone();
                 if engine.manifest.is_edge() {
@@ -1518,22 +1525,11 @@ fn run() -> Result<()> {
             } else {
                 // models from the command line: the options of the command line
                 for m in &mut c.models {
-                    if g.dtype != "auto" {
-                        m.dtype = g.dtype.clone();
-                    }
-                    m.inference_mode = g.inference_mode.clone();
-                    m.quantization = g.quantization.clone().unwrap_or_else(|| Quantization::None.as_str().into());
-                    m.device = g.device;
+                    g.apply_device_settings(m);
                     m.replica_devices.clone_from(&replica_devices);
-                    m.layer_split.clone_from(&g.layer_split);
-                    m.gemm_table = match &g.gemm_table {
-                        Some(t) => t.display().to_string(),
-                        None => "auto".into(),
-                    };
                     m.max_batch_tokens = max_batch_tokens;
                     m.schedule = schedule;
                     m.long_tokens = long_tokens;
-                    m.state_cache_mb = g.state_cache_mb;
                     m.tree_max_tokens = g.tree_max_tokens;
                     m.no_prefix_cache = g.no_prefix_cache;
                 }
@@ -1585,8 +1581,13 @@ fn run() -> Result<()> {
                 .map(|model| model.batch_profile.validate(&config::describe(model)))
                 .collect::<Result<Vec<_>, _>>()?;
             for m in &mut c.models {
+                m.resolve_omni(&g.kernels, &g.readout)?;
                 m.check_serving_mode()?;
                 if m.recheck.is_some() {
+                    anyhow::ensure!(
+                        m.model_options.omni_profile(),
+                        "recheck requires the automatic Omni document profile"
+                    );
                     api.check_recheck()?;
                 }
                 if m.model_options.is_edge() {
