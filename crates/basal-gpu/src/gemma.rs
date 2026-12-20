@@ -791,6 +791,7 @@ impl GemmaBackend {
         self.project(&hidden, &layer.down, adapters.map(|a| &a.down), None)
     }
 
+    const PREFILL_CHUNK: usize = 2048;
     const LONG_PROMPT: usize = 4096;
     // Versioned limit for GemmaOmniV2, independent of Compact chunk sizes.
     const OMNI_LONG_LIMIT: usize = 4096;
@@ -1235,7 +1236,7 @@ impl GemmaBackend {
         let value = crate::gemma_ops::attention_pack(&kv.v, c.kv_heads, false)?;
         // Sliding tiles see at most 768 keys. Bound each full attention tile
         // to 128 MiB of FP32 scores even with a long global KV prefix.
-        let tile = if c.sliding { 256 } else { QUERY_TILE.min((128 << 20) / (batch * heads * k_len * 4)) };
+        let tile = if c.sliding { 256 } else { QUERY_TILE.min((128 << 20) / (batch * heads * k_len * 4)).max(1) };
         let mut tiles = Vec::with_capacity(n.div_ceil(tile));
         for start in (0..n).step_by(tile) {
             let len = tile.min(n - start);
@@ -1243,13 +1244,14 @@ impl GemmaBackend {
             // The per-row causal mask also hides right padding from live queries.
             let query_start = past + start;
             let first = if c.sliding { query_start.saturating_sub(self.cfg.sliding_window) } else { 0 };
-            let end = if c.sliding || !mask.two_way { query_start + len } else { n };
+            let causal = c.sliding || !mask.two_way;
+            let end = if causal { query_start + len } else { n };
             let keys = end - first;
             let query = q.narrow(1, start, len)?.transpose(1, 2)?.reshape((matrices, group * len, dim))?;
             let scores =
                 crate::gemma_ops::omni_scores(&query, &key, first..end)?.reshape((batch * heads, len, keys))?;
             drop(query);
-            let probs = if c.sliding || !mask.two_way {
+            let probs = if causal {
                 crate::fused::gemma_masked_softmax(
                     &scores,
                     mask.device_groups,
@@ -1307,7 +1309,7 @@ impl GemmaBackend {
         let causal_tile = self.ops == GemmaOps::OmniDocumentBf16
             && !mask.two_way
             && batch == 1
-            && (2..=2048).contains(&n)
+            && (2..=Self::PREFILL_CHUNK).contains(&n)
             && k_len <= 131_072
             && kv.start <= offset
             && n <= k_len
@@ -1756,7 +1758,8 @@ impl GemmaBackend {
         let mut hidden = None;
         let mut offset = 0;
         while offset < ids.len() {
-            let mut end = if two_way || self.cfg.text_only { ids.len() } else { (offset + 2048).min(ids.len()) };
+            let mut end =
+                if two_way || self.cfg.text_only { ids.len() } else { (offset + Self::PREFILL_CHUNK).min(ids.len()) };
             if let Some(media) = media.filter(|_| self.cfg.unified) {
                 // A bidirectional image block cannot cross a continuation boundary.
                 if let Some(group) = media.groups[end - 1] {
@@ -1840,14 +1843,7 @@ impl GemmaBackend {
         gates: &mut StageGates<'_>,
     ) -> Result<Vec<Vec<f32>>> {
         ensure!(!prompts.is_empty() && prompts.len() <= 32, "Gemma batch size");
-        let alignment = if two_way
-            && self.ops == GemmaOps::OmniDocumentBf16
-            && self.cfg.hidden == 2560
-            && prompts.iter().any(|(ids, _)| ids.len() > 256)
-        {
-            // Mini W8A16 projects complete 32-row tiles.
-            32
-        } else if two_way {
+        let alignment = if two_way {
             self.two_way_alignment()
         } else if self.optimized() {
             8
@@ -2330,7 +2326,7 @@ impl Backend for GemmaBackend {
             "fused_layer_scale":self.optimized(), "text_padding_multiple":if self.optimized() {8} else {32},
             "chunk_kv_retention":if self.discard_unused_kv() {"continuation chunks only"} else {"original"},
             "attention_accumulation":"F32", "softmax":"F32 with positional masks on CUDA", "query_tile_max":QUERY_TILE,
-            "score_workspace_mib":128, "long_attention":"unique GQA K/V", "prefill_chunk":2048,
+            "score_workspace_mib":128, "long_attention":"unique GQA K/V", "prefill_chunk":Self::PREFILL_CHUNK,
             "short_attention_batch":if self.optimized() {32} else {1}, "text_bucket_tokens":32,
             "text_batch_max":32, "text_batch_tokens_max":8192,
             "gemm":"covered invariant table shapes share a GEMM; otherwise fixed per-prompt GEMMs",
@@ -2515,7 +2511,7 @@ impl Backend for GemmaBackend {
             );
         }
         if longest > 512 {
-            let tokens = longest.min(2048);
+            let tokens = longest.min(Self::PREFILL_CHUNK);
             let past = longest - tokens;
             run(StepWork { batch: 1, tokens, past, cache_next: true, media_tokens: 0, codes }, crate::Tally::default());
         }
@@ -2551,7 +2547,7 @@ impl Backend for GemmaBackend {
                     0
                 };
                 let prompt = m.longest_prompt.max(1);
-                let tokens = prompt.min(2048 + span);
+                let tokens = prompt.min(Self::PREFILL_CHUNK + span);
                 let media_tokens = m.items.iter().map(MediaItemShape::soft_tokens).sum::<u64>().min(tokens);
                 let step = StepWork { batch: 1, tokens, past: prompt - tokens, cache_next: true, media_tokens, codes };
                 run(step, slot);
