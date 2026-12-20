@@ -12,7 +12,7 @@ use half::bf16;
 use crate::fused::cu;
 
 const BLOCK: usize = 128;
-const TILE: u32 = 64;
+const TILE: u32 = 32;
 
 pub(super) struct Weight {
     codes: CudaSlice<u32>, // Four signed bytes per MMA lane, in B fragment order.
@@ -77,21 +77,29 @@ impl Weight {
         let src_count = elements(m, k)?;
         let count = elements(m, self.n)?;
         let (m, n, k) = (m as u32, self.n as u32, k as u32);
-        let grid = (n / TILE, m.div_ceil(TILE), 1);
-        ensure!(grid.1 <= 65_535, "W8A16 input exceeds CUDA grid height");
+        let (symbol, grid, threads) = if m <= 8 && k <= 10_240 {
+            ("gemma_w8a16_readout", (n / 8, 1, 1), 256)
+        } else {
+            // Use Z for tall inputs beyond CUDA's 65535-block Y limit.
+            let rows = m.div_ceil(TILE);
+            let z = rows.div_ceil(65_535);
+            ("gemma_w8a16_mm", (n / TILE, rows.div_ceil(z), z), 32)
+        };
         let x = x.contiguous()?;
         let (storage, layout) = x.storage_and_layout();
         let src = input(dev, &storage, layout, src_count)?;
-        let kernel = cu::func(dev, "gemma_w8a16_mm", "basal_fused", cu::ptx)?;
+        let kernel = cu::func(dev, symbol, "basal_fused", cu::ptx)?;
         // SAFETY: this fresh BF16 allocation is exposed only after enqueue of
         // the kernel filling all M*N elements on its owning stream.
         let mut output = unsafe { dev.alloc::<bf16>(count)? };
         let mut args = kernel.builder();
         args.arg(&src).arg(&self.codes).arg(&self.scales).arg(&mut output).arg(&m).arg(&n).arg(&k);
-        let config = LaunchConfig { grid_dim: grid, block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let config = LaunchConfig { grid_dim: grid, block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: N and K are multiples of 128. Scales are a whole CUDA allocation
         // with 32 floats per tile, aligned for float2. BF16 pairs are aligned.
-        // Four warps cover each disjoint 64x64 tile, masking the final M rows.
+        // The small kernel has eight warps per 8x8 tile and shared storage for
+        // K/128 <= 80 dots. Otherwise one warp covers each 32x32 tile. Both
+        // clamp input rows and mask stores beyond M, including any extra tile.
         // The immutable weight and input share the device. All buffers outlive
         // enqueue and the stream orders their use before release.
         unsafe { args.launch(config) }.w()?;

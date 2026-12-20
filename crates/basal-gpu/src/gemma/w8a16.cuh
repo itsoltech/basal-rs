@@ -47,9 +47,9 @@ __device__ __forceinline__ unsigned w8a16_pair(unsigned bytes) {
 // exactly to BF16 in registers. Only the completed 128-wide dot is scaled.
 extern "C" __global__ void gemma_w8a16_mm(const unsigned *x, const unsigned *codes, const float2 *scales,
                                           unsigned *out, unsigned m, unsigned n, unsigned k) {
-    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const unsigned row = blockIdx.y * 64 + (warp / 2) * 32 + lane / 4;
-    const unsigned col = blockIdx.x * 64 + (warp % 2) * 32;
+    const unsigned lane = threadIdx.x;
+    const unsigned row = (blockIdx.z * gridDim.y + blockIdx.y) * 32 + lane / 4;
+    const unsigned col = blockIdx.x * 32;
     const unsigned pair = lane % 4, groups = k / 128;
     const unsigned out_col = col + pair * 2;
     float acc[2][4][4] = {};
@@ -97,5 +97,41 @@ extern "C" __global__ void gemma_w8a16_mm(const unsigned *x, const unsigned *cod
             const float *v = acc[i / 2][j] + (i % 2) * 2;
             out[(r * n + out_col + j * 8) / 2] = u1_pair(v[0], v[1]);
         }
+    }
+}
+
+// At most eight readout rows. Split independent K=128 dots across eight warps.
+// Warp zero then applies the scales in the same order as the full projection.
+// Launch with 256 threads, K <= 10240 and one block per eight output columns.
+extern "C" __global__ void gemma_w8a16_readout(const unsigned *x, const unsigned *codes, const float2 *scales,
+                                               unsigned *out, unsigned m, unsigned n, unsigned k) {
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned row = lane / 4, pair = lane % 4;
+    const unsigned groups = k / 128, base = (blockIdx.x / 4) * groups;
+    const unsigned j = blockIdx.x % 4;
+    __shared__ float2 sums[80][32];
+    for (unsigned group = warp; group < groups; group += 8) {
+        float dot[4] = {};
+#pragma unroll
+        for (unsigned step = 0; step < 8; ++step) {
+            const unsigned p = min(row, m - 1) * (k / 2) + group * 64 + step * 8 + pair;
+            // Only rows 0..7 of the 16x8 MMA contribute to the output.
+            const uint4 a = make_uint4(x[p], 0, x[p + 4], 0);
+            const unsigned word = codes[((base + group) * 8 + step) * 128 + j * 32 + lane];
+            const uint2 b = make_uint2(w8a16_pair(word), w8a16_pair(word >> 8));
+            u1_mma(dot, a, b);
+        }
+        sums[group][lane] = make_float2(dot[0], dot[1]);
+    }
+    __syncthreads();
+    if (warp == 0 && row < m) {
+        float2 acc = {};
+        for (unsigned group = 0; group < groups; ++group) {
+            const float2 scale = scales[(base + group) * 16 + j * 4 + pair];
+            const float2 v = sums[group][lane];
+            acc.x = fmaf(v.x, scale.x, acc.x);
+            acc.y = fmaf(v.y, scale.y, acc.y);
+        }
+        out[row * (n / 2) + blockIdx.x * 4 + pair] = u1_pair(acc.x, acc.y);
     }
 }
