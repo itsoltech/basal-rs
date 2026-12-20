@@ -97,14 +97,24 @@ impl Kv {
         total: usize,
     ) -> Result<Self> {
         let (_, n, heads, dim) = key.dims4()?;
+        let end = offset + n;
+        let buffer = |x: &Tensor, rows| Tensor::zeros((1, rows, heads, dim), x.dtype(), x.device());
         if offset == 0 {
-            let buffer = |x: &Tensor| Tensor::zeros((1, total, heads, dim), x.dtype(), x.device());
-            *cache = Some(Self { k: buffer(key)?, v: buffer(value)?, start: 0 });
+            // Until direct attention starts, packed V and the FP32 probabilities also need space.
+            let rows = total.min(GemmaBackend::OMNI_DIRECT_AFTER);
+            *cache = Some(Self { k: buffer(key, rows)?, v: buffer(value, rows)?, start: 0 });
         }
-        let storage = cache.as_ref().context("missing global Omni document cache")?;
+        let storage = cache.as_mut().context("missing global Omni document cache")?;
+        if end > storage.k.dim(1)? {
+            // Grow once, releasing the old K before allocating the full V.
+            for prefix in [&mut storage.k, &mut storage.v] {
+                let full = buffer(prefix, total)?;
+                full.slice_set(&prefix.narrow(1, 0, offset)?, 1, 0)?;
+                *prefix = full;
+            }
+        }
         storage.k.slice_set(key, 1, offset)?;
         storage.v.slice_set(value, 1, offset)?;
-        let end = offset + n;
         Ok(Self { k: storage.k.narrow(1, 0, end)?, v: storage.v.narrow(1, 0, end)?, start: 0 })
     }
 }
@@ -819,7 +829,6 @@ impl GemmaBackend {
     const LONG_PROMPT: usize = 4096;
     // Two-way collapse limit for Omni, independent of Compact chunk sizes.
     const OMNI_LONG_LIMIT: usize = 4096;
-    #[cfg(feature = "cuda")]
     const OMNI_DIRECT_AFTER: usize = 32_768;
     const OMNI_DOCUMENT_LIMIT: usize = 131_072;
 
@@ -1689,7 +1698,7 @@ impl GemmaBackend {
                 })?
             };
             // From the third chunk onward concatenation would repeatedly copy past rows.
-            let document_cache = document_cache && !c.sliding && c.head_dim == 512 && c.kv_heads <= 2;
+            let global_cache = document_cache && !c.sliding && c.head_dim == 512 && c.kv_heads <= 2;
             let kv = if c.shared_kv {
                 active[c.kv_source].as_ref().context("Gemma KV producer not run")?.clone()
             } else {
@@ -1706,7 +1715,7 @@ impl GemmaBackend {
                 drop(shared);
                 let key = self.rotate(&key, l.k_norm.as_ref(), rotary, 0)?;
                 let value = self.decoder_norm(&value, None, self.cfg.rms_eps)?;
-                if document_cache {
+                if global_cache {
                     Kv::append_document(&mut cache[i], &key, &value, offset, prompt.total_tokens)?
                 } else if let Some(past) = &cache[i] {
                     Kv {
@@ -1737,15 +1746,21 @@ impl GemmaBackend {
             drop(query);
             if c.shared_kv || !cache_next {
                 cache[i] = None;
-            } else if !document_cache {
-                let keep =
-                    if c.sliding { kv.k.dim(1)?.min(self.cfg.sliding_window.saturating_sub(1)) } else { kv.k.dim(1)? };
-                let skip = kv.k.dim(1)? - keep;
-                cache[i] = Some(Kv {
-                    k: kv.k.narrow(1, skip, keep)?.contiguous()?,
-                    v: kv.v.narrow(1, skip, keep)?.contiguous()?,
-                    start: kv.start + skip,
-                });
+            } else if !global_cache {
+                let len = kv.k.dim(1)?;
+                let keep = if c.sliding { len.min(window.saturating_sub(1)) } else { len };
+                let skip = len - keep;
+                let copy_tail = document_cache && prompt.total_tokens > Self::OMNI_DIRECT_AFTER && skip > 0 && keep > 0;
+                let retain = |x: &Tensor| {
+                    let tail = x.narrow(1, skip, keep)?;
+                    if copy_tail {
+                        // A contiguous sliding window view still keeps the entire chunk alive.
+                        tail.force_contiguous()
+                    } else {
+                        tail.contiguous()
+                    }
+                };
+                cache[i] = Some(Kv { k: retain(&kv.k)?, v: retain(&kv.v)?, start: kv.start + skip });
             }
             if !discard_kv && self.cfg.layers.iter().any(|other| other.shared_kv && other.kv_source == i) {
                 active[i] = Some(kv);
