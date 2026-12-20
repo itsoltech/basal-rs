@@ -235,6 +235,96 @@ pub(crate) fn attention_pack(x: &Tensor, heads: usize, transpose: bool) -> Resul
     x.contiguous()?.apply_op1_no_bwd(&AttentionPack { heads, transpose })
 }
 
+/// Unscaled QK^T for Gemma. Q and K are already BF16 after RoPE. Keep
+/// the accumulator and the score matrix in FP32, including the GEMM store.
+struct OmniScores {
+    keys: std::ops::Range<usize>,
+}
+
+impl CustomOp2 for OmniScores {
+    fn name(&self) -> &'static str {
+        "gemma-omni-scores"
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("Omni scores require CUDA BF16")
+    }
+
+    fn cuda_fwd(&self, q: &CudaStorage, ql: &Layout, k: &CudaStorage, kl: &Layout) -> Result<(CudaStorage, Shape)> {
+        use candle_core::cuda_backend::cudarc::{
+            cublas::{result, sys},
+            driver::{DevicePtr, DevicePtrMut},
+        };
+        let (matrices, rows, dim) = ql.shape().dims3()?;
+        let (km, tokens, width) = kl.shape().dims3()?;
+        let keys = self.keys.len();
+        // Even a full batch has at most 32 KV matrices (two heads per
+        // prompt). A query tile has at most 512 rows per grouped head.
+        if !(1..=32).contains(&matrices)
+            || !(1..=4096).contains(&rows)
+            || !matches!(dim, 256 | 512)
+            || km != matrices
+            || width != dim
+            || keys == 0
+            || self.keys.end > tokens
+            || tokens > 4096
+            || matrices * rows * keys > (128 << 20) / std::mem::size_of::<f32>()
+            || !q.device.same_device(&k.device)
+        {
+            candle_core::bail!("invalid Omni QK tile");
+        }
+        let dev = q.device.clone();
+        let stream = dev.cuda_stream();
+        let handle = dev.cublas_handle();
+        let query = view::<half::bf16>(q, ql)?;
+        let key = view::<half::bf16>(k, kl)?.slice(self.keys.start * dim..);
+        // SAFETY: beta=0 and the same-stream GEMM fills this entire owned allocation before use.
+        let mut output = unsafe { dev.alloc::<f32>(matrices * rows * keys)? };
+        let (qp, _qguard) = query.device_ptr(&stream);
+        let (kp, _kguard) = key.device_ptr(&stream);
+        let (out, guard) = output.device_ptr_mut(&stream);
+        let (alpha, beta) = (1.0_f32, 0.0_f32);
+        // SAFETY: contiguous BF16 views on one device, with the key range inside every matrix.
+        // cuBLAS sees column-major K^T Q. K retains the full token stride between KV heads.
+        // The layout bounds above keep sizes and strides within i32 and each product owns a disjoint FP32 output.
+        // Host scalars and device guards live through enqueue on Candle's unchanged handle and stream.
+        unsafe {
+            result::gemm_strided_batched_ex(
+                *handle.handle(),
+                sys::cublasOperation_t::CUBLAS_OP_T,
+                sys::cublasOperation_t::CUBLAS_OP_N,
+                keys as i32,
+                rows as i32,
+                dim as i32,
+                (&alpha as *const f32).cast(),
+                kp as *const _,
+                sys::cudaDataType::CUDA_R_16BF,
+                dim as i32,
+                (tokens * dim) as i64,
+                qp as *const _,
+                sys::cudaDataType::CUDA_R_16BF,
+                dim as i32,
+                (rows * dim) as i64,
+                (&beta as *const f32).cast(),
+                out as *mut _,
+                sys::cudaDataType::CUDA_R_32F,
+                keys as i32,
+                (keys * rows) as i64,
+                matrices as i32,
+                sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            )
+        }
+        .w()?;
+        drop(guard);
+        Ok((CudaStorage::wrap_cuda_slice(output, dev), (matrices, rows, keys).into()))
+    }
+}
+
+pub(crate) fn omni_scores(q: &Tensor, k: &Tensor, keys: std::ops::Range<usize>) -> Result<Tensor> {
+    q.apply_op2_no_bwd(k, &OmniScores { keys })
+}
+
 struct ExpertAttention {
     window: usize,
     two_way: bool,

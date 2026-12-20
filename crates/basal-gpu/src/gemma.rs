@@ -795,6 +795,8 @@ impl GemmaBackend {
     }
 
     const LONG_PROMPT: usize = 4096;
+    // Versioned limit for GemmaOmniV2, independent of Compact chunk sizes.
+    const OMNI_LONG_LIMIT: usize = 4096;
 
     // Compact runs one unpadded prompt. The raw Q projection and the post-attention
     // residual each own their storage, and each block reads only the rows it replaces.
@@ -1216,6 +1218,58 @@ impl GemmaBackend {
         Ok((key, value, query))
     }
 
+    // Full two-way text prefill. Pack the GQA group into query rows so each
+    // prompt/KV head needs just one K and V matrix for both batched products.
+    #[cfg(feature = "cuda")]
+    fn omni_long_attention(
+        &self,
+        q: &Tensor,
+        kv: &Kv,
+        c: &GemmaLayerConfig,
+        mask: &AttentionMask<'_>,
+    ) -> Result<Tensor> {
+        let (batch, n, heads, dim) = q.dims4()?;
+        let matrices = batch * c.kv_heads;
+        let group = heads / c.kv_heads;
+        let key = kv.k.transpose(1, 2)?.reshape((matrices, n, dim))?;
+        let value = crate::gemma_ops::attention_pack(&kv.v, c.kv_heads, false)?;
+        // At most 4096 tokens across the batch and eight query heads, so
+        // each FP32 score/probability tile is at most 64 MiB (512 rows/head).
+        let tile = if c.sliding { 256 } else { QUERY_TILE };
+        let mut tiles = Vec::with_capacity(n.div_ceil(tile));
+        for start in (0..n).step_by(tile) {
+            let len = tile.min(n - start);
+            // Keep at most one extra key on the left to align the window.
+            // The per-row causal mask also hides right padding from live queries.
+            let (first, end) =
+                if c.sliding { (start.saturating_sub(self.cfg.sliding_window), start + len) } else { (0, n) };
+            let keys = end - first;
+            let query = q.narrow(1, start, len)?.transpose(1, 2)?.reshape((matrices, group * len, dim))?;
+            let scores =
+                crate::gemma_ops::omni_scores(&query, &key, first..end)?.reshape((batch * heads, len, keys))?;
+            drop(query);
+            let probs = if c.sliding {
+                crate::fused::gemma_masked_softmax(
+                    &scores,
+                    mask.device_groups,
+                    crate::fused::GemmaMask {
+                        query_start: start,
+                        key_start: first,
+                        window: self.cfg.sliding_window,
+                        use_groups: false,
+                    },
+                )?
+            } else {
+                self.attention_probs(&scores, kv, c, 0, mask, start)?
+            };
+            drop(scores);
+            let probs = probs.reshape((matrices, group * len, keys))?;
+            let out = probs.matmul(&value.narrow(1, first, keys)?)?;
+            tiles.push(out.reshape((batch, heads, len, dim))?.transpose(1, 2)?.to_dtype(q.dtype())?);
+        }
+        Ok(Tensor::cat(&tiles, 1)?.reshape((batch, n, heads * dim))?)
+    }
+
     fn attention(
         &self,
         q: &Tensor,
@@ -1239,6 +1293,28 @@ impl GemmaBackend {
         // keeps each matrix independent. Media prompts are restricted to batch=1 in step.
         // The tile bound below includes the full batch, so score workspace stays bounded.
         let k_len = kv.k.dim(1)?;
+        #[cfg(feature = "cuda")]
+        if self.ops == GemmaOps::OmniLongBf16
+            && mask.two_way
+            && !mask.last_only
+            && !mask.has_image_groups
+            && mask.positions.is_none()
+            && offset == 0
+            && kv.start == 0
+            && n == k_len
+            && (257..=Self::LONG_PROMPT).contains(&n)
+            && batch <= Self::LONG_PROMPT / n
+            && attention_dtype == DType::F32
+            && q.dtype() == DType::BF16
+            && kv.k.dtype() == DType::BF16
+            && kv.v.dtype() == DType::BF16
+            && c.heads == 8
+            && matches!((self.cfg.hidden, c.kv_heads), (1536, 1) | (2560, 2))
+            && matches!((c.sliding, c.head_dim), (true, 256) | (false, 512))
+            && self.cfg.sliding_window == 512
+        {
+            return self.omni_long_attention(q, kv, c, mask);
+        }
         #[cfg(feature = "cuda")]
         if self.expert_fused()
             && batch == 1
@@ -1471,7 +1547,7 @@ impl GemmaBackend {
         let (batch, tokens, _) = x.dims3()?;
         let collapse_limit = match self.ops {
             GemmaOps::OmniBf16 => self.cfg.sliding_window.min(256),
-            GemmaOps::OmniLongBf16 => Self::LONG_PROMPT,
+            GemmaOps::OmniLongBf16 => Self::OMNI_LONG_LIMIT,
             _ => 0,
         };
         let collapse = prompt.two_way

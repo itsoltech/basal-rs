@@ -50,7 +50,7 @@ pub(crate) struct ModelOptions {
     #[arg(long)]
     #[serde(default)]
     pub omni_last_token: bool,
-    /// Extend the Omni BF16 profile through 4096 two-way tokens (changes numerics)
+    /// Extend the Omni BF16 profile through 4096 two-way tokens (changes numerics, requires --table-offload on)
     #[arg(long, conflicts_with = "omni_last_token")]
     #[serde(default)]
     pub omni_long_token: bool,
