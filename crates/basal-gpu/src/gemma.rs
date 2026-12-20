@@ -272,22 +272,7 @@ impl GemmaBackend {
         cfg.validate()?;
         let dev = crate::gpu_device(device)?;
         ensure!(dev.is_cuda() || dev.is_metal(), "Gemma 4 requires CUDA or Metal");
-        let backend = Self::load_on(
-            dir,
-            cfg,
-            precision,
-            readout,
-            dev,
-            device,
-            placement,
-            0..cfg.layers.len(),
-            Lineage::default(),
-        );
-        if crate::METAL_BACKEND && precision == Precision::Bf16 {
-            backend.context("loading Gemma on Metal (BF16 requires compatible hardware and Metal shaders on macOS 14+)")
-        } else {
-            backend
-        }
+        Self::load_on(dir, cfg, precision, readout, dev, device, placement, 0..cfg.layers.len(), Lineage::default())
     }
 
     #[expect(clippy::too_many_arguments, reason = "validated per-stage load placement and arithmetic")]
@@ -2427,7 +2412,7 @@ impl Backend for GemmaBackend {
             "fused_value_norm":self.optimized(), "fused_gelu_mul":self.optimized(),
             "fused_layer_scale":self.optimized(), "text_padding_multiple":if self.optimized() {8} else {32},
             "chunk_kv_retention":if self.discard_unused_kv() {"continuation chunks only"} else {"original"},
-            "attention_accumulation":"F32", "softmax":if metal {"F32 with positional masks on Metal"} else {"F32 with positional masks on CUDA"}, "query_tile_max":QUERY_TILE,
+            "attention_accumulation":"F32", "softmax":if metal {"F32 with dense masks on Metal"} else {"F32 with positional masks on CUDA"}, "query_tile_max":QUERY_TILE,
             "score_workspace_mib":self.ops.score_mib(), "long_attention":"unique GQA K/V", "prefill_chunk":self.ops.prefill_chunk(),
             "short_attention_batch":if self.optimized() {32} else {1}, "text_bucket_tokens":32,
             "text_batch_max":32, "text_batch_tokens_max":8192,

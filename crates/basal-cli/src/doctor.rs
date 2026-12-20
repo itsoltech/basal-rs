@@ -815,10 +815,12 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
                     Some(WeightBytes::gpu_only(bytes))
                 };
                 for d in placement.instances().into_iter().flatten() {
-                    let bytes =
-                        estimate.map(|b| if basal_gpu::METAL_BACKEND { b.gpu.saturating_add(b.host) } else { b.gpu });
-                    resident.entry(d).or_default().add(bytes);
-                    if !basal_gpu::METAL_BACKEND && m.model_options.gemma_host_layers.unwrap_or(0) > 0 {
+                    // Only Metal allocations count towards its recommended working set.
+                    resident.entry(d).or_default().add(estimate.map(|b| b.gpu));
+                    if basal_gpu::METAL_BACKEND {
+                        // Both CPU and GPU allocations use the same physical RAM.
+                        host.add(estimate.map(|b| b.gpu.saturating_add(b.host)));
+                    } else if m.model_options.gemma_host_layers.unwrap_or(0) > 0 {
                         host.add(estimate.map(|b| b.host));
                     }
                 }
@@ -876,17 +878,22 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             r.ok("models", format!("{model}: {} replicas on devices {devices:?} ({})", devices.len(), kinds[0].name));
         }
     }
-    host.report_gap(r, "Host RAM");
+    host.report_gap(r, if basal_gpu::METAL_BACKEND { "Unified memory" } else { "Host RAM" });
     if host.known > 0 {
         if let Some(total) = memory_bytes().filter(|&total| host.known > total) {
+            let (weights, advice) = if basal_gpu::METAL_BACKEND {
+                ("CPU and GPU weights", "serve fewer or smaller models")
+            } else {
+                ("offloaded weights", "lower `gemma_host_layers` or serve fewer replicas or models")
+            };
             r.warn(
                 "models",
                 format!(
-                    "offloaded weights alone need ~{:.2} GiB of RAM, {:.2} GiB installed",
+                    "{weights} alone need ~{:.2} GiB of RAM, {:.2} GiB installed",
                     host.known as f64 / GIB,
                     total as f64 / GIB
                 ),
-                "lower `gemma_host_layers` or serve fewer replicas or models",
+                advice,
             );
         }
     }
