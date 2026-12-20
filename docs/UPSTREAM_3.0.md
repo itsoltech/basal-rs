@@ -28,10 +28,46 @@ Dla Omni 2.0 Nano i Mini dostępne są też tekstowe tryby z upstreamu 3.0.7.
 [Instrukcja Edge](EDGE.md) opisuje wybór między lokalnym GGUF a checkpointem
 safetensors z tabelami na hoście, konfigurację YAML oraz dobór kalibracji.
 
+## Apple Silicon
+
+W [kompilacji z bieżących źródeł](../README.md#budowanie) macOS wybiera Metal
+i urządzenie 0. Poniższe polecenia uruchamiają osobne serwery. Obsługa nowych
+modeli na Macu jest eksperymentalna. Nie potwierdziliśmy jeszcze wyników,
+wydajności ani wymaganej pamięci na sprzęcie Apple.
+
+```sh
+basal serve --model 3.0-mini
+basal serve --model omni-2.0-nano --table-offload on
+basal serve --model omni-2.0-mini --media
+basal serve --model cortex-1.0-max-compact
+```
+
+| Rodzina | Domyślna precyzja na Metal | Ograniczenia |
+|---|---|---|
+| Bielik 3.0 | FP16 | Wejście tekstowe. |
+| [Pico](PICO.md) | FP32 | Tekst. Można wybrać FP16. |
+| [Omni](OMNI.md) | Dekoder BF16, kodery obrazu i audio FP32 | Dla tekstu w Nano i Mini 2.0 opcja `--table-offload on` wczytuje z pliku wybrane wiersze osadzeń. Wyłącz ją przy `--media`. |
+| Cortex 1.0 | BF16 | Tekst. Max Compact i Expert Compact wymagają BF16. |
+
+Dla Gemmy zalecamy macOS 14 lub nowszy z obsługą BF16 w Metal.
+CPU i GPU korzystają ze wspólnej pamięci. Silnik rozwija wagi [U1](U1.md)
+przy ładowaniu. W Expert Compact dotyczy to także wszystkich ekspertów.
+Rozmiar pliku Compact może więc znacznie zaniżać pamięć potrzebną do pracy.
+Do wag dolicz bufory robocze, kontekst i ewentualne kodery mediów.
+
+Max Compact i Expert Compact zapisują w `varloop_options.basal_rs`
+`backend: metal` oraz `u1_gemm: dense`. Przy kalibracji dla CUDA silnik zachowuje
+temperatury i wyłącza progi. Z `--strict-calibration` odrzuca taką konfigurację.
+Reguły decyzyjne muszą odpowiadać rzeczywistemu trybowi wykonania.
+
+Zostaw `quantization: none` i `state_cache_mb: 0`. Metal nie używa profilu
+Omni v5 ani jego `recheck`. W8A16 (`--mode int8`), fuzje U1, FP8, podział warstw
+i repliki wymagają CUDA. [Edge z GGUF](EDGE.md) korzysta z oddzielnej biblioteki.
+
 ## Max Compact i Expert Compact
 
-Oba modele wymagają jednej [karty NVIDIA z CUDA](INSTALL.md#linux-x86_64-nvidia-i-macos-bez-homebrew)
-i BF16. Ich obsługa pojawiła się po wydaniu basal-rs 0.1.18.
+Oba modele wymagają jednego GPU z BF16. Dla [Apple Silicon](#apple-silicon)
+obowiązują opisane wyżej zasady pamięci i kalibracji. Poniższe wyniki dotyczą CUDA.
 Po [kompilacji CUDA](../README.md#budowanie) wybierz jedno z poniższych
 poleceń. Opcjonalne `--device N` wskazuje kartę.
 
@@ -55,12 +91,12 @@ wyniosła 3,96 punktu procentowego. W jednym przypadku tylko Rust przekroczył
 próg 0,90. Przed włączeniem automatyzacji sprawdź progi na własnych danych.
 
 - Użyj `dtype: auto` lub `dtype: bf16` z domyślnymi `quantization: none` i
-  `state_cache_mb: 0`. Silnik automatycznie wybiera `fused` dla spakowanych
+  `state_cache_mb: 0`. Na CUDA silnik automatycznie wybiera `fused` dla spakowanych
   wag [U1](U1.md). Nie włączaj `BASAL_GEMMA_FP8`, `--inference-mode balanced`,
   `--media`, `--replica-devices` ani `--layer-split`.
 - Expert Compact trzyma wszystkich ekspertów na GPU i wymaga `gemma_host_layers: 0`.
   W Max Compact można [przenieść MLP do RAM](U1.md#wagi-mlp-w-ram-i-kalibracja).
-- Użyj `CALIBRATION.json` z tej samej rewizji i domyślnego `--orders 1`.
+- Na CUDA użyj `CALIBRATION.json` z tej samej rewizji i domyślnego `--orders 1`.
   `--strict-calibration` odrzuca niedopasowaną kalibrację. Zasady porównania
   z grafem CUDA BF16 opisuje [eksport referencji](BENCHMARKS.md#cortex-compact).
 
@@ -80,7 +116,7 @@ opisuje wszystkie 20 poleceń, wymagania sprzętowe i dodatkowe pakiety.
 | HTTP i media | Rust udostępnia `/v1/capabilities`, multipart, cache odpowiedzi z TTL i [klasyfikację czatu](CHAT.md). Może też przekazywać czat do osobnego serwera. Zarządzanie procesem vLLM zapewnia `serve-upstream`. |
 | Ponowny odczyt i routing | Rust wykonuje warunkowy drugi odczyt tekstu i obrazów. `basal router` uruchamia w Pythonie kaskady, eskalację, łączenie odpowiedzi i model zapasowy. |
 | Obliczenia i pamięć | Rust udostępnia [FP8 row](FP8.md), [U1 W4A16](U1.md) i [cache stanu Llama](STATE_CACHE.md). Wybór dodatkowych trybów VarLoop, LoopCD, V6/V7, `dual`, `prefix_bidir` i izolacji opcji wymaga zgodnego modelu oraz `serve-upstream`. |
-| Omni 2.0 Nano i Mini | [Edge](EDGE.md) wywołuje bibliotekę upstream przez ABI 1. Backend CUDA basal-rs obsługuje tabele na hoście i W8A16 dla Mini od SM80. |
+| Omni 2.0 Nano i Mini | [Edge](EDGE.md) wywołuje bibliotekę upstream przez ABI 1. CUDA i Metal obsługują tabele na hoście. W8A16 dla Mini wymaga CUDA od SM80. |
 | Nawigacja | [MCP w Rust](MCP.md) obsługuje `navigate` i `read_page` przez HTTP i stdio. Budowanie drzewa i czytanie PDF przez `basal navigate` wymaga Pythona. |
 | Trening i narzędzia | Trening LoRA, adaptery, interpolację, eksport GGUF, `selfcheck`, `agree` i `viz` wykonują oryginalne narzędzia Pythona. Serwer Rust czyta GGUF wyłącznie w trybie Edge. Nie przyjmuje dystrybucji MLX ani ModelOpt FP8. |
 

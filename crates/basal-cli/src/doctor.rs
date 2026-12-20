@@ -623,8 +623,16 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             );
         }
         let table_estimate = if options.is_edge() || options.wants_tables() {
-            if options.wants_tables() && !cuda {
-                r.fail("models", format!("{}: table offload requires CUDA", config::describe(m)), "use a CUDA build");
+            if options.is_w8a16() && !cuda {
+                r.fail("models", format!("{}: int8 requires CUDA", config::describe(m)), "use dense weights");
+                continue;
+            }
+            if options.wants_tables() && !cuda && !basal_gpu::METAL_BACKEND {
+                r.fail(
+                    "models",
+                    format!("{}: table offload requires CUDA or Metal", config::describe(m)),
+                    "use a CUDA or Metal build",
+                );
                 continue;
             }
             let dir = m.path.as_deref().or(snapshot.as_deref());
@@ -644,13 +652,19 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
         } else {
             None
         };
+        if entry.is_some_and(|e| e.id == crate::models::ModelId::OmniPico) && m.dtype != "auto" {
+            if let Err(e) = basal_gpu::Precision::parse(&m.dtype).and_then(config::check_pico_precision) {
+                r.fail("models", format!("{}: {e:#}", config::describe(m)), "use dtype auto");
+                continue;
+            }
+        }
         let packed = entry.filter(|e| e.requires_u1());
         if let Some(entry) = packed {
             if let Err(e) = m.check_compact(entry.name(), cuda) {
                 r.fail(
                     "models",
                     format!("{}: {e:#}", config::describe(m)),
-                    "use one CUDA device with dtype auto or bf16 and the default Compact settings",
+                    "use one CUDA or Metal device with dtype auto or bf16 and the default Compact settings",
                 );
                 continue;
             }
@@ -786,8 +800,8 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             None => {
                 let estimate = if options.wants_tables() {
                     table_estimate
-                } else if cuda && quantization == basal_gpu::Quantization::None {
-                    cuda_weight_bytes(r, m, model_dir.as_deref(), packed, bytes)
+                } else if (cuda || basal_gpu::METAL_BACKEND) && quantization == basal_gpu::Quantization::None {
+                    gpu_weight_bytes(r, m, model_dir.as_deref(), packed, bytes)
                         .inspect_err(|e| {
                             let message = format!("{}: weight estimate unavailable ({e:#})", config::describe(m));
                             if packed.is_some() && model_dir.is_some() {
@@ -801,8 +815,10 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
                     Some(WeightBytes::gpu_only(bytes))
                 };
                 for d in placement.instances().into_iter().flatten() {
-                    resident.entry(d).or_default().add(estimate.map(|b| b.gpu));
-                    if m.model_options.gemma_host_layers.unwrap_or(0) > 0 {
+                    let bytes =
+                        estimate.map(|b| if basal_gpu::METAL_BACKEND { b.gpu.saturating_add(b.host) } else { b.gpu });
+                    resident.entry(d).or_default().add(bytes);
+                    if !basal_gpu::METAL_BACKEND && m.model_options.gemma_host_layers.unwrap_or(0) > 0 {
                         host.add(estimate.map(|b| b.host));
                     }
                 }
@@ -1040,7 +1056,7 @@ fn check_omni(
         return Ok(None);
     }
     let Some(tables) = tables else {
-        r.info("models", format!("{model}: cannot resolve table_offload auto without CUDA device capacity"));
+        r.info("models", format!("{model}: cannot resolve table_offload auto without GPU capacity"));
         return Ok(None);
     };
     let precision = basal_gpu::model_precision(m.model_options.effective_dtype(&m.dtype), &arch)?;
@@ -1053,7 +1069,7 @@ fn check_omni(
     r.info(
         "models",
         format!(
-            "{model}: {mode}, decoder matrices ~{:.2} GiB on CUDA \
+            "{model}: {mode}, decoder matrices ~{:.2} GiB on GPU \
              (estimate excludes norms, OS page cache and temporary buffers)",
             bytes.gpu as f64 / GIB
         ),
@@ -1137,7 +1153,7 @@ fn missing_cortex_file(dir: &Path, entry: &CatalogEntry) -> Result<Option<String
 }
 
 /// For packed or host-backed models the download size cannot stand in for resident weights.
-fn cuda_weight_bytes(
+fn gpu_weight_bytes(
     r: &mut Report,
     m: &config::ModelConfig,
     dir: Option<&Path>,
@@ -1149,7 +1165,7 @@ fn cuda_weight_bytes(
         anyhow::ensure!(host_layers == 0 && packed.is_none() && checkpoint > 0, "model metadata not downloaded");
         return Ok(WeightBytes::gpu_only(checkpoint));
     };
-    if basal_core::manifest::TwoWay::load(dir)?.is_none() {
+    if !basal_gpu::METAL_BACKEND && basal_core::manifest::TwoWay::load(dir)?.is_none() {
         anyhow::ensure!(packed.is_none(), "packed Cortex requires two_way");
         return Ok(WeightBytes::gpu_only(checkpoint));
     }
@@ -1168,10 +1184,13 @@ fn cuda_weight_bytes(
     // Gemma auto selects BF16 or FP16, both with the same storage size.
     let precision = basal_gpu::model_precision(m.model_options.effective_dtype(&m.dtype), &arch)?;
     let bytes = crate::benchmark::gemma_decoder_bytes(cfg, gauge.as_ref(), host_layers, precision)?;
+    if basal_gpu::METAL_BACKEND && m.media {
+        return bytes.with_metal_encoders(checkpoint);
+    }
     r.info(
         "models",
         format!(
-            "{}: decoder matrices per replica ~{:.2} GiB on CUDA, ~{:.2} GiB in host RAM \
+            "{}: decoder matrices per replica ~{:.2} GiB on GPU, ~{:.2} GiB in host RAM \
              (excludes media, VarLoop, norms and temporary buffers)",
             config::describe(m),
             bytes.gpu as f64 / GIB,

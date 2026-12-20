@@ -66,6 +66,7 @@ impl Layer {
 
 struct Weights {
     varloop: Option<varloop::VarLoop>,
+    u1_host_mlp_layers: Vec<usize>,
     #[cfg(feature = "cuda")]
     empty_mask_group: Tensor,
     embed: Option<packed::Embedding>,
@@ -123,7 +124,7 @@ impl Kv {
 
 pub struct GemmaBackend {
     pub(crate) dev: Device,
-    /// The CUDA ordinal `dev` was opened with ([`crate::gpu_device`]).
+    /// The GPU ordinal `dev` was opened with ([`crate::gpu_device`]).
     pub(crate) device: usize,
     cfg: GemmaConfig,
     two_way: Option<TwoWay>,
@@ -269,10 +270,24 @@ impl GemmaBackend {
         placement: Placement,
     ) -> Result<Self> {
         cfg.validate()?;
-        ensure!(cfg!(feature = "cuda"), "Gemma 4 currently requires the CUDA backend");
         let dev = crate::gpu_device(device)?;
-        ensure!(dev.is_cuda(), "Gemma 4 currently requires the CUDA backend");
-        Self::load_on(dir, cfg, precision, readout, dev, device, placement, 0..cfg.layers.len(), Lineage::default())
+        ensure!(dev.is_cuda() || dev.is_metal(), "Gemma 4 requires CUDA or Metal");
+        let backend = Self::load_on(
+            dir,
+            cfg,
+            precision,
+            readout,
+            dev,
+            device,
+            placement,
+            0..cfg.layers.len(),
+            Lineage::default(),
+        );
+        if crate::METAL_BACKEND && precision == Precision::Bf16 {
+            backend.context("loading Gemma on Metal (BF16 requires compatible hardware and Metal shaders on macOS 14+)")
+        } else {
+            backend
+        }
     }
 
     #[expect(clippy::too_many_arguments, reason = "validated per-stage load placement and arithmetic")]
@@ -294,6 +309,7 @@ impl GemmaBackend {
         };
         let table_offload = matches!(placement, Placement::Offloaded { .. });
         let w8a16 = matches!(placement, Placement::Offloaded { w8a16: true });
+        ensure!(!w8a16 || dev.is_cuda(), "W8A16 requires CUDA");
         #[cfg(feature = "cuda")]
         if w8a16 {
             use candle_core::cuda_backend::WrapErr;
@@ -309,11 +325,8 @@ impl GemmaBackend {
         let packed = packed::PackedWeights::open(dir, cfg)?;
         let chunk_long = packed.as_ref().is_some_and(packed::PackedWeights::chunk_long);
         let experts = packed.as_ref().filter(|weights| weights.packed_experts());
-        ensure!(
-            !chunk_long || (dev.is_cuda() && precision.compute() == DType::BF16),
-            "Max Compact and Expert Compact require CUDA BF16"
-        );
-        ensure!(experts.is_none() || host_layers == 0, "Expert Compact requires all experts on CUDA");
+        ensure!(!chunk_long || precision == Precision::Bf16, "Max Compact and Expert Compact require BF16");
+        ensure!(experts.is_none() || host_layers == 0, "Expert Compact requires all experts on the GPU");
         #[cfg(feature = "cuda")]
         let fp8_layers = fp8::layers(cfg, &dev, two_way.is_some(), precision, host_layers, packed.as_ref())?;
         let varloop = if cfg.text_only {
@@ -489,13 +502,19 @@ impl GemmaBackend {
         );
         let packed_ple = cfg.layers.len().checked_mul(cfg.per_layer_input).context("PLE dimension overflow")?;
         let encoders = if media {
-            // FP16 is a decoder precision; media towers retain their original BF16 weights and bounds.
-            Some(crate::gemma_encoders::Encoders::load(cfg, &|name, shape| load_as(name, shape, DType::BF16))?)
+            // Convert on the host for Metal, including clip bounds and image positions.
+            let dtype = if dev.is_metal() { DType::F32 } else { DType::BF16 };
+            Some(crate::gemma_encoders::Encoders::load(cfg, &|name, shape| load_as(name, shape, dtype))?)
         } else {
             None
         };
+        // Metal expands U1 into dense matrices, so the loaded projection no longer identifies U1.
+        let u1_host_mlp_layers = (0..host_layers)
+            .filter(|&i| cfg.moe.is_none() && packed.as_ref().is_some_and(|p| p.is_u1_layer(i)))
+            .collect();
         let weights = Weights {
             varloop,
+            u1_host_mlp_layers,
             w8a16,
             #[cfg(feature = "cuda")]
             lt: match (&dev, precision.compute()) {
@@ -1468,7 +1487,7 @@ impl GemmaBackend {
             if let Some(moe) = &self.cfg.moe {
                 width = width.max(2 * moe.intermediate);
             }
-            ensure!(n <= i32::MAX as usize / width, "Gemma whole prompt exceeds CUDA indexing range");
+            ensure!(n <= i32::MAX as usize / width, "Gemma whole prompt exceeds device indexing range");
         }
         let (mut x, ple) = {
             let dt = self.precision.compute();
@@ -2108,6 +2127,14 @@ impl GemmaBackend {
         }
         Ok(output)
     }
+    fn encoder_dtype(&self) -> DType {
+        if self.dev.is_metal() || self.precision == Precision::F32 {
+            DType::F32
+        } else {
+            DType::BF16
+        }
+    }
+
     fn begin_media_on(&mut self, media: &basal_core::media::ProcessedMedia, gates: &mut StageGates<'_>) -> Result<()> {
         gates.switch_to(0)?;
         let encoders = self.weights.get().encoders.as_ref().context("media encoders not enabled")?;
@@ -2120,13 +2147,8 @@ impl GemmaBackend {
             ensure!(values.iter().all(|v| v.is_finite()), "non-finite media features");
             // background work may stop or yield between encoder blocks; online classes keep one checkpoint per item
             let mut between_blocks = || gates.background_checkpoint();
-            let features = encoders.encode(
-                item,
-                if self.precision == Precision::F16 { DType::BF16 } else { self.precision.compute() },
-                &self.dev,
-                self.attention_dtype,
-                &mut between_blocks,
-            )?;
+            let features =
+                encoders.encode(item, self.encoder_dtype(), &self.dev, self.attention_dtype, &mut between_blocks)?;
             encoded.push((item.kind(), features));
             gates.checkpoint()?;
         }
@@ -2398,19 +2420,20 @@ impl Backend for GemmaBackend {
         gates.end(result)
     }
     fn describe(&self) -> Value {
-        let mut description = json!({"backend":"cuda", "device": self.device, "architecture":if self.cfg.unified {"gemma4_unified"} else {"gemma4"},
+        let metal = self.dev.is_metal();
+        let mut description = json!({"backend":if metal {"metal"} else {"cuda"}, "device": self.device, "architecture":if self.cfg.unified {"gemma4_unified"} else {"gemma4"},
             "precision":format!("{:?}",self.precision), "attention_products":format!("{:?}",self.attention_dtype),
             "fused_weighted_norm":self.optimized(), "fused_rope":self.optimized(),
             "fused_value_norm":self.optimized(), "fused_gelu_mul":self.optimized(),
             "fused_layer_scale":self.optimized(), "text_padding_multiple":if self.optimized() {8} else {32},
             "chunk_kv_retention":if self.discard_unused_kv() {"continuation chunks only"} else {"original"},
-            "attention_accumulation":"F32", "softmax":"F32 with positional masks on CUDA", "query_tile_max":QUERY_TILE,
+            "attention_accumulation":"F32", "softmax":if metal {"F32 with positional masks on Metal"} else {"F32 with positional masks on CUDA"}, "query_tile_max":QUERY_TILE,
             "score_workspace_mib":self.ops.score_mib(), "long_attention":"unique GQA K/V", "prefill_chunk":self.ops.prefill_chunk(),
             "short_attention_batch":if self.optimized() {32} else {1}, "text_bucket_tokens":32,
             "text_batch_max":32, "text_batch_tokens_max":8192,
-            "gemm":"covered invariant table shapes share a GEMM; otherwise fixed per-prompt GEMMs",
+            "gemm":if metal {"Candle Metal"} else {"covered invariant table shapes share a GEMM; otherwise fixed per-prompt GEMMs"},
             "readout":"FP32 code rows, final logit softcap", "state_cache":false,
-            "encoder_weights":"BF16", "encoder_compute":if self.precision==Precision::F32 {"F32"} else {"BF16"}});
+            "encoder_weights":if metal {"F32"} else {"BF16"}, "encoder_compute":format!("{:?}",self.encoder_dtype())});
         if let Some(limits) = self.two_way {
             description["two_way"] = json!({"max_prompt":limits.max_prompt,"max_record":limits.max_record,
                 "global_attention":"whole prompt excluding padding", "sliding_attention":"causal text",
@@ -2427,24 +2450,14 @@ impl Backend for GemmaBackend {
             description["gemm"] = json!("native E4M3 MMA for dense row FP8 projections");
         }
         #[cfg(feature = "cuda")]
-        {
-            // Every U1 layer keeps attention on CUDA. Its three MLP projections move together.
-            let mut fused = false;
-            let mut host_mlp = Vec::new();
-            for (i, layer) in self.range.clone().zip(&self.weights.get().layers) {
-                if let packed::Matrix::U1 { fused: mode, .. } = &layer.q {
-                    fused |= mode.is_some();
-                    if matches!(&layer.gate, packed::Matrix::Dense(w) if w.device().is_cpu()) {
-                        host_mlp.push(i);
-                    }
-                }
-            }
-            if fused {
-                description["u1_gemm"] = json!("fused");
-            }
-            if !host_mlp.is_empty() {
-                description["u1_host_mlp_layers"] = json!(host_mlp);
-            }
+        if self.weights.get().layers.iter().any(|l| matches!(l.q, packed::Matrix::U1 { fused: Some(_), .. })) {
+            description["u1_gemm"] = json!("fused");
+        }
+        if metal && self.chunk_long {
+            description["u1_gemm"] = json!("dense");
+        }
+        if !self.weights.get().u1_host_mlp_layers.is_empty() {
+            description["u1_host_mlp_layers"] = json!(self.weights.get().u1_host_mlp_layers);
         }
         if let Some(vl) = &self.weights.get().varloop {
             description["architecture"] = json!(if self.cfg.unified { "gemma4_unified_text" } else { "gemma4_text" });
@@ -2601,7 +2614,7 @@ impl Backend for GemmaBackend {
             let Some(encoders) = self.weights.get().encoders.as_ref() else {
                 return DeviceWorkBound::Unknown("media encoders are not loaded on this model".into());
             };
-            let dt = if self.precision == Precision::F16 { DType::BF16 } else { self.precision.compute() };
+            let dt = self.encoder_dtype();
             let dims = crate::gemma_encoders::EncoderDims {
                 d: Self::bytes(dt),
                 ea: Self::bytes(self.attention_dtype),

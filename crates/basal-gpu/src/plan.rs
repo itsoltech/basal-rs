@@ -244,10 +244,12 @@ impl BackendKind {
         }
     }
 
-    /// The backend of Gemma (Omni) models: CUDA only.
+    /// Gemma uses the Candle backends only.
     pub const fn gemma() -> Self {
         if cfg!(feature = "cuda") {
             Self::Cuda
+        } else if crate::METAL_BACKEND {
+            Self::Metal
         } else {
             Self::None
         }
@@ -692,9 +694,16 @@ impl ExecutionPolicy {
                 "family": "llama", "backend": backend.as_str(), "attention": attention.as_str(),
                 "device_default": {"rule": device_default.id(), "kernels": default_kernels},
             }),
-            Self::Gemma { stages } => json!({
-                "family": "gemma", "stages": stages.iter().map(GemmaStagePolicy::identity).collect::<Vec<_>>(),
-            }),
+            Self::Gemma { stages } => {
+                let mut policy = json!({
+                    "family": "gemma", "stages": stages.iter().map(GemmaStagePolicy::identity).collect::<Vec<_>>(),
+                });
+                // Preserve existing CUDA plan digests.
+                if crate::METAL_BACKEND {
+                    policy["backend"] = json!("metal");
+                }
+                policy
+            }
         }
     }
 }

@@ -77,6 +77,8 @@ pub const BUILD_BACKEND: &str = "Metal";
 pub const BUILD_BACKEND: &str = "Intel Arc (Vulkan)";
 #[cfg(all(not(feature = "intel"), not(feature = "cuda"), not(target_os = "macos")))]
 pub const BUILD_BACKEND: &str = "no GPU backend";
+/// This build dispatches native models to Apple Metal.
+pub const METAL_BACKEND: bool = cfg!(all(target_os = "macos", not(feature = "cuda")));
 /// This build runs the Intel Vulkan backend (`intel` on Linux without `cuda`). [`BUILD_BACKEND`] is for display only.
 pub const INTEL_BACKEND: bool = cfg!(all(feature = "intel", not(feature = "cuda"), not(target_os = "macos")));
 

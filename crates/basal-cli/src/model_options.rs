@@ -50,7 +50,7 @@ pub(crate) struct ModelOptions {
     #[arg(skip)]
     #[serde(skip)]
     pub(crate) omni_document: bool,
-    /// Two-way Gemma on one CUDA GPU: keep the first N layers' MLP or expert weights and
+    /// Two-way Gemma on one CUDA or Metal GPU: keep the first N layers' MLP or expert weights and
     /// the per-layer token embedding (if present) in host RAM. Transfers on each forward.
     #[arg(long)]
     #[serde(default)]
