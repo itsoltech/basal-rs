@@ -42,22 +42,14 @@ pub(crate) struct ModelOptions {
     #[arg(long)]
     #[serde(default)]
     pub edge_batch_tokens: Option<usize>,
-    /// Keep Omni 2.0 Nano/Mini tables on the host (default off, auto on CUDA GPUs up to 10 GiB)
+    /// Keep Omni 2.0 Nano/Mini tables on the host (automatic with the Omni BF16 profile and required for int8)
     #[arg(long, value_parser = ["off", "on", "auto"])]
     #[serde(default)]
     pub table_offload: Option<String>,
-    /// Opt into the Omni BF16 short-text profile (changes numerics, requires --table-offload on)
-    #[arg(long)]
-    #[serde(default)]
-    pub omni_last_token: bool,
-    /// Extend the Omni BF16 profile through 4096 two-way tokens (changes numerics, requires --table-offload on)
-    #[arg(long, conflicts_with = "omni_last_token")]
-    #[serde(default)]
-    pub omni_long_token: bool,
-    /// Use Omni BF16 v3 with tiled attention for two-way and long causal text (changes numerics, requires --table-offload on)
-    #[arg(long, conflicts_with_all = ["omni_last_token", "omni_long_token"])]
-    #[serde(default)]
-    pub omni_document: bool,
+    /// Resolved from model and device capabilities before loading the manifest.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub(crate) omni_document: bool,
     /// Two-way Gemma on one CUDA GPU: keep the first N layers' MLP or expert weights and
     /// the per-layer token embedding (if present) in host RAM. Transfers on each forward.
     #[arg(long)]
@@ -135,10 +127,10 @@ impl ModelOptions {
     }
 
     pub(crate) fn omni_profile(&self) -> bool {
-        self.omni_last_token || self.omni_long_token || self.omni_document
+        self.omni_document
     }
 
-    /// The optional profile uses BF16 reductions even on GPUs where Nano defaults to FP16.
+    /// The Omni profile uses BF16 reductions even on GPUs where Nano otherwise defaults to FP16.
     pub(crate) fn effective_dtype<'a>(&self, dtype: &'a str) -> &'a str {
         if self.omni_profile() && dtype == "auto" {
             "bf16"
@@ -148,7 +140,10 @@ impl ModelOptions {
     }
 
     pub(crate) fn wants_tables(&self) -> bool {
-        matches!(self.table_offload.as_deref(), Some("on" | "auto"))
+        match self.table_offload.as_deref() {
+            None => self.is_w8a16(),
+            Some(mode) => matches!(mode, "on" | "auto"),
+        }
     }
 
     /// Mini Preview has the same dimensions as Mini, so require the canonical name too.
@@ -196,7 +191,6 @@ impl ModelOptions {
         self.mode.is_some()
             || self.has_edge_options()
             || self.table_offload.is_some()
-            || self.omni_profile()
             || self.gemma_host_layers.is_some()
             || self.exits_enabled()
             || self.think.is_some()
@@ -224,11 +218,6 @@ impl ModelOptions {
         self.edge_threads = cli.edge_threads.or(self.edge_threads);
         self.edge_gpu_mb = cli.edge_gpu_mb.or(self.edge_gpu_mb);
         self.edge_batch_tokens = cli.edge_batch_tokens.or(self.edge_batch_tokens);
-        if cli.omni_profile() {
-            self.omni_last_token = cli.omni_last_token;
-            self.omni_long_token = cli.omni_long_token;
-            self.omni_document = cli.omni_document;
-        }
         if cli.table_offload.is_some() {
             self.table_offload.clone_from(&cli.table_offload);
         }
@@ -299,7 +288,7 @@ impl ModelOptions {
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(self.mode.is_none() || self.is_edge() || self.is_w8a16(), "mode must be edge or int8");
         ensure!(
-            self.table_offload.as_deref().unwrap_or("off") == "off" || self.wants_tables(),
+            matches!(self.table_offload.as_deref(), None | Some("off" | "on" | "auto")),
             "table_offload must be off, on or auto"
         );
         if self.is_edge() {
@@ -312,16 +301,11 @@ impl ModelOptions {
         } else {
             ensure!(!self.has_edge_options(), "--gguf and --edge-* options require --mode edge");
         }
-        let profiles = [self.omni_last_token, self.omni_long_token, self.omni_document];
-        ensure!(
-            profiles.into_iter().filter(|&enabled| enabled).count() <= 1,
-            "choose only one of omni_last_token, omni_long_token or omni_document"
-        );
         ensure!(
             !self.omni_profile() || self.table_offload.as_deref() == Some("on"),
-            "Omni last-token profiles require --table-offload on"
+            "the Omni BF16 profile requires active host tables"
         );
-        ensure!(!self.is_w8a16() || self.wants_tables(), "--mode int8 requires --table-offload on or auto");
+        ensure!(!self.is_w8a16() || self.wants_tables(), "--mode int8 conflicts with --table-offload off");
         let thinking = self.thinking_enabled()?;
         if self.is_edge() || self.wants_tables() {
             ensure!(self.gemma_host_layers.unwrap_or(0) == 0, "Edge and table offload conflict with gemma_host_layers");

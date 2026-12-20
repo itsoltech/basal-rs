@@ -270,10 +270,8 @@ impl ModelConfig {
             ensure!(self.inference_mode != "balanced", "Gemma table offload does not support balanced inference");
         }
         if self.recheck.is_some() {
-            ensure!(
-                options.omni_profile() && !options.no_calibration,
-                "recheck requires a calibrated omni_last_token, omni_long_token or omni_document profile"
-            );
+            // The profile is resolved later, once the model and device are known.
+            ensure!(!options.no_calibration, "recheck requires calibration");
         }
         if options.omni_profile() {
             ensure!(
@@ -281,7 +279,7 @@ impl ModelConfig {
                     && self.inference_mode == "auto"
                     && crate::gemm_artifact::TableRequest::parse(&self.gemm_table)?.reproducibility()
                         == basal_gpu::Reproducibility::Adaptive,
-                "Omni last-token profiles require auto inference, BF16 and unpinned GEMM"
+                "the Omni BF16 profile requires auto inference, BF16 and unpinned GEMM"
             );
         }
         if options.is_w8a16() {

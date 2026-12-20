@@ -89,11 +89,9 @@ impl Candidate {
         }
         // The published Max and Expert Compact calibration is tied to their fused CUDA execution.
         let compact = measured["model"]["name"].as_str().and_then(crate::models::fused_compact).is_some();
-        if cfg!(feature = "cuda")
-            && self.gpu.inference_mode == "auto"
-            && !compact
-            && !self.gpu.model_options.omni_profile()
-        {
+        // Automatic selection happens during the trial, after the candidate was created.
+        let omni = plan["kernel_set"] == basal_gpu::KernelSet::GemmaOmniV3.id();
+        if cfg!(feature = "cuda") && self.gpu.inference_mode == "auto" && !compact && !omni {
             add("accurate_attention", |c| c.gpu.inference_mode = "accurate".into());
             if plan["policy"]["family"] == "llama"
                 && plan["precision"] == "f16"
@@ -129,8 +127,7 @@ impl Candidate {
             "schedule": match s.schedule { Schedule::Fifo => "fifo", Schedule::Hrrn => "hrrn" },
             "long_tokens": s.long_tokens, "state_cache_mb": g.state_cache_mb, "tree_max_tokens": g.tree_max_tokens,
             "no_prefix_cache": g.no_prefix_cache, "orders": g.orders, "media": g.media,
-            "mode": m.mode, "table_offload": m.table_offload, "omni_last_token": m.omni_last_token.then_some(true),
-            "omni_long_token": m.omni_long_token.then_some(true), "omni_document": m.omni_document.then_some(true),
+            "mode": m.mode, "table_offload": m.table_offload,
             "gemma_host_layers": m.gemma_host_layers, "early_exit": m.early_exit,
             "exit_heads": serde_json::to_value(&m.exit_heads)?, "think": m.think, "think_numerics": m.think_numerics,
             "think_tokens": m.think_tokens, "think_max_len": m.think_max_len,
@@ -151,6 +148,7 @@ impl Candidate {
         let parsed: ServeConfig = serde_saphyr::from_str(&yaml).context("optimize: YAML dla basal serve")?;
         let model = parsed.models.first().context("optimize: brak modelu w YAML")?;
         model.model_options.validate()?;
+        model.check_serving_mode()?;
         model.placement()?;
         model.check_compact(name, cfg!(feature = "cuda"))?;
         crate::gemm_artifact::TableRequest::parse(&model.gemm_table)?;
