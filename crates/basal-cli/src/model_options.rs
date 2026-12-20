@@ -1,4 +1,4 @@
-//! Prompt, calibration and adaptive-order options shared by CLI loading and per-model YAML.
+//! Model loading, prompt and calibration options shared by the CLI and per-model YAML.
 
 use std::path::{Path, PathBuf};
 
@@ -13,8 +13,39 @@ use clap::Args;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+const EDGE_DEVICES: [&str; 5] = ["auto", "cpu", "cuda", "metal", "vulkan"];
+const EDGE_MAX_PROMPT: usize = 8192;
+
 #[derive(Args, Clone, Default, Deserialize)]
 pub(crate) struct ModelOptions {
+    /// Omni 2.0 Nano/Mini GGUF (edge) or Mini W8A16 with host tables (int8)
+    #[arg(long, value_parser = ["edge", "int8"])]
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Local GGUF weights for --mode edge (the base model supplies metadata)
+    #[arg(long)]
+    #[serde(default)]
+    pub gguf: Option<PathBuf>,
+    /// Edge backend (default auto)
+    #[arg(long, value_parser = EDGE_DEVICES)]
+    #[serde(default)]
+    pub edge_device: Option<String>,
+    /// Edge CPU threads (default 0 lets the library choose)
+    #[arg(long)]
+    #[serde(default)]
+    pub edge_threads: Option<usize>,
+    /// Edge GPU budget in MiB (default 0 sets no additional limit)
+    #[arg(long)]
+    #[serde(default)]
+    pub edge_gpu_mb: Option<u64>,
+    /// Total tokens per Edge call (default 8192, each prompt also limited to 8192)
+    #[arg(long)]
+    #[serde(default)]
+    pub edge_batch_tokens: Option<usize>,
+    /// Keep Omni 2.0 Nano/Mini tables on the host (default off, auto on CUDA GPUs up to 10 GiB)
+    #[arg(long, value_parser = ["off", "on", "auto"])]
+    #[serde(default)]
+    pub table_offload: Option<String>,
     /// Two-way Gemma on one CUDA GPU: keep the first N layers' MLP or expert weights and
     /// the per-layer token embedding (if present) in host RAM. Transfers on each forward.
     #[arg(long)]
@@ -83,6 +114,33 @@ pub(crate) struct ModelOptions {
 }
 
 impl ModelOptions {
+    pub(crate) fn is_edge(&self) -> bool {
+        self.mode.as_deref() == Some("edge")
+    }
+
+    pub(crate) fn is_w8a16(&self) -> bool {
+        self.mode.as_deref() == Some("int8")
+    }
+
+    pub(crate) fn wants_tables(&self) -> bool {
+        matches!(self.table_offload.as_deref(), Some("on" | "auto"))
+    }
+
+    fn has_edge_options(&self) -> bool {
+        self.gguf.is_some()
+            || self.edge_device.is_some()
+            || self.edge_threads.is_some()
+            || self.edge_gpu_mb.is_some()
+            || self.edge_batch_tokens.is_some()
+    }
+
+    fn has_think_options(&self) -> bool {
+        self.think_numerics.is_some()
+            || self.think_tokens.is_some()
+            || self.think_max_len.is_some()
+            || self.think_calibration.is_some()
+    }
+
     pub(crate) fn check_host_layers(
         &self,
         config: &basal_core::architecture::Architecture,
@@ -100,14 +158,13 @@ impl ModelOptions {
     }
 
     pub(crate) fn is_set(&self) -> bool {
-        self.gemma_host_layers.is_some()
-            || self.early_exit.is_some()
-            || self.exit_heads.is_some()
+        self.mode.is_some()
+            || self.has_edge_options()
+            || self.table_offload.is_some()
+            || self.gemma_host_layers.is_some()
+            || self.exits_enabled()
             || self.think.is_some()
-            || self.think_numerics.is_some()
-            || self.think_tokens.is_some()
-            || self.think_max_len.is_some()
-            || self.think_calibration.is_some()
+            || self.has_think_options()
             || self.layout.is_some()
             || self.calibration.is_some()
             || self.no_calibration
@@ -119,6 +176,21 @@ impl ModelOptions {
     }
     /// Explicit shared CLI values override per-model YAML; one calibration source replaces the other.
     pub(crate) fn apply_cli(&mut self, cli: &Self) {
+        if cli.mode.is_some() {
+            self.mode.clone_from(&cli.mode);
+        }
+        if cli.gguf.is_some() {
+            self.gguf.clone_from(&cli.gguf);
+        }
+        if cli.edge_device.is_some() {
+            self.edge_device.clone_from(&cli.edge_device);
+        }
+        self.edge_threads = cli.edge_threads.or(self.edge_threads);
+        self.edge_gpu_mb = cli.edge_gpu_mb.or(self.edge_gpu_mb);
+        self.edge_batch_tokens = cli.edge_batch_tokens.or(self.edge_batch_tokens);
+        if cli.table_offload.is_some() {
+            self.table_offload.clone_from(&cli.table_offload);
+        }
         if cli.gemma_host_layers.is_some() {
             self.gemma_host_layers = cli.gemma_host_layers;
         }
@@ -184,11 +256,34 @@ impl ModelOptions {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(self.mode.is_none() || self.is_edge() || self.is_w8a16(), "mode must be edge or int8");
         ensure!(
-            !self.exits_enabled() || !self.thinking_enabled()?,
+            self.table_offload.as_deref().unwrap_or("off") == "off" || self.wants_tables(),
+            "table_offload must be off, on or auto"
+        );
+        if self.is_edge() {
+            ensure!(self.gguf.is_some(), "--mode edge requires --gguf");
+            ensure!(!self.wants_tables(), "--mode edge conflicts with table_offload");
+            if let Some(device) = self.edge_device.as_deref() {
+                ensure!(EDGE_DEVICES.contains(&device), "unknown edge_device {device:?}");
+            }
+            ensure!(self.edge_batch_tokens != Some(0), "edge_batch_tokens must be positive");
+        } else {
+            ensure!(!self.has_edge_options(), "--gguf and --edge-* options require --mode edge");
+        }
+        ensure!(!self.is_w8a16() || self.wants_tables(), "--mode int8 requires --table-offload on or auto");
+        let thinking = self.thinking_enabled()?;
+        if self.is_edge() || self.wants_tables() {
+            ensure!(self.gemma_host_layers.unwrap_or(0) == 0, "Edge and table offload conflict with gemma_host_layers");
+            ensure!(
+                !self.exits_enabled() && !thinking && !self.has_think_options(),
+                "Edge and table offload do not support trained exits or thinking"
+            );
+        }
+        ensure!(
+            !self.exits_enabled() || !thinking,
             "trained exits cannot be combined with the distinct thinking checkpoint"
         );
-        self.thinking_enabled()?;
         self.think_numerics()?;
         self.think_settings()?;
         ensure!(!(self.no_calibration && self.calibration.is_some()), "calibration conflicts with no_calibration");
@@ -408,7 +503,7 @@ impl ModelOptions {
             Some((repo, revision)) => ServedIdentity { model: repo, revision: Some(revision) },
             None => ServedIdentity { model: source, revision: None },
         };
-        let manifest = ModelManifest::load_with_options(
+        let mut manifest = ModelManifest::load_with_options(
             dir,
             ModelLoadOptions {
                 orders,
@@ -424,10 +519,32 @@ impl ModelOptions {
                 row_fp8: crate::row_fp8(),
                 fused_u1: crate::fused_u1(),
                 gemma_host_layers: self.gemma_host_layers.unwrap_or(0),
+                edge_gguf: self.gguf.as_deref(),
+                int8_w8a16: self.is_w8a16(),
                 served_identity: Some(identity),
             },
         )
         .context("loading model prompt and calibration settings")?;
+        if self.is_edge() || self.wants_tables() {
+            let basal_core::architecture::Architecture::Gemma4(cfg) = &mut manifest.config else {
+                anyhow::bail!("Edge and table offload require Gemma 4");
+            };
+            // Mini Preview has the same dimensions as Mini. Check the declared model name as well.
+            let profile = (manifest.name.as_str(), cfg.hidden, cfg.layers.len());
+            let mini = profile == ("basal-omni-2.0-mini", 2560, 42);
+            let nano = profile == ("basal-omni-2.0-nano", 1536, 35);
+            ensure!(
+                manifest.two_way.is_some() && !cfg.unified && !cfg.text_only && cfg.moe.is_none() && (nano || mini),
+                "Edge and table offload require Omni 2.0 Nano or Mini (excluding Preview)"
+            );
+            ensure!(!self.is_w8a16() || mini, "--mode int8 requires Omni 2.0 Mini");
+            if self.is_edge() {
+                let batch_tokens = self.edge_batch_tokens.unwrap_or(EDGE_MAX_PROMPT);
+                cfg.max_positions = cfg.max_positions.min(EDGE_MAX_PROMPT).min(batch_tokens);
+                // Keep the effective window valid even for a batch smaller than the checkpoint's window.
+                cfg.sliding_window = cfg.sliding_window.min(cfg.max_positions);
+            }
+        }
         self.check_host_layers(&manifest.config, manifest.two_way.is_some())?;
         if crate::row_fp8() || crate::fused_u1() {
             ensure!(
