@@ -3,9 +3,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::config::{self, ModelConfig};
+use crate::config::ModelConfig;
 use crate::models::{self, ModelId};
-use crate::{GpuArgs, ModelArgs};
 
 pub(crate) fn manifest_name(dir: &Path) -> Result<String> {
     #[derive(serde::Deserialize)]
@@ -15,30 +14,6 @@ pub(crate) fn manifest_name(dir: &Path) -> Result<String> {
     let file = std::fs::File::open(dir.join("basal.json")).context("reading basal.json")?;
     let identity: Identity = serde_json::from_reader(std::io::BufReader::new(file)).context("parsing basal.json")?;
     Ok(identity.name)
-}
-
-impl GpuArgs {
-    pub(crate) fn apply_device_settings(&self, m: &mut ModelConfig) {
-        if self.dtype != "auto" {
-            m.dtype.clone_from(&self.dtype);
-        }
-        m.inference_mode.clone_from(&self.inference_mode);
-        m.quantization = self.quantization.clone().unwrap_or_else(|| "none".into());
-        m.device = self.device;
-        m.layer_split.clone_from(&self.layer_split);
-        m.gemm_table = self.gemm_table.as_ref().map_or_else(|| "auto".into(), |t| t.display().to_string());
-        m.state_cache_mb = self.state_cache_mb;
-    }
-
-    pub(crate) fn configure_model(&mut self, model: &ModelArgs) -> Result<ModelConfig> {
-        let mut m = config::model_ref(&model.model)?;
-        m.model_options = self.model_options.clone();
-        m.media = self.media;
-        self.apply_device_settings(&mut m);
-        m.resolve_omni(&self.kernels, &self.readout)?;
-        self.model_options.clone_from(&m.model_options);
-        Ok(m)
-    }
 }
 
 impl ModelConfig {
@@ -72,11 +47,12 @@ impl ModelConfig {
             || cap.0 < 8
             || (cap != (8, 9) && !options.wants_tables())
             || options.is_edge()
-            || matches!(options.table_offload.as_deref(), Some("off"))
+            || options.table_offload.as_deref() == Some("off")
             || (options.table_offload.as_deref() == Some("auto") && !small)
             || options.gemma_host_layers.unwrap_or(0) != 0
             || options.exits_enabled()
             || options.think.as_deref().is_some_and(|t| t != "off")
+            || options.has_think_options()
             || self.media
             || self.state_cache_mb != 0
             || self.layer_split.is_some()

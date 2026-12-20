@@ -819,6 +819,7 @@ impl GemmaBackend {
     const LONG_PROMPT: usize = 4096;
     // Two-way collapse limit for Omni, independent of Compact chunk sizes.
     const OMNI_LONG_LIMIT: usize = 4096;
+    const OMNI_DIRECT_AFTER: usize = 32_768;
     const OMNI_DOCUMENT_LIMIT: usize = 131_072;
 
     // Compact runs one unpadded prompt. The raw Q projection and the post-attention
@@ -1259,7 +1260,7 @@ impl GemmaBackend {
         let past = k_len - n;
         // Long global KV stays in [1, tokens, kv_heads, dim]. Strided batched GEMM
         // reads it directly, avoiding a full transpose and a second FP32 copy of V.
-        let direct = !c.sliding && !mask.two_way && k_len > 32_768;
+        let direct = !c.sliding && !mask.two_way && k_len > Self::OMNI_DIRECT_AFTER;
         let (key, value) = if direct {
             (kv.k.clone(), kv.v.clone())
         } else {
@@ -1304,6 +1305,7 @@ impl GemmaBackend {
             drop(scores);
             let probs = probs.reshape((matrices, group * len, keys))?;
             let out = if direct {
+                // Global attention always starts at key zero.
                 crate::gemma_ops::omni_values(&probs, &value)?
             } else {
                 probs.matmul(&value.narrow(1, first, keys)?)?
@@ -1337,25 +1339,27 @@ impl GemmaBackend {
         // The tile bound below includes the full batch, so score workspace stays bounded.
         let k_len = kv.k.dim(1)?;
         #[cfg(feature = "cuda")]
-        let two_way_tile = self.ops == GemmaOps::OmniDocumentBf16
-            && mask.two_way
+        let two_way_tile = mask.two_way
+            && !mask.last_only
             && offset == 0
             && kv.start == 0
             && n == k_len
             && (257..=Self::OMNI_LONG_LIMIT).contains(&n)
             && batch <= Self::OMNI_LONG_LIMIT / n;
         #[cfg(feature = "cuda")]
-        let causal_tile = self.ops == GemmaOps::OmniDocumentBf16
-            && !mask.two_way
+        let causal_tile = !mask.two_way
             && batch == 1
-            && (2..=Self::PREFILL_CHUNK).contains(&n)
+            // A final singleton also reads the interleaved prefix directly.
+            // Avoid expanding one entire K or V to FP32 just for that query.
+            && ((!mask.last_only && (2..=Self::PREFILL_CHUNK).contains(&n))
+                || (n == 1 && !c.sliding && k_len > Self::OMNI_DIRECT_AFTER))
             && k_len <= Self::OMNI_DOCUMENT_LIMIT
             && kv.start <= offset
             && n <= k_len
             && offset - kv.start == k_len - n;
         #[cfg(feature = "cuda")]
-        if (two_way_tile || causal_tile)
-            && !mask.last_only
+        if self.ops == GemmaOps::OmniDocumentBf16
+            && (two_way_tile || causal_tile)
             && !mask.has_image_groups
             && mask.positions.is_none()
             && attention_dtype == DType::F32
@@ -1608,6 +1612,10 @@ impl GemmaBackend {
             && batch == 1
             && readouts == [tokens - 1]
             && (offset > 0 || cache_next);
+        let document_cache = document
+            && media.is_none()
+            && prompt.total_tokens > 2 * Self::PREFILL_CHUNK
+            && prompt.total_tokens <= Self::OMNI_DOCUMENT_LIMIT;
         let collapse = self.ops == GemmaOps::OmniDocumentBf16
             && (prompt.two_way || document)
             && media.is_none()
@@ -1680,13 +1688,7 @@ impl GemmaBackend {
                 })?
             };
             // From the third chunk onward concatenation would repeatedly copy past rows.
-            let document_cache = document
-                && media.is_none()
-                && !c.sliding
-                && c.head_dim == 512
-                && c.kv_heads <= 2
-                && prompt.total_tokens > 2 * Self::PREFILL_CHUNK
-                && prompt.total_tokens <= Self::OMNI_DOCUMENT_LIMIT;
+            let document_cache = document_cache && !c.sliding && c.head_dim == 512 && c.kv_heads <= 2;
             let kv = if c.shared_kv {
                 active[c.kv_source].as_ref().context("Gemma KV producer not run")?.clone()
             } else {

@@ -281,6 +281,28 @@ struct GpuArgs {
 }
 
 impl GpuArgs {
+    fn apply_device_settings(&self, m: &mut config::ModelConfig) {
+        if self.dtype != "auto" {
+            m.dtype.clone_from(&self.dtype);
+        }
+        m.inference_mode.clone_from(&self.inference_mode);
+        m.quantization = self.quantization.clone().unwrap_or_else(|| "none".into());
+        m.device = self.device;
+        m.layer_split.clone_from(&self.layer_split);
+        m.gemm_table = self.gemm_table.as_ref().map_or_else(|| "auto".into(), |t| t.display().to_string());
+        m.state_cache_mb = self.state_cache_mb;
+    }
+
+    fn configure_model(&mut self, model: &ModelArgs) -> Result<config::ModelConfig> {
+        let mut m = config::model_ref(&model.model)?;
+        m.model_options = self.model_options.clone();
+        m.media = self.media;
+        self.apply_device_settings(&mut m);
+        m.resolve_omni(&self.kernels, &self.readout)?;
+        self.model_options.clone_from(&m.model_options);
+        Ok(m)
+    }
+
     fn prefix_cache_enabled(&self, engine: &Engine<GpuBackend>) -> bool {
         !self.no_prefix_cache && engine.manifest.two_way.is_none() && engine.backend.supports_prefix_cache()
     }
@@ -1585,8 +1607,8 @@ fn run() -> Result<()> {
                 m.check_serving_mode()?;
                 if m.recheck.is_some() {
                     anyhow::ensure!(
-                        m.model_options.omni_profile(),
-                        "recheck requires the automatic Omni document profile"
+                        m.model_options.omni_document,
+                        "recheck requires the automatic Omni document profile (one SM80+ CUDA GPU, text, BF16, host tables)"
                     );
                     api.check_recheck()?;
                 }

@@ -608,6 +608,16 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             manifest_names.push(name);
         }
         let options = &m.model_options;
+        if options.omni_document {
+            let weights = if options.is_w8a16() { "W8A16" } else { "BF16" };
+            r.info("models", format!("{}: Omni document profile, {weights}, host tables", config::describe(m)));
+        } else if m.recheck.is_some() {
+            r.fail(
+                "models",
+                format!("{}: recheck requires the Omni document profile", config::describe(m)),
+                "check the CUDA device, BF16 and host tables or remove recheck",
+            );
+        }
         let table_estimate = if options.is_edge() || options.wants_tables() {
             if options.wants_tables() && !cuda {
                 r.fail("models", format!("{}: table offload requires CUDA", config::describe(m)), "use a CUDA build");

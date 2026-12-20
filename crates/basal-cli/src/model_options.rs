@@ -126,13 +126,9 @@ impl ModelOptions {
         self.mode.as_deref() == Some("int8")
     }
 
-    pub(crate) fn omni_profile(&self) -> bool {
-        self.omni_document
-    }
-
     /// The Omni profile uses BF16 reductions even on GPUs where Nano otherwise defaults to FP16.
     pub(crate) fn effective_dtype<'a>(&self, dtype: &'a str) -> &'a str {
-        if self.omni_profile() && dtype == "auto" {
+        if self.omni_document && dtype == "auto" {
             "bf16"
         } else {
             dtype
@@ -164,7 +160,7 @@ impl ModelOptions {
             || self.edge_batch_tokens.is_some()
     }
 
-    fn has_think_options(&self) -> bool {
+    pub(crate) fn has_think_options(&self) -> bool {
         self.think_numerics.is_some()
             || self.think_tokens.is_some()
             || self.think_max_len.is_some()
@@ -302,7 +298,7 @@ impl ModelOptions {
             ensure!(!self.has_edge_options(), "--gguf and --edge-* options require --mode edge");
         }
         ensure!(
-            !self.omni_profile() || self.table_offload.as_deref() == Some("on"),
+            !self.omni_document || self.table_offload.as_deref() == Some("on"),
             "the Omni BF16 profile requires active host tables"
         );
         ensure!(!self.is_w8a16() || self.wants_tables(), "--mode int8 conflicts with --table-offload off");

@@ -273,7 +273,7 @@ impl ModelConfig {
             // The profile is resolved later, once the model and device are known.
             ensure!(!options.no_calibration, "recheck requires calibration");
         }
-        if options.omni_profile() {
+        if options.omni_document {
             ensure!(
                 matches!(self.dtype.as_str(), "auto" | "bf16")
                     && self.inference_mode == "auto"

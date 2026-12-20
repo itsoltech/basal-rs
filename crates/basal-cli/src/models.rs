@@ -713,7 +713,7 @@ pub(crate) fn execution_profile(
     manifest: &ModelManifest,
     options: &crate::model_options::ModelOptions,
 ) -> &'static Profile {
-    if options.omni_profile() {
+    if options.omni_document {
         &OMNI_DOCUMENT
     } else {
         profile_for(manifest)
