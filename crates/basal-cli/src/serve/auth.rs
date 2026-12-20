@@ -3,7 +3,7 @@
 //! ```yaml
 //! auth:
 //!   enabled: true          # default false: no key is checked, every route is open
-//!   protect_metrics: false # true: GET /metrics needs a key with scope `metrics`
+//!   protect_metrics: false # true: /metrics and /metrics/batches require the `metrics` scope
 //! ```
 //!
 //! With `enabled`, every route except `/health`, `/health/batches` and (by default) `/metrics` needs
@@ -129,7 +129,7 @@ fn need(path: &str, protect_metrics: bool, ui: bool) -> Need {
     match path {
         "/health" | "/health/batches" => Need::Nothing,
         "/metrics" if !protect_metrics => Need::Nothing,
-        "/metrics" => Need::Scope(ApiScopes::METRICS),
+        "/metrics" | super::batches::adaptive::METRICS_PATH => Need::Scope(ApiScopes::METRICS),
         "/mcp" => Need::Scope(ApiScopes::MCP),
         "/v1/basal"
         | "/v1/systemone"

@@ -35,7 +35,7 @@ async fn submit(
     info: Option<Value>,
 ) -> Result<Result<Value, DecideError>, DispatchError> {
     let (body, permits, log) = if let (Some(log), Some(parent)) = (&app.decisions, review) {
-        let (body, permits, mut hash) = permits.hash(log, body).await?;
+        let (body, permits, mut hash) = permits.hash(log, body, None).await?;
         hash.inherit(parent, info);
         (body, permits, Some((log, hash)))
     } else {

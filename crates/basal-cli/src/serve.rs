@@ -71,7 +71,7 @@ mod ranking;
 mod response_cache;
 mod stats;
 mod systemone;
-mod telemetry;
+pub(crate) mod telemetry;
 pub(crate) mod ui;
 use metrics::{LaneMetrics, Metrics, ReplicaMetrics, RequestModel};
 
@@ -436,6 +436,7 @@ impl App {
 pub(crate) struct McpDispatch {
     app: Arc<App>,
     stop: tokio_util::sync::CancellationToken,
+    adaptive: Option<Arc<batches::adaptive::Controller>>,
 }
 
 impl McpDispatch {
@@ -453,8 +454,19 @@ impl McpDispatch {
             context.extensions.get::<axum::http::request::Parts>().context("MCP HTTP request context missing")?;
         let large = parts.extensions.get::<LargeBodyPermit>().cloned();
         let label = parts.extensions.get::<RequestModel>().cloned();
+        // MCP metadata calls do not use the GPU. Observe each actual decision, including errors inside HTTP 200.
+        let observation = self.adaptive.as_ref().map(|controller| controller.observe());
         tokio::select! {
             result = dispatch(self.app.clone(), body, Dialect::Upstream, Instant::now(), label, large) => {
+                if let Some(observation) = observation {
+                    use batches::adaptive::Outcome;
+                    observation.finish(match &result {
+                        Ok(_) => Outcome::Success,
+                        Err(DispatchError::Overloaded { .. }) => Outcome::Overload,
+                        Err(DispatchError::Stopped | DispatchError::Api(DecideError::Internal(_))) => Outcome::ServerError,
+                        Err(DispatchError::Api(_)) => Outcome::ClientError,
+                    });
+                }
                 result.map(|(value, _)| value).map_err(|error| anyhow::anyhow!(error.tool_message()))
             }
             _ = self.stop.cancelled() => anyhow::bail!("basal server shutting down"),
@@ -890,7 +902,7 @@ async fn decide(
     large: Option<LargeBodyPermit>,
 ) -> Response {
     match dispatch(app, body, dialect, arrived, label, large).await {
-        Ok((value, timing)) => (StatusCode::OK, timing_headers(timing), Json(value)).into_response(),
+        Ok((value, timing)) => (StatusCode::OK, timing_headers(timing), stats::counted_json(value)).into_response(),
         Err(error) => error.response(dialect),
     }
 }
@@ -948,7 +960,7 @@ async fn openai_decisions(
     }
     match dispatch(app, body, Dialect::TypeSafe, arrived, label.map(|Extension(l)| l), large).await {
         Ok((value, timing)) => match answers.decision(&value, model) {
-            Ok(decision) => (StatusCode::OK, timing_headers(timing), Json(decision)).into_response(),
+            Ok(decision) => (StatusCode::OK, timing_headers(timing), stats::counted_json(decision)).into_response(),
             Err(error) => error.into_response(),
         },
         Err(error) => error.openai_response(),
@@ -1048,8 +1060,9 @@ impl JobPermits {
         self,
         log: &decisions::DecisionLog,
         body: Value,
+        arrived: Option<Instant>,
     ) -> Result<(Value, Self, decisions::Review), DispatchError> {
-        log.hash_request(body, self).await.map_err(|error| DispatchError::Api(DecideError::Internal(error)))
+        log.hash_request(body, self, arrived).await.map_err(|error| DispatchError::Api(DecideError::Internal(error)))
     }
 }
 
@@ -1095,7 +1108,7 @@ async fn dispatch(
     };
     let queued = slot.queue();
     let (body, permits, request_sha256) = if let Some(log) = &app.decisions {
-        let (body, permits, hash) = permits.hash(log, body).await?;
+        let (body, permits, hash) = permits.hash(log, body, Some(arrived)).await?;
         (body, permits, Some(hash))
     } else {
         (body, permits, None)
@@ -1631,10 +1644,9 @@ fn serve_inner<B: Backend + Send + 'static>(
                                 basal_core::WorkClass::Background,
                             )?;
                         }
-                        anyhow::ensure!(
-                            background.background_support().is_supported(),
-                            "{label}: background is unsupported"
-                        );
+                        if let basal_core::BackgroundSupport::Unsupported(reason) = background.background_support() {
+                            anyhow::bail!("{label}: background is unsupported: {reason}");
+                        }
                         background_lanes.push(batches::executor::ExecutionLane {
                             model: name.clone(),
                             worker: batches::bg_lane::BgLane::start(&label, background)?,
@@ -1783,10 +1795,28 @@ fn serve_inner<B: Backend + Send + 'static>(
         } else {
             router
         };
+        let local_chat = app.chat.as_ref().is_some_and(chat::Chat::uses_local_model);
         // inside the Prometheus middleware (added below), so both see the same model label
         let router = match &stats {
-            Some(stats) => router.route_layer(axum::middleware::from_fn_with_state(stats.clone(), stats::observe)),
+            Some(stats) => {
+                router.route_layer(axum::middleware::from_fn_with_state((stats.clone(), local_chat), stats::observe))
+            }
             None => router,
+        };
+        // Observe the original body even if the UI captures it before admission.
+        let protect_metrics = opts.auth.as_ref().is_some_and(|auth| auth.protect_metrics);
+        let adaptive = opts
+            .batches
+            .as_ref()
+            .and_then(|b| b.online_p99_ms)
+            .map(|ms| batches::adaptive::Controller::new(ms, protect_metrics));
+        let router = if let Some(controller) = &adaptive {
+            router.route_layer(axum::middleware::from_fn_with_state(
+                (Arc::clone(controller), local_chat),
+                batches::adaptive::observe_http,
+            ))
+        } else {
+            router
         };
         let router = if opts.metrics {
             router
@@ -1800,6 +1830,14 @@ fn serve_inner<B: Backend + Send + 'static>(
             .route("/v1/models", get(models_list))
             .route("/health", get(health))
             .with_state(app.clone());
+        let router = if let Some(controller) = adaptive.as_ref().filter(|_| protect_metrics) {
+            router.route(
+                batches::adaptive::METRICS_PATH,
+                get(batches::adaptive::metrics).with_state(Arc::clone(controller)),
+            )
+        } else {
+            router
+        };
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         rt.block_on(async move {
             let (listener, stop) = match owned {
@@ -1816,7 +1854,7 @@ fn serve_inner<B: Backend + Send + 'static>(
             let _mcp_guard = mcp_stop.clone().map(tokio_util::sync::CancellationToken::drop_guard);
             let router = if let Some(stop) = &mcp_stop {
                 let service = crate::mcp::http_service(
-                    McpDispatch { app: app.clone(), stop: stop.clone() },
+                    McpDispatch { app: app.clone(), stop: stop.clone(), adaptive: adaptive.clone() },
                     bound_addr,
                     app.default_model.clone(),
                     stop.clone(),
@@ -1841,7 +1879,10 @@ fn serve_inner<B: Backend + Send + 'static>(
             let batch_service = match opts.batches {
                 Some(settings) => {
                     let database = opts.database.clone().context("the Batch API has no database")?;
-                    Some(batches::BatchService::start(settings, database, batch_profiles, batch_default_model).await?)
+                    Some(
+                        batches::BatchService::start(settings, database, batch_profiles, batch_default_model, adaptive)
+                            .await?,
+                    )
                 }
                 None => None,
             };
@@ -1975,6 +2016,10 @@ fn stats_config<B: Backend>(models: &[ServedModel<B>], opts: &ServeOptions) -> V
                 "name": m.replicas[0].engine.manifest.name,
                 "instances": m.replicas.iter().map(|r| &r.devices).collect::<Vec<_>>(),
                 "max_batch_tokens": m.max_batch_tokens,
+                "batch_window_ms": m.replicas.iter().map(|r| match r.scheduling {
+                    crate::models::SchedulingPolicy::Immediate => 0,
+                    crate::models::SchedulingPolicy::CoalesceReturning { window, .. } => window.as_millis(),
+                }).collect::<Vec<_>>(),
                 "schedule": format!("{:?}", m.schedule).to_lowercase(),
                 "long_tokens": m.long_tokens,
                 "engine": m.replicas[0].engine.backend.describe(),

@@ -161,6 +161,9 @@ pub struct ModelConfig {
     /// Packed tokens of one batch (a larger request runs alone).
     #[serde(default = "default_max_batch_tokens")]
     pub max_batch_tokens: usize,
+    /// Milliseconds to wait for returning clients after a concurrent batch (0 disables coalescing).
+    #[serde(default)]
+    pub batch_window_ms: Option<u64>,
     #[serde(default = "default_schedule")]
     pub schedule: Schedule,
     /// Requests above this many packed tokens run in this model's long lane (0 = none).
@@ -268,6 +271,7 @@ impl ModelConfig {
     /// split itself is validated when parsed). Whether the ordinals exist and the GPUs match is checked against the
     /// driver ([`check_same_gpus`]).
     pub fn placement(&self) -> Result<Placement> {
+        ensure!(self.batch_window_ms.is_none_or(|ms| ms <= 1000), "batch_window_ms must be in 0..=1000");
         if let Some(split) = &self.layer_split {
             ensure!(self.device.is_none(), "give either `device` or `layer_split`, not both");
             ensure!(self.replica_devices.is_none(), "replicas of a layer-split model are not supported");

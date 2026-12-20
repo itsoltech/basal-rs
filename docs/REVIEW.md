@@ -1,5 +1,11 @@
 # Przegląd decyzji i pamięć odpowiedzi
 
+Do porównania wersji lub modeli służy [`basal migration`](MIGRATION.md).
+Opcja serwera `--log-request-sample P` zapisuje treść wybranych żądań
+tekstowych `/v1/basal` bez oznaczania odpowiedzi do recenzji. Zwykłe pola
+logu decyzji pozostają także poza próbką. Losowanie do recenzji opisane
+poniżej ma osobny cel i oddzielny klucz.
+
 ## Próbka dla `basal-feedback`
 
 Do polecenia `basal serve` dodaj opcje `--review-sample 0.05 --log-decisions decisions.jsonl --log-requests`.
