@@ -177,14 +177,12 @@ działają bez Pythona. Przykłady dotyczą [bieżących źródeł](#budowanie).
   ustaw `BASAL_EDGE_LIB` na bezwzględną ścieżkę biblioteki i uruchom
   `basal serve --model omni-2.0-nano --mode edge --gguf basal-omni-2.0-nano-edge-Q8.gguf`.
   Alias pobiera tylko metadane. [Cortex Edge](docs/U1.md) to inna rodzina modeli.
-- Dla safetensors użyj naszego backendu CUDA z [tabelami na hoście](docs/EDGE.md#tabele-na-hoście-w-trybie-cuda).
-  Polecenie `basal serve --model omni-2.0-nano --table-offload auto`
-  włącza je na kartach do 10 GiB włącznie. Dla Mini od SM80 możesz użyć
-  `basal serve --model omni-2.0-mini --mode int8 --table-offload on` (W8A16).
-  Do długich dokumentów na pojedynczej karcie CUDA użyj
-  `--table-offload on --omni-document` z Nano lub Mini.
-  [Profil v3](docs/EDGE.md#profil-dla-długich-dokumentów) zmienia obliczenia
-  dla tekstu przyczynowego. Przed wdrożeniem sprawdź progi na własnych danych.
+- Dla safetensors na RTX 4060 lub RTX 6000 Ada wystarczy
+  `basal serve --model omni-2.0-nano` albo `basal serve --model omni-2.0-mini`.
+  Serwer sam dobiera [profil do krótkich tekstów i długich dokumentów](docs/EDGE.md#profil-dla-długich-dokumentów),
+  precyzję i położenie tabel. Mini na RTX 4060 używa W8A16 z osobną
+  kalibracją, a na RTX 6000 Ada zachowuje gęste wagi BF16. Przy zmianie
+  wersji sprawdź reguły i progi na własnych danych.
 
 ## Wyniki
 
@@ -860,7 +858,7 @@ Nie łącz jej z losowaniem. Bez uwierzytelniania wszyscy klienci współdzielą
 | `repo`, `revision` | | repozytorium Hugging Face `owner/name` i gałąź, tag albo commit (domyślnie `main`); pobierane do cache Hugging Face (`HF_HOME`, w obrazie `/data/hf`), przy braku dostępu do Hub z cache |
 | `path` | | lokalny katalog modelu (zamiast `repo`) |
 | `mode`, `gguf`, `edge_device`, `edge_threads`, `edge_gpu_mb`, `edge_batch_tokens` | | [Tryb Edge i ustawienia biblioteki](docs/EDGE.md#uruchomienie-edge) dla lokalnego GGUF Omni 2.0 Nano lub Mini |
-| `table_offload` | `"off"` | `"on"` lub `auto` dla [tabel Omni na hoście](docs/EDGE.md#tabele-na-hoście-w-trybie-cuda). Dla Mini można też ustawić `mode: int8`. |
+| `table_offload` | zależnie od modelu i GPU | `"off"`, `"on"` lub `auto` dla [tabel Omni na hoście](docs/EDGE.md#tabele-na-hoście-w-trybie-cuda). Dla Mini można też ustawić `mode: int8`. |
 | `layout` | deklaracja `basal.json`, inaczej `canonical` | `canonical`, `qfirst` lub `state_twice`; dwa ostatnie wymagają prompt format 2 |
 | `context_overflow` | `refuse` | `refuse` lub `truncate`; skracanie dotyczy tekstu |
 | `truncate_head` | 1/3 | skończony udział początku zachowanego stanu w [0,1] |

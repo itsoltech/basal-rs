@@ -176,14 +176,30 @@ Te polecenia uruchamiają osobne serwery z kompilacji CUDA. Każdy ładuje
 bazowy checkpoint safetensors bez biblioteki Edge i GGUF.
 
 ```sh
-basal serve --model omni-2.0-nano --table-offload auto
-basal serve --model omni-2.0-mini --mode int8 --table-offload on
+basal serve --model omni-2.0-nano
+basal serve --model omni-2.0-mini
 ```
 
-Domyślnie `--table-offload off` pozostawia tabele na GPU. `on` przenosi
-ich obsługę na hosta. `auto` robi to dla obsługiwanego modelu na karcie CUDA
-o pojemności do **10 GiB włącznie**. Ten próg nie gwarantuje, że model
-i bufory zmieszczą się w dostępnej pamięci.
+Na jednej karcie CUDA Ada (SM89) dla tekstu zostaw ustawienia domyślne.
+W obu przypadkach serwer przechowuje tabele na hoście. Na starcie wypisuje
+wybrany wariant. Po uruchomieniu sprawdzisz go też w `GET /v1/models`.
+
+| Model | Do 10 GiB włącznie | Powyżej 10 GiB |
+|---|---|---|
+| Omni 2.0 Nano | BF16 | BF16 |
+| Omni 2.0 Mini | W8A16 | BF16 |
+
+Liczy się pojemność karty. Chwilowe zajęcie pamięci przez inne procesy
+nie zmienia precyzji ani kalibracji. Próg nie gwarantuje zmieszczenia
+modelu i buforów. Automatyczny wybór W8A16 wymaga `dtype: auto`, domyślnej
+kalibracji i pominięcia `mode` oraz `table_offload`. Podanie `dtype: bf16`
+bez `mode: int8` zachowuje gęste wagi.
+
+Jeśli sam ustawiasz położenie tabel, `--table-offload off` pozostawia je
+na GPU, `on` umieszcza na hoście, a jawne `auto` wybiera hosta tylko
+do 10 GiB włącznie. Poza architekturą Ada domyślne położenie tabel pozostaje
+bez zmian. Dla Mini od SM80 można wymusić W8A16 przez `--mode int8`.
+Wtedy pominięcie `table_offload` oznacza `on`, a `off` jest błędem.
 
 Silnik Rust czyta z safetensors potrzebne wiersze osadzeń tokenów,
 osadzeń dla poszczególnych warstw (PLE) i powiązanej głowicy wyjściowej.
@@ -194,13 +210,12 @@ Użyj jednej karty i pozostaw `--gemma-host-layers` wyłączone.
 W Mini `--mode int8` wymaga aktywnych tabel na hoście i GPU od **SM80**.
 Wagi wybranych projekcji są kwantowane przy ładowaniu w blokach **1×128**,
 aktywacje pozostają BF16 (W8A16). Ta ścieżka nie obsługuje Turinga ani
-wariantu W8A8. Pozostaw `quantization: none`. W YAML dla Mini ustaw
-`mode` i `table_offload` przy modelu.
+wariantu W8A8. Pozostaw `quantization: none`. Poniżej przykład
+jawnego wyboru W8A16 w YAML.
 
 Przy ponad 256 wierszach projekcji W8A16 i wejściu wyrównanym do
 16 bajtów cztery warpy współdzielą odczyt aktywacji w kaflu 64 × 64.
-Ta zmiana obejmuje również wcześniejsze profile. Zachowuje format wag
-i kolejność sumowania. Liczba wierszy projekcji może uwzględniać
+Kernel zachowuje format wag i kolejność sumowania. Liczba wierszy projekcji może uwzględniać
 kilka żądań i dopełnienie.
 
 ```yaml
@@ -211,106 +226,46 @@ models:
     table_offload: "on"
 ```
 
-### Opcjonalny profil dla krótkich tekstów
-
-Dla Nano BF16 i Mini (również W8A16) możesz włączyć profil
-`omni-last-token.v1`. Zmienia sposób liczenia, więc przed wdrożeniem
-porównaj odpowiedzi i kwalifikację do automatyzacji na własnych danych.
-
-```sh
-basal serve --model omni-2.0-nano --table-offload on --omni-last-token
-basal serve --model omni-2.0-mini --mode int8 --table-offload on --omni-last-token
-```
-
-W YAML dodaj `omni_last_token: true` obok `table_offload: "on"`.
-Profil wymaga pojedynczej karty CUDA, tekstu, `inference_mode: auto`,
-scalonych kerneli i niezablokowanego doboru GEMM. W tym profilu
-`dtype: auto` wybiera BF16 również dla Nano. Bez tej opcji Nano na CUDA
-zachowuje domyślne FP16. Do porównania profili przy tej samej precyzji
-podaj w obu uruchomieniach `--dtype bf16`.
-
-Tak jak [Basal 3.0.7 Remka Kinasa](https://github.com/rkinas/basal/blob/f871378959c4dbe8c72fdc4af035fcb4ed73fafc/basal/gemma4_graph.py#L970-L990),
-po wyliczeniu pełnych kluczy i wartości silnik może ograniczyć dalszą
-pracę do pozycji odczytu. W basal-rs robimy to po operacji uwagi
-ostatniej warstwy wytwarzającej KV, dla dwukierunkowych partii
-do 256 tokenów na wiersz, mieszczących się w oknie przesuwnym.
-Każdy wiersz zachowuje pozycję ostatniego rzeczywistego tokenu.
-
-Profil zmienia też wyrównanie krótkich partii dwukierunkowych do
-wielokrotności 64 tokenów i kolejność sumowania FP32 w softmaksie
-oraz RMSNorm. Zmiana RMSNorm obejmuje również dłuższe prompty.
-Profil ma osobną sygnaturę planu. Dopasuj ponownie reguły decyzyjne.
-Aby wrócić do poprzedniego profilu, pomiń opcję lub ustaw w YAML
-`omni_last_token: false`.
-
-### Profil dla tekstów do 4096 tokenów
-
-Profil `omni-last-token.v2` wybierasz zamiast v1 za pomocą
-`--omni-long-token` albo `omni_long_token: true`. Wymagania sprzętowe
-i opcje ładowania są takie same jak w v1. Wszystkie profile są opcjonalne.
-Jawny wybór w CLI zastępuje wybór z YAML.
-
-```sh
-basal serve --model omni-2.0-nano --table-offload on --omni-long-token
-basal serve --model omni-2.0-mini --mode int8 --table-offload on --omni-long-token
-```
-
-Dla dwukierunkowego tekstu o długości do 4096 tokenów v2 zachowuje
-pełne klucze i wartości, a po ostatniej warstwie, która je tworzy,
-liczy dalej tylko pozycję odczytu. W warstwach z oknem przesuwnym
-ostatnie zapytanie widzi najwyżej 512 rzeczywistych tokenów.
-Długość obejmuje cały prompt z pytaniem i opcjami.
-
-Od 257 do 4096 tokenów v2 dzieli zapytania w warstwach z oknem na
-kafle po 256 pozycji. Każdy kafel przetwarza tylko potrzebny zakres
-kluczy z uwzględnieniem wyrównania. Głowy zapytań współdzielące K i V
-korzystają z tej samej macierzy. Mnożenie QK używa wejść BF16
-z akumulacją i wynikiem FP32. Softmax i mnożenie przez V pozostają
-w FP32. Zmienia się kolejność sumowania, więc porównaj decyzje
-z własną referencją i ponownie dopasuj reguły. Dla dłuższych wejść
-obowiązuje dotychczasowe przetwarzanie przyczynowe.
-Przełączenie na v2 nie podnosi limitu kontekstu.
-
-W [pomiarach na RTX 4060 i RTX 6000 Ada](../reports/omni-long-v2-2026-12-20/README.md)
-przy 4096 tokenach czas pojedynczego żądania był o 21,6–57,3% krótszy
-niż w odpowiednim trybie Basala 3.0.7. Przy 257 i 512 tokenach
-wynik zależał od modelu i karty. Sprawdź również ruch tuż powyżej
-4096 tokenów, gdzie czas odpowiedzi wyraźnie rośnie.
+<a id="opcjonalny-profil-dla-krótkich-tekstów"></a>
+<a id="profil-dla-tekstów-do-4096-tokenów"></a>
 
 ### Profil dla długich dokumentów
 
-Jeśli obsługujesz także dokumenty powyżej 4096 tokenów, wybierz
-`--omni-document` albo ustaw w YAML `omni_document: true` przy modelu.
-Włącz tylko jeden z profili v1, v2 i v3. Wymagania sprzętowe i zasady
-ładowania są takie jak w v2.
+Ten sam profil obsługuje krótkie teksty i długie dokumenty. Serwer
+wybiera go dla bazowego Nano i Mini z tabelami na hoście na jednej
+karcie CUDA od SM80. Wymaga BF16 lub `dtype: auto`, `inference_mode: auto`,
+`gemm_table: auto` lub `none`, domyślnych kerneli i odczytu FP32.
+Inny wariant wykonania, własny plik GEMM, repliki, media, warstwy na CPU,
+podział między karty i cache stanu wyłączają automatyczny wybór.
+Mini Preview i GGUF Edge korzystają z odrębnych ścieżek.
 
-```sh
-basal serve --model omni-2.0-nano --table-offload on --omni-document
-basal serve --model omni-2.0-mini --mode int8 --table-offload on --omni-document
-```
+Granica 4096 tokenów dotyczy całego promptu, razem z pytaniem i opcjami.
+Do tej długości model korzysta z uwagi dwukierunkowej. Po ostatniej
+warstwie tworzącej klucze i wartości silnik przetwarza tylko pozycję
+odczytu. Krótkie partie wyrównuje do wielokrotności 64 tokenów.
+Dłuższy dokument czyta przyczynowo w porcjach do 2048 tokenów.
+Warstwy globalne zachowują cały wcześniejszy kontekst. Warstwy przesuwne
+przenoszą między porcjami do 511 par kluczy i wartości. Silnik pomija
+końcowe warstwy w pośrednich porcjach. Limit kontekstu pozostaje bez zmian.
 
-Profil `omni-last-token.v3` zachowuje obliczenia v2 dla tekstów
-dwukierunkowych. Dla oficjalnych Nano i Mini po przekroczeniu 4096
-tokenów model nadal czyta przyczynowo. Każda pozycja widzi bieżący
-token i wcześniejsze tokeny dozwolone przez maskę. Granicę wyznacza
-cały prompt, łącznie z pytaniem i opcjami.
+Profil ma identyfikator `omni-last-token.v4`. Gdy globalny prefiks
+w danym fragmencie przekracza 32 768 kluczy, silnik odczytuje K i V
+bezpośrednio z bufora. Softmax liczy w FP32, zaokrągla prawdopodobieństwa
+do BF16 przed mnożeniem przez V i akumuluje wynik w FP32.
+Sprawdź [pomiary do 131 072 tokenów](../reports/omni-auto-2026-12-20/README.md).
 
-Serwer przetwarza taki dokument we fragmentach do 2048 tokenów.
-Pośrednie fragmenty zachowują klucze i wartości potrzebne w dalszej
-części tekstu. Silnik pomija wtedy końcowe warstwy, które tylko
-korzystają z gotowych kluczy i wartości. Na końcu dokumentu liczy
-te warstwy dla pozycji odczytu. Warstwy globalne zachowują cały
-wcześniejszy kontekst. Koszt ich obliczeń i pamięć na klucze i wartości
-rosną wraz z długością dokumentu.
-
-Profil nie zmienia limitu kontekstu. Zmienia kolejność obliczeń dla
-tekstu przyczynowego i ma własną sygnaturę. Ponownie dopasuj reguły
-i sprawdź próg automatyzacji na swoich danych. Zobacz
-[pomiary czasu i zgodności do 32 768 tokenów](../reports/omni-documents-2026-12-20/README.md).
+Jeżeli używasz wcześniejszej wersji z tej gałęzi, usuń z poleceń
+`--omni-last-token`, `--omni-long-token` i `--omni-document` oraz z YAML
+`omni_last_token`, `omni_long_token` i `omni_document`. Zmieniła się
+sygnatura wykonania. Ponownie dopasuj reguły i zweryfikuj progi.
+`client --local`, eksport i benchmark dobierają profil tak jak serwer.
+Informacja w `doctor` zakłada domyślne `--kernels` i `--readout` serwera.
+Przy przygotowywaniu promptów bez GPU podaj `--mode int8`, jeśli
+chcesz odtworzyć kalibrację Mini W8A16.
 
 ### Powtórzenie przy progu
 
-W serwerze z profilem v1, v2 lub v3 możesz włączyć `recheck` w konfiguracji
+W serwerze z automatycznym profilem Omni możesz włączyć `recheck` w konfiguracji
 konkretnego modelu. W przykładzie aplikacja automatyzuje odpowiedzi od
 90% pewności. Serwer ponawia obliczenia dla wyników od 89,5% do 90,5%
 włącznie. Samo ustawienie progu nie wprowadza reguły automatyzacji.
@@ -322,7 +277,6 @@ models:
     mode: int8
     orders: "1"
     table_offload: "on"
-    omni_long_token: true
     recheck: {threshold: 0.90, margin: 0.005}
 ```
 

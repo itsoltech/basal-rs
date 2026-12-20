@@ -232,14 +232,14 @@ GPU, na których obowiązują zmierzone polityki, uporządkowaną listę tabel G
 wbudowanych w build (nazwa pliku i SHA-256 znormalizowanej treści) oraz
 politykę harmonogramu `serve`. Zmiana zmierzonej polityki to nowa wersja
 profilu, a nowa arytmetyka to nowy wariant `KernelSet`; istniejące profile nie
-przechodzą na nie automatycznie. Przykładowo [profil `omni-last-token.v1`](EDGE.md#opcjonalny-profil-dla-krótkich-tekstów)
-wymaga jawnego włączenia. Używa `KernelSet::GemmaOmniV1`, ustala
-`auto` na BF16 i zachowuje dotychczasową politykę kolejkowania Omni.
-[Profil v2](EDGE.md#profil-dla-tekstów-do-4096-tokenów) używa osobnego
-`KernelSet::GemmaOmniV2`. Rozszerza odczyt na teksty dwukierunkowe
-do 4096 tokenów i grupuje zapytania według głowy KV. Limit jest częścią
-wersji obliczeń. [Profil v3](EDGE.md#profil-dla-długich-dokumentów)
-używa `KernelSet::GemmaOmniV3`. W uwadze przyczynowej przesuwa
+przechodzą na nie automatycznie.
+[Profil Omni dla tekstu](EDGE.md#profil-dla-długich-dokumentów)
+używa `KernelSet::GemmaOmniV4`. Przed ładowaniem kalibracji i wyborem
+GEMM serwer ustala położenie tabel i wariant wag na podstawie modelu,
+ustawień użytkownika, architektury GPU i pojemności VRAM. Powyżej
+32 768 kluczy globalne iloczyny QK i PV czytają przeplatane K/V w BF16
+bezpośrednio, z akumulacją i zapisem FP32. Między nimi prawdopodobieństwa
+softmax są zaokrąglane do BF16. W uwadze przyczynowej silnik przesuwa
 początek okna wraz z kolejnymi fragmentami i zachowuje bezwzględną
 pozycję RoPE. Po ostatniej warstwie tworzącej K/V wcześniejsze
 fragmenty nie wymagają przetwarzania warstw współdzielących K/V.
