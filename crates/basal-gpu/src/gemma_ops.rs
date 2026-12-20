@@ -168,10 +168,15 @@ pub(crate) fn gelu_mul(gate: &Tensor, up: &Tensor, fp32: bool) -> Result<Tensor>
     gate.contiguous()?.apply_op2_no_bwd(&up.contiguous()?, &Pointwise::GeluMul { fp32 })
 }
 
-enum Pack {
+pub(crate) enum Pack {
     Rows,
     Keys,
     OmniKeys,
+}
+
+/// Measured shapes shared by the tiled key transpose and the fused head merge.
+pub(crate) fn short_omni_shape(batch: usize, tokens: usize, heads: usize, dim: usize) -> bool {
+    batch <= 32 && matches!(tokens, 64 | 128 | 192 | 256) && heads == 8 && matches!(dim, 256 | 512)
 }
 
 struct AttentionPack {
@@ -206,11 +211,8 @@ impl CustomOp1 for AttentionPack {
         let shape = if transpose { (batch * self.heads, dim, tokens) } else { (batch * self.heads, tokens, dim) };
         let (bf16, cfg) = if matches!(self.pack, Pack::OmniKeys)
             && x.dtype() == candle_core::DType::BF16
-            && batch <= 32
-            && self.heads == 8
             && matches!(source_heads, 1 | 2)
-            && matches!(tokens, 64 | 128 | 192 | 256)
-            && matches!(dim, 256 | 512)
+            && short_omni_shape(batch, tokens, self.heads, dim)
         {
             let cfg = LaunchConfig {
                 grid_dim: ((batch * self.heads) as u32, dim as u32 / 32, tokens as u32 / 32),
@@ -249,13 +251,8 @@ impl CustomOp1 for AttentionPack {
 }
 
 /// Reorder `[B,N,H,D]`, repeat GQA heads and widen FP16 or BF16 to FP32 in one pass.
-pub(crate) fn attention_pack(x: &Tensor, heads: usize, transpose: bool) -> Result<Tensor> {
-    let pack = if transpose { Pack::Keys } else { Pack::Rows };
+pub(crate) fn attention_pack(x: &Tensor, heads: usize, pack: Pack) -> Result<Tensor> {
     x.contiguous()?.apply_op1_no_bwd(&AttentionPack { heads, pack })
-}
-
-pub(crate) fn omni_keys(x: &Tensor, heads: usize) -> Result<Tensor> {
-    x.contiguous()?.apply_op1_no_bwd(&AttentionPack { heads, pack: Pack::OmniKeys })
 }
 
 /// BF16 inputs, FP32 accumulation and output. Scores may use packed keys

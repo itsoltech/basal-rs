@@ -316,7 +316,7 @@ impl GpuArgs {
             "table offload requires text input on one CUDA GPU"
         );
         let enabled = self.model_options.table_offload.as_deref() != Some("auto")
-            || basal_gpu::gpu_memory(self.device())?.budget_bytes <= 10 << 30;
+            || omni::auto_table_offload(basal_gpu::gpu_memory(self.device())?.budget_bytes);
         anyhow::ensure!(
             enabled || !self.model_options.is_w8a16(),
             "int8 requires active table offload. Use --table-offload on above 10 GiB"

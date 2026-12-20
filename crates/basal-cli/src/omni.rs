@@ -6,6 +6,11 @@ use anyhow::{Context, Result};
 use crate::config::ModelConfig;
 use crate::models::{self, ModelId};
 
+/// Use total capacity so transient allocations cannot change placement or Mini calibration.
+pub(crate) fn auto_table_offload(bytes: u64) -> bool {
+    bytes <= 10 << 30
+}
+
 pub(crate) fn manifest_name(dir: &Path) -> Result<String> {
     #[derive(serde::Deserialize)]
     struct Identity {
@@ -57,10 +62,9 @@ impl ModelConfig {
             && matches!(self.gemm_table.as_str(), "auto" | "none")
     }
 
-    /// Use total capacity, never transient free memory, to keep calibration stable across restarts.
     /// The manifest loader still verifies the actual model name, dimensions and two-way contract.
     pub(crate) fn select_omni(&mut self, id: ModelId, cap: (u32, u32), bytes: u64) {
-        let small = bytes <= 10 << 30;
+        let small = auto_table_offload(bytes);
         if !self.supports_omni(id)
             || cap.0 < 8
             || (cap != (8, 9) && !self.model_options.wants_tables())

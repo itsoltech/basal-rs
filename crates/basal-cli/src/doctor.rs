@@ -593,7 +593,8 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             None => m.repo.as_deref().and_then(crate::models::by_repo),
         };
         let mut configured = m.clone();
-        let hardware = gpus.and_then(|gs| gs.get(m.device())).and_then(|gpu| gpu.cap.zip(gpu.memory));
+        let gpu = gpus.and_then(|gs| gs.get(m.device()));
+        let hardware = gpu.and_then(|gpu| gpu.cap.zip(gpu.memory));
         if let (true, Some(entry), Some((cap, bytes))) = (cuda, entry, hardware) {
             configured.select_omni(entry.id, cap, bytes);
         }
@@ -627,7 +628,7 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
                 continue;
             }
             let dir = m.path.as_deref().or(snapshot.as_deref());
-            let capacity = gpus.and_then(|gs| gs.get(m.device())).and_then(|gpu| gpu.memory);
+            let capacity = gpu.and_then(|gpu| gpu.memory);
             match check_omni(r, m, entry, dir, capacity, &mut repos) {
                 Ok(_) if options.is_edge() => continue,
                 Ok(bytes) => bytes,
@@ -1000,7 +1001,7 @@ fn check_omni(
         );
     }
     let tables = if opts.table_offload.as_deref() == Some("auto") {
-        capacity.map(|bytes| bytes <= 10 << 30)
+        capacity.map(crate::omni::auto_table_offload)
     } else {
         Some(opts.wants_tables())
     };

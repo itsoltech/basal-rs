@@ -16,6 +16,8 @@ use basal_core::Backend;
 use candle_core::{DType, Device, Tensor, D};
 use serde_json::{json, Value};
 
+#[cfg(feature = "cuda")]
+use crate::gemma_ops::{attention_pack, short_omni_shape, Pack};
 use crate::plan::GemmaOps;
 use crate::{GateOwners, Lineage, OnStage, Precision, Readout, StageGates};
 
@@ -1217,15 +1219,11 @@ impl GemmaBackend {
     ) -> Result<(Tensor, Tensor, Tensor)> {
         #[cfg(feature = "cuda")]
         if self.optimized() {
-            let key = if self.ops.is_omni() {
-                crate::gemma_ops::omni_keys(&kv.k, c.heads)?
-            } else {
-                crate::gemma_ops::attention_pack(&kv.k, c.heads, true)?
-            };
+            let keys = if self.ops.is_omni() { Pack::OmniKeys } else { Pack::Keys };
             return Ok((
-                key,
-                crate::gemma_ops::attention_pack(&kv.v, c.heads, false)?,
-                crate::gemma_ops::attention_pack(q, c.heads, false)?,
+                attention_pack(&kv.k, c.heads, keys)?,
+                attention_pack(&kv.v, c.heads, Pack::Rows)?,
+                attention_pack(q, c.heads, Pack::Rows)?,
             ));
         }
         let (batch, n, _, _) = q.dims4()?;
@@ -1272,13 +1270,11 @@ impl GemmaBackend {
         // Causal KV stays in [1, tokens, kv_heads, dim]. Strided batched GEMM
         // reads it directly, avoiding a full transpose and a second FP32 copy of V.
         let direct = !mask.two_way;
+        let causal = c.sliding || direct;
         let (key, value) = if direct {
             (kv.k.clone(), kv.v.clone())
         } else {
-            (
-                kv.k.transpose(1, 2)?.reshape((matrices, k_len, dim))?,
-                crate::gemma_ops::attention_pack(&kv.v, c.kv_heads, false)?,
-            )
+            (kv.k.transpose(1, 2)?.reshape((matrices, k_len, dim))?, attention_pack(&kv.v, c.kv_heads, Pack::Rows)?)
         };
         // Each document tile uses at most the plan's FP32 score budget. A multiple
         // of 32 keeps full query tiles aligned as the cached prefix grows.
@@ -1295,7 +1291,6 @@ impl GemmaBackend {
             // The per-row causal mask also hides right padding from live queries.
             let query_start = past + start;
             let first = if c.sliding { query_start.saturating_sub(self.cfg.sliding_window) } else { 0 };
-            let causal = c.sliding || direct;
             let end = if causal { query_start + len } else { n };
             let keys = end - first;
             let query = q.narrow(1, start, len)?.transpose(1, 2)?.reshape((matrices, group * len, dim))?;
@@ -1320,12 +1315,9 @@ impl GemmaBackend {
             };
             drop(scores);
             let probs = probs.reshape((matrices, group * len, keys))?;
-            let out = if direct {
-                // With batch one the visible window is contiguous, including a nonzero offset.
-                crate::gemma_ops::omni_values(&probs, &value.narrow(1, first, keys)?)?
-            } else {
-                probs.matmul(&value.narrow(1, first, keys)?)?
-            };
+            // With batch one the interleaved window stays contiguous even at a nonzero offset.
+            let values = value.narrow(1, first, keys)?;
+            let out = if direct { crate::gemma_ops::omni_values(&probs, &values)? } else { probs.matmul(&values)? };
             tiles.push(out.reshape((batch, heads, len, dim))?.transpose(1, 2)?.to_dtype(q.dtype())?);
         }
         Ok(Tensor::cat(&tiles, 1)?.reshape((batch, n, heads * dim))?)
@@ -1355,27 +1347,25 @@ impl GemmaBackend {
         // The tile bound below includes the full batch, so score workspace stays bounded.
         let k_len = kv.k.dim(1)?;
         #[cfg(feature = "cuda")]
-        let two_way_tile = mask.two_way
-            && !mask.last_only
-            && offset == 0
-            && kv.start == 0
-            && n == k_len
-            && (257..=Self::OMNI_LONG_LIMIT).contains(&n)
-            && batch <= Self::OMNI_LONG_LIMIT / n;
-        #[cfg(feature = "cuda")]
-        let causal_tile = !mask.two_way
-            && batch == 1
-            // A final singleton also reads the interleaved prefix directly.
-            // Avoid expanding one entire K or V to FP32 just for that query.
-            && ((!mask.last_only && (2..=self.ops.prefill_chunk()).contains(&n))
-                || (n == 1 && !c.sliding))
-            && k_len <= Self::OMNI_DOCUMENT_LIMIT
-            && kv.start <= offset
-            && n <= k_len
-            && offset - kv.start == k_len - n;
+        let omni_tile = if mask.two_way {
+            !mask.last_only
+                && offset == 0
+                && kv.start == 0
+                && n == k_len
+                && (257..=Self::OMNI_LONG_LIMIT).contains(&n)
+                && batch <= Self::OMNI_LONG_LIMIT / n
+        } else {
+            // A final global singleton also reads the interleaved prefix directly.
+            batch == 1
+                && ((!mask.last_only && (2..=self.ops.prefill_chunk()).contains(&n)) || (n == 1 && !c.sliding))
+                && k_len <= Self::OMNI_DOCUMENT_LIMIT
+                && kv.start <= offset
+                && n <= k_len
+                && offset - kv.start == k_len - n
+        };
         #[cfg(feature = "cuda")]
         if self.ops.is_omni()
-            && (two_way_tile || causal_tile)
+            && omni_tile
             && !mask.has_image_groups
             && mask.positions.is_none()
             && attention_dtype == DType::F32
@@ -1427,9 +1417,7 @@ impl GemmaBackend {
                 && mask.two_way
                 && len == n
                 && n == k_len
-                && matches!(n, 64 | 128 | 192 | 256)
-                && batch <= 32
-                && matches!((c.heads, c.head_dim), (8, 256 | 512))
+                && short_omni_shape(batch, n, c.heads, c.head_dim)
                 && out.dtype() == DType::F32
                 && q.dtype() == DType::BF16
             {
