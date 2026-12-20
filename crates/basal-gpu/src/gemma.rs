@@ -2511,7 +2511,7 @@ impl Backend for GemmaBackend {
             );
         }
         if longest > 512 {
-            let tokens = longest.min(Self::PREFILL_CHUNK);
+            let tokens = longest.min(Self::PREFILL_CHUNK as u64);
             let past = longest - tokens;
             run(StepWork { batch: 1, tokens, past, cache_next: true, media_tokens: 0, codes }, crate::Tally::default());
         }
@@ -2547,7 +2547,7 @@ impl Backend for GemmaBackend {
                     0
                 };
                 let prompt = m.longest_prompt.max(1);
-                let tokens = prompt.min(Self::PREFILL_CHUNK + span);
+                let tokens = prompt.min(Self::PREFILL_CHUNK as u64 + span);
                 let media_tokens = m.items.iter().map(MediaItemShape::soft_tokens).sum::<u64>().min(tokens);
                 let step = StepWork { batch: 1, tokens, past: prompt - tokens, cache_next: true, media_tokens, codes };
                 run(step, slot);
