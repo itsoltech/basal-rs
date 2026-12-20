@@ -48,6 +48,8 @@ pub enum KernelSet {
     GemmaOmniV1,
     /// Omni V1 with long two-way last-token readout and windowed attention.
     GemmaOmniV2,
+    /// Omni V2 with causal attention for documents above 4096 tokens.
+    GemmaOmniV3,
     /// Opt-in CUDA Llama BF16 thinking: BF16 RoPE table and q/k stores (C1/C2), an f32 interior residual with
     /// layer-end rounding (C3'), BF16 readout (C4), f32 SiLU through multiply (K3), and GEMM bias epilogues (K4-E).
     /// Not a parity mode: GEMM/FA2/norm/readout reductions, transcendentals and other backends remain deferred.
@@ -61,6 +63,7 @@ impl KernelSet {
         KernelSet::GemmaExpertCompactV1,
         KernelSet::GemmaOmniV1,
         KernelSet::GemmaOmniV2,
+        KernelSet::GemmaOmniV3,
         KernelSet::Qwen35V1,
         KernelSet::Qwen35V2,
         KernelSet::Qwen35V3,
@@ -73,12 +76,22 @@ impl KernelSet {
             Self::V1 => "basal-kernels.1",
             Self::GemmaOmniV1 => "basal-gemma-omni-last-token.1",
             Self::GemmaOmniV2 => "basal-gemma-omni-last-token.2",
+            Self::GemmaOmniV3 => "basal-gemma-omni-last-token.3",
             Self::GemmaExpertCompactV1 => "basal-gemma-expert-compact.1",
             Self::LlamaThinkBf16V1 => "basal-llama-think-bf16-pointwise.1",
             Self::Qwen35V1 => "basal-qwen35-reference.1",
             Self::Qwen35V2 => "basal-qwen35.2",
             Self::Qwen35V3 => "basal-qwen35.3",
             Self::Qwen35V4 => "basal-qwen35.4",
+        }
+    }
+
+    pub(crate) fn omni_ops(self) -> Option<GemmaOps> {
+        match self {
+            Self::GemmaOmniV1 => Some(GemmaOps::OmniBf16),
+            Self::GemmaOmniV2 => Some(GemmaOps::OmniLongBf16),
+            Self::GemmaOmniV3 => Some(GemmaOps::OmniDocumentBf16),
+            _ => None,
         }
     }
 }
@@ -521,9 +534,7 @@ impl DispatchRule {
                 {
                     match o.precision {
                         Precision::F16 => GemmaOps::FusedF16,
-                        Precision::Bf16 if kernel_set == KernelSet::GemmaOmniV1 => GemmaOps::OmniBf16,
-                        Precision::Bf16 if kernel_set == KernelSet::GemmaOmniV2 => GemmaOps::OmniLongBf16,
-                        Precision::Bf16 => GemmaOps::FusedBf16,
+                        Precision::Bf16 => kernel_set.omni_ops().unwrap_or(GemmaOps::FusedBf16),
                         Precision::F32 => GemmaOps::Reference,
                     }
                 } else {
@@ -616,6 +627,8 @@ pub enum GemmaOps {
     OmniBf16,
     /// As above, with the long two-way profile up to 4096 tokens.
     OmniLongBf16,
+    /// Long two-way profile plus causal documents above 4096 tokens.
+    OmniDocumentBf16,
 }
 
 impl GemmaOps {
@@ -623,6 +636,7 @@ impl GemmaOps {
         match self {
             Self::OmniBf16 => Some(KernelSet::GemmaOmniV1),
             Self::OmniLongBf16 => Some(KernelSet::GemmaOmniV2),
+            Self::OmniDocumentBf16 => Some(KernelSet::GemmaOmniV3),
             _ => None,
         }
     }
@@ -664,7 +678,14 @@ impl ExecutionPolicy {
             }),
             Self::Gemma { stages } => json!({"family": "gemma", "stages": stages.iter().map(|s| json!({
                 "attention_products": match s.attention_products { AttentionProducts::F32 => "f32", AttentionProducts::F16 => "f16" },
-                "ops": match s.ops { GemmaOps::Reference => "reference", GemmaOps::FusedF16 => "fused_f16", GemmaOps::FusedBf16 => "fused_bf16", GemmaOps::OmniBf16 => KernelSet::GemmaOmniV1.id(), GemmaOps::OmniLongBf16 => KernelSet::GemmaOmniV2.id() },
+                "ops": match s.ops {
+                    GemmaOps::Reference => "reference",
+                    GemmaOps::FusedF16 => "fused_f16",
+                    GemmaOps::FusedBf16 => "fused_bf16",
+                    GemmaOps::OmniBf16 => KernelSet::GemmaOmniV1.id(),
+                    GemmaOps::OmniLongBf16 => KernelSet::GemmaOmniV2.id(),
+                    GemmaOps::OmniDocumentBf16 => KernelSet::GemmaOmniV3.id(),
+                },
             })).collect::<Vec<_>>()}),
         }
     }
@@ -912,7 +933,7 @@ impl ResolvedExecutionPlan {
         let pinned = options.reproducibility == Reproducibility::Pinned;
         let gpus = InstanceGpus::query(devices)?;
         let policy = rule.policy(&options, &gpus, kernel_set)?;
-        if matches!(kernel_set, KernelSet::GemmaOmniV1 | KernelSet::GemmaOmniV2)
+        if kernel_set.omni_ops().is_some()
             && (options.quantization != Quantization::None
                 || !matches!(arch, Architecture::Gemma4(cfg) if !cfg.text_only && !cfg.unified
                     && cfg.moe.is_none() && matches!((cfg.hidden, cfg.layers.len()), (1536,35) | (2560,42)))

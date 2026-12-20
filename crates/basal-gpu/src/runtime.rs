@@ -140,10 +140,7 @@ impl RuntimeBackend {
                 anyhow::ensure!(
                     !media
                         && quantization == Quantization::None
-                        && matches!(
-                            plan.kernel_set(),
-                            crate::KernelSet::V1 | crate::KernelSet::GemmaOmniV1 | crate::KernelSet::GemmaOmniV2
-                        ),
+                        && (plan.kernel_set() == crate::KernelSet::V1 || plan.kernel_set().omni_ops().is_some()),
                     "Gemma table offload requires text input, quantization none and a compatible Gemma kernel set"
                 );
                 anyhow::ensure!(

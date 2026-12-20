@@ -54,6 +54,10 @@ pub(crate) struct ModelOptions {
     #[arg(long, conflicts_with = "omni_last_token")]
     #[serde(default)]
     pub omni_long_token: bool,
+    /// Extend Omni BF16 to causal prompts above 4096 tokens (changes numerics, requires --table-offload on)
+    #[arg(long, conflicts_with_all = ["omni_last_token", "omni_long_token"])]
+    #[serde(default)]
+    pub omni_document: bool,
     /// Two-way Gemma on one CUDA GPU: keep the first N layers' MLP or expert weights and
     /// the per-layer token embedding (if present) in host RAM. Transfers on each forward.
     #[arg(long)]
@@ -131,7 +135,7 @@ impl ModelOptions {
     }
 
     pub(crate) fn omni_profile(&self) -> bool {
-        self.omni_last_token || self.omni_long_token
+        self.omni_last_token || self.omni_long_token || self.omni_document
     }
 
     /// The optional profile uses BF16 reductions even on GPUs where Nano defaults to FP16.
@@ -223,6 +227,7 @@ impl ModelOptions {
         if cli.omni_profile() {
             self.omni_last_token = cli.omni_last_token;
             self.omni_long_token = cli.omni_long_token;
+            self.omni_document = cli.omni_document;
         }
         if cli.table_offload.is_some() {
             self.table_offload.clone_from(&cli.table_offload);
@@ -307,9 +312,10 @@ impl ModelOptions {
         } else {
             ensure!(!self.has_edge_options(), "--gguf and --edge-* options require --mode edge");
         }
+        let profiles = [self.omni_last_token, self.omni_long_token, self.omni_document];
         ensure!(
-            !(self.omni_last_token && self.omni_long_token),
-            "choose only one of omni_last_token or omni_long_token"
+            profiles.into_iter().filter(|&enabled| enabled).count() <= 1,
+            "choose only one of omni_last_token, omni_long_token or omni_document"
         );
         ensure!(
             !self.omni_profile() || self.table_offload.as_deref() == Some("on"),

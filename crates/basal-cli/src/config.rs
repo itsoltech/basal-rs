@@ -272,7 +272,7 @@ impl ModelConfig {
         if self.recheck.is_some() {
             ensure!(
                 options.omni_profile() && !options.no_calibration,
-                "recheck requires a calibrated omni_last_token or omni_long_token profile"
+                "recheck requires a calibrated omni_last_token, omni_long_token or omni_document profile"
             );
         }
         if options.omni_profile() {

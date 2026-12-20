@@ -711,12 +711,17 @@ static OMNI_LAST_TOKEN: Profile =
 static OMNI_LONG_TOKEN: Profile =
     Profile { id: "omni-last-token.v2", kernel_set: KernelSet::GemmaOmniV2, ..GEMMA_TWO_WAY };
 
+static OMNI_DOCUMENT: Profile =
+    Profile { id: "omni-last-token.v3", kernel_set: KernelSet::GemmaOmniV3, ..GEMMA_TWO_WAY };
+
 /// Select explicitly before resolving GEMM tables or freezing the execution plan.
 pub(crate) fn execution_profile(
     manifest: &ModelManifest,
     options: &crate::model_options::ModelOptions,
 ) -> &'static Profile {
-    if options.omni_long_token {
+    if options.omni_document {
+        &OMNI_DOCUMENT
+    } else if options.omni_long_token {
         &OMNI_LONG_TOKEN
     } else if options.omni_last_token {
         &OMNI_LAST_TOKEN
