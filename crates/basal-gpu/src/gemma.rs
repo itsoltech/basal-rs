@@ -1295,7 +1295,7 @@ impl GemmaBackend {
             // The per-row causal mask also hides right padding from live queries.
             let query_start = past + start;
             let first = if c.sliding { query_start.saturating_sub(self.cfg.sliding_window) } else { 0 };
-            let causal = c.sliding || !mask.two_way;
+            let causal = c.sliding || direct;
             let end = if causal { query_start + len } else { n };
             let keys = end - first;
             let query = q.narrow(1, start, len)?.transpose(1, 2)?.reshape((matrices, group * len, dim))?;
@@ -2201,8 +2201,8 @@ impl GemmaBackend {
         t.add(crate::prod(&[groups, len, hd, e]));
     }
 
-    /// `GemmaBackend::attention` of `b` rows of `n` queries over `keys` positions, with the same tile sizes as the
-    /// source (score tiles bounded to 128 MiB of f32 where one query row fits).
+    /// For models covered by `device_work_bound`, score tiles use at most 128 MiB when a query row fits.
+    /// Two-way models (including both Omni tile budgets) return Unknown before reaching this estimate.
     fn attention_work(&self, b: u64, n: u64, keys: u64, c: &GemmaLayerConfig) -> crate::Tally {
         let (e, ea) = (Self::bytes(self.precision.compute()), Self::bytes(self.attention_dtype));
         let (heads, kvh, hd) = (c.heads as u64, c.kv_heads as u64, c.head_dim as u64);
