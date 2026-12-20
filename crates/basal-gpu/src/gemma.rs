@@ -86,6 +86,29 @@ struct Kv {
     start: usize,
 }
 
+impl Kv {
+    // The global cache belongs to one unpadded document. Append only the new rows
+    // and expose just the written prefix to attention and to layers sharing this KV.
+    fn append_document(
+        cache: &mut Option<Self>,
+        key: &Tensor,
+        value: &Tensor,
+        offset: usize,
+        total: usize,
+    ) -> Result<Self> {
+        let (_, n, heads, dim) = key.dims4()?;
+        if offset == 0 {
+            let k = Tensor::zeros((1, total, heads, dim), key.dtype(), key.device())?;
+            *cache = Some(Self { v: k.zeros_like()?, k, start: 0 });
+        }
+        let storage = cache.as_ref().context("missing global Omni document cache")?;
+        storage.k.slice_set(key, 1, offset)?;
+        storage.v.slice_set(value, 1, offset)?;
+        let end = offset + n;
+        Ok(Self { k: storage.k.narrow(1, 0, end)?, v: storage.v.narrow(1, 0, end)?, start: 0 })
+    }
+}
+
 pub struct GemmaBackend {
     pub(crate) dev: Device,
     /// The CUDA ordinal `dev` was opened with ([`crate::gpu_device`]).
@@ -128,6 +151,7 @@ struct Prompt<'a> {
     two_way: bool,
     codes: &'a [u32],
     padding: Option<&'a Tensor>,
+    total_tokens: usize,
 }
 
 struct AttentionMask<'a> {
@@ -795,6 +819,7 @@ impl GemmaBackend {
     const LONG_PROMPT: usize = 4096;
     // Versioned limit for GemmaOmniV2, independent of Compact chunk sizes.
     const OMNI_LONG_LIMIT: usize = 4096;
+    const OMNI_DOCUMENT_LIMIT: usize = 131_072;
 
     // Compact runs one unpadded prompt. The raw Q projection and the post-attention
     // residual each own their storage, and each block reads only the rows it replaces.
@@ -1310,7 +1335,7 @@ impl GemmaBackend {
             && !mask.two_way
             && batch == 1
             && (2..=Self::PREFILL_CHUNK).contains(&n)
-            && k_len <= 131_072
+            && k_len <= Self::OMNI_DOCUMENT_LIMIT
             && kv.start <= offset
             && n <= k_len
             && offset - kv.start == k_len - n;
@@ -1644,6 +1669,14 @@ impl GemmaBackend {
                     self.rotate(part, Some(&l.q_norm), rotary, first + start)
                 })?
             };
+            // From the third chunk onward concatenation would repeatedly copy past rows.
+            let document_cache = document
+                && media.is_none()
+                && !c.sliding
+                && c.head_dim == 512
+                && c.kv_heads <= 2
+                && prompt.total_tokens > 2 * Self::PREFILL_CHUNK
+                && prompt.total_tokens <= Self::OMNI_DOCUMENT_LIMIT;
             let kv = if c.shared_kv {
                 active[c.kv_source].as_ref().context("Gemma KV producer not run")?.clone()
             } else {
@@ -1660,13 +1693,16 @@ impl GemmaBackend {
                 drop(shared);
                 let key = self.rotate(&key, l.k_norm.as_ref(), rotary, 0)?;
                 let value = self.decoder_norm(&value, None, self.cfg.rms_eps)?;
-                match &cache[i] {
-                    Some(past) => Kv {
+                if document_cache {
+                    Kv::append_document(&mut cache[i], &key, &value, offset, prompt.total_tokens)?
+                } else if let Some(past) = &cache[i] {
+                    Kv {
                         k: Tensor::cat(&[&past.k, &key], 1)?,
                         v: Tensor::cat(&[&past.v, &value], 1)?,
                         start: past.start,
-                    },
-                    None => Kv { k: key, v: value, start: offset },
+                    }
+                } else {
+                    Kv { k: key, v: value, start: offset }
                 }
             };
             drop((k, v));
@@ -1686,7 +1722,9 @@ impl GemmaBackend {
             let position = if reduced && document { offset + readouts[0] } else { offset + first };
             let attended = self.attention(&query, &kv, c, position, &mask, &l.head_map)?;
             drop(query);
-            if !c.shared_kv && cache_next {
+            if c.shared_kv || !cache_next {
+                cache[i] = None;
+            } else if !document_cache {
                 let keep =
                     if c.sliding { kv.k.dim(1)?.min(self.cfg.sliding_window.saturating_sub(1)) } else { kv.k.dim(1)? };
                 let skip = kv.k.dim(1)? - keep;
@@ -1695,8 +1733,6 @@ impl GemmaBackend {
                     v: kv.v.narrow(1, skip, keep)?.contiguous()?,
                     start: kv.start + skip,
                 });
-            } else {
-                cache[i] = None;
             }
             if !discard_kv && self.cfg.layers.iter().any(|other| other.shared_kv && other.kv_source == i) {
                 active[i] = Some(kv);
@@ -1772,7 +1808,7 @@ impl GemmaBackend {
                 &ids[offset..end],
                 offset,
                 &mut cache,
-                Prompt { media, two_way, codes, padding: None },
+                Prompt { media, two_way, codes, padding: None, total_tokens: ids.len() },
                 &[end - offset - 1],
                 end < ids.len(),
                 gates,
@@ -1883,7 +1919,7 @@ impl GemmaBackend {
         } else {
             None
         };
-        let prompt = Prompt { two_way, padding: padding.as_ref(), ..Prompt::default() };
+        let prompt = Prompt { two_way, padding: padding.as_ref(), total_tokens: n, ..Prompt::default() };
         let hidden = self.step(&ids, 0, &mut cache, prompt, &readouts, false, gates)?;
         prompts
             .iter()
