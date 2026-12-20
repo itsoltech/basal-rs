@@ -116,6 +116,8 @@ pub enum PlanFeature {
     F16AttentionProducts,
     /// The two-way Gemma profile can batch short rows without a table.
     BatchedGemma,
+    /// Nano Q8 verified parallel CUDA rows in the native Edge runtime.
+    EdgeCuda { rows: usize },
 }
 
 /// How the main lane of `basal serve` collects requests.
@@ -153,7 +155,7 @@ impl SchedulingPolicy {
     /// The policy for an instance with `plan`: features the plan lacks fall back to [`Self::Immediate`].
     pub fn resolve(self, plan: &ResolvedExecutionPlan) -> Self {
         match self {
-            Self::CoalesceReturning { requires: PlanFeature::Explicit, .. } => self,
+            Self::CoalesceReturning { requires: PlanFeature::Explicit | PlanFeature::EdgeCuda { .. }, .. } => self,
             Self::CoalesceReturning { requires: PlanFeature::F16AttentionProducts, .. }
                 if plan.first_stage_attention_products() == Some(AttentionProducts::F16) =>
             {

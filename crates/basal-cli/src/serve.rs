@@ -6,8 +6,9 @@
 //! requests (validation errors are answered at once), orders the waiting ones (`--schedule`: highest response ratio
 //! next by default, or arrival order) and admits the first one and every other waiting request that fits
 //! `max_batch_tokens` packed tokens. Idle requests start immediately. Selected Omni profiles briefly collect
-//! returning clients after concurrent batches. `Engine::run_plans` executes the admitted requests together in
-//! each round. The budget counts shared prefixes once on causal models and full prompt lengths on two-way models.
+//! returning clients after concurrent batches. Verified Nano Q8 CUDA can also limit short batches to a native tile.
+//! `Engine::run_plans` executes the admitted requests together in each round. The budget counts shared prefixes
+//! once on causal models and full prompt lengths on two-way models.
 //! A request larger than the budget runs alone. Requests
 //! whose client disconnected while waiting are dropped. More than `max_inflight` waiting or running requests are
 //! refused with 529 (TypeSafe) or 503 (upstream) and `Retry-After: 1`.
@@ -507,6 +508,31 @@ struct Lane {
     waiting: Vec<Waiting>,
 }
 
+// ABI 1 packs up to 256 CUDA columns. Changing the row count rebuilds its graph.
+// Use stable pairs for short prompts, or a full group when each row fits in 64
+// columns. Inspect every candidate, without changing HRRN or FIFO order.
+fn edge_group(waiting: &[Waiting], rows: usize) -> usize {
+    let mut count = 0;
+    let mut width = 0;
+    for request in waiting.iter().take(rows) {
+        let [item] = request.plan.prepared.as_slice() else { break };
+        let [order] = item.orders.as_slice() else { break };
+        let len = order.input_ids.len();
+        if len > 128 {
+            break;
+        }
+        width = width.max(len);
+        count += 1;
+    }
+    if count < 2 {
+        usize::MAX
+    } else if count == rows && width <= 64 {
+        rows
+    } else {
+        2
+    }
+}
+
 impl Lane {
     fn new(
         schedule: Schedule,
@@ -519,9 +545,9 @@ impl Lane {
 
     /// Take the next batch: the first waiting request in schedule order always, then every other one that still fits
     /// the budget (packed tokens of the batch, a state shared by several requests counted once).
-    fn admit(&mut self, start: Instant) -> (Vec<(Job, RequestPlan)>, usize) {
+    fn admit(&mut self, start: Instant, edge_rows: Option<usize>) -> (Vec<(Job, RequestPlan)>, usize) {
         self.waiting.retain(|w| !w.job.reply.is_closed()); // clients gone (their handlers were dropped)
-        let (batch, tokens) = self.take(start);
+        let (batch, tokens) = self.take(start, edge_rows);
         if let Some(metrics) = &self.metrics {
             metrics.waiting(self.waiting.len());
         }
@@ -531,17 +557,20 @@ impl Lane {
         (batch, tokens)
     }
 
-    fn take(&mut self, start: Instant) -> (Vec<(Job, RequestPlan)>, usize) {
+    fn take(&mut self, start: Instant, edge_rows: Option<usize>) -> (Vec<(Job, RequestPlan)>, usize) {
         if self.schedule == Schedule::Hrrn {
             let rate = self.rate;
             let ratio = |w: &Waiting| (start - w.job.arrived).as_secs_f64() * rate / w.tokens as f64;
             self.waiting.sort_by(|a, b| ratio(b).total_cmp(&ratio(a)));
         }
+        let limit = edge_rows.map_or(usize::MAX, |rows| edge_group(&self.waiting, rows));
         let mut batch = Vec::new();
         let mut size = TrieSize::default();
         let mut rest = Vec::with_capacity(self.waiting.len());
         for mut w in self.waiting.drain(..) {
-            if batch.is_empty() || size.tokens + size.plan_growth(&w.plan) <= self.max_batch_tokens {
+            if batch.is_empty()
+                || (batch.len() < limit && size.tokens + size.plan_growth(&w.plan) <= self.max_batch_tokens)
+            {
                 size.insert_plan(&w.plan);
                 // Both lanes leave queued only on admission, after planning and any long-lane handoff.
                 drop(w.job.queued.take());
@@ -631,11 +660,20 @@ fn scheduler<B: Backend>(
     // `CoalesceReturning` (a profile policy, resolved with the engine's plan): a model idle for at least `idle` still
     // starts immediately; after a concurrent batch, collect its returning clients for at most `window`, avoiding
     // repeated 1+(N-1) forwards. This runs on the dedicated GPU thread, never on a Tokio executor worker.
-    let coalesce = match scheduling {
-        crate::models::SchedulingPolicy::CoalesceReturning { window, idle, .. } => Some((window, idle)),
-        crate::models::SchedulingPolicy::Immediate => None,
+    use crate::models::{PlanFeature, SchedulingPolicy};
+    let (coalesce, edge_rows) = match scheduling {
+        SchedulingPolicy::CoalesceReturning { window, idle, requires } => {
+            let rows = match requires {
+                // chunks_with_budget rounds 3–4 short rows up to 4 × 128.
+                PlanFeature::EdgeCuda { rows } if lane.max_batch_tokens >= 512 => Some(rows),
+                PlanFeature::EdgeCuda { .. } if lane.max_batch_tokens >= 256 => Some(2),
+                _ => None,
+            };
+            (Some((window, idle)), rows)
+        }
+        SchedulingPolicy::Immediate => (None, None),
     };
-    let mut last_batch = 1;
+    let mut concurrent = false;
     let mut deferred = None;
     loop {
         let mut arrived: Vec<Job> = Vec::new();
@@ -653,10 +691,11 @@ fn scheduler<B: Backend>(
             arrived.push(j);
         }
         if let Some((window, _)) =
-            coalesce.filter(|&(_, idle)| last_batch > 1 && !had_backlog && wait_start.elapsed() < idle)
+            coalesce.filter(|&(_, idle)| !had_backlog && concurrent && wait_start.elapsed() < idle)
         {
             let until = Instant::now() + window;
-            while Instant::now() < until {
+            // For a verified Edge pack, release the pair as soon as both clients arrive.
+            while (edge_rows.is_none() || arrived.len() < 2) && Instant::now() < until {
                 match rx.try_recv() {
                     Ok(job) => arrived.push(job),
                     Err(mpsc::error::TryRecvError::Disconnected) => break,
@@ -724,11 +763,14 @@ fn scheduler<B: Backend>(
             }
         }
         let start = Instant::now();
-        let (batch, tokens) = lane.admit(start);
-        last_batch = batch.len().max(1);
-        if !batch.is_empty() {
+        let (batch, tokens) = lane.admit(start, edge_rows);
+        let n = batch.len();
+        if n > 0 {
             lane.run(&mut engine, batch, tokens, start);
         }
+        // Two clients can otherwise alternate singletons indefinitely. Pending work
+        // after a forward is evidence of concurrency even for a batch of one.
+        concurrent = n > 1 || (edge_rows.is_some() && n == 1 && !rx.is_empty());
     }
 }
 
@@ -746,7 +788,7 @@ fn long_lane<B: Backend>(mut engine: Engine<B>, rx: std::sync::mpsc::Receiver<Wa
             lane.waiting.push(w);
         }
         let start = Instant::now();
-        let (batch, tokens) = lane.admit(start);
+        let (batch, tokens) = lane.admit(start, None);
         if !batch.is_empty() {
             lane.run(&mut engine, batch, tokens, start);
         }

@@ -127,17 +127,32 @@ models:
 | `--edge-gpu-mb` | `0` | Budżet GPU w MiB. Zero oznacza brak dodatkowego limitu. Zbyt mały budżet może zablokować start. |
 | `--edge-batch-tokens` | `8192` | Dodatni limit sumy długości promptów w jednym wywołaniu biblioteki. Ogranicza też pojedynczy prompt. |
 
-W Nano Q8 na CUDA serwer basal-rs daje powracającym klientom **1 ms**
-na zebranie kolejnej grupy żądań. Włącza to okno tylko wtedy, gdy biblioteka
-potwierdzi przy starcie pakowanie wierszy (`cuda_pack=verified`, `blocks=q8_0`).
-Po pojedynczym żądaniu, przy zaległej kolejce oraz po co najmniej 50 ms
-bezczynności serwer rusza od razu. Przy pozostałych konfiguracjach Edge
-domyślne okno wynosi zero.
+### Grupowanie żądań Nano Q8 na CUDA
 
-W YAML możesz ustawić `batch_window_ms` dla każdego modelu Edge.
-Wartość `0` wyłącza oczekiwanie. Dodatnia wartość do `1000` zastępuje
-domyślne okno, również na CPU. Przed zmianą porównaj przepustowość i p99
-przy typowej dla swojej aplikacji liczbie klientów.
+Serwer korzysta z pakowania CUDA, gdy biblioteka potwierdzi przy starcie
+`cuda_pack=verified`, `blocks=q8_0` i `cuda_rows` od 2 do 4. Biblioteka
+[Basal Edge ABI 1](https://github.com/rkinas/basal/blob/f871378959c4dbe8c72fdc4af035fcb4ed73fafc/native/edge/src/edge.cpp)
+mieści do 256 tokenów w jednym wywołaniu grafu. Zmiana liczby wierszy
+wymaga przebudowy grafu.
+
+Domyślnie basal-rs po zaobserwowaniu równoległych żądań czeka na powrót
+drugiego klienta do 1 ms. Gdy para jest gotowa, może od razu rozpocząć
+planowanie. Pierwsze żądanie po co najmniej 50 ms bezczynności oraz
+żądania przy zaległej kolejce ruszają bez dodatkowego czekania.
+
+Dla dwóch kolejnych żądań po jednym prompcie do 128 tokenów serwer
+preferuje parę. Jeśli ma komplet `cuda_rows` takich żądań, każde do
+64 tokenów, może wysłać całą grupę. Ta reguła zachowuje kolejność
+FIFO lub HRRN. Wymaga `max_batch_tokens` co najmniej 256 dla pary
+i 512 dla większych grup. Przy mniejszym budżecie pozostaje zwykłe
+okno 1 ms. W pozostałych konfiguracjach Edge domyślne okno wynosi zero.
+
+W YAML jawne `batch_window_ms` zastępuje obie reguły automatyczne.
+Wartość `0` wyłącza oczekiwanie. Liczba od 1 do 1000 ustawia zwykłe
+okno zbierania powracających żądań, również na CPU. Porównaj przepustowość
+i p99 przy typowej dla swojej aplikacji liczbie klientów.
+
+### Długość promptu
 
 Prompt wraz z pytaniem i opcjami ma maksymalnie **8192 tokeny**.
 Warstwy globalne mogą czytać dwukierunkowo do **4096 tokenów** włącznie,
