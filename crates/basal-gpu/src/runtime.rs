@@ -25,6 +25,8 @@ pub enum PlannedPlacement<'a> {
     Single(usize),
     /// One CUDA GPU with the first `layers` feed-forward blocks backed by host memory.
     GemmaHost { device: usize, layers: usize },
+    /// One CUDA GPU with Gemma embedding and readout tables on the host and optional W8A16 projections.
+    GemmaTables { device: usize, w8a16: bool },
     /// Consecutive layer ranges on the split's GPUs (CUDA).
     Split(&'a LayerSplit),
 }
@@ -33,6 +35,8 @@ pub enum RuntimeBackend {
     Qwen35(Box<crate::qwen35::Qwen35Backend>),
     Llama(Box<crate::GpuBackend>),
     Gemma(Box<crate::gemma::GemmaBackend>),
+    /// A separately loaded Edge model with no GPU execution plan.
+    Edge(Box<crate::edge::EdgeBackend>),
     #[cfg(all(feature = "intel", not(target_os = "macos")))]
     Intel(Box<crate::intel::IntelBackend>),
 }
@@ -128,6 +132,23 @@ impl RuntimeBackend {
                     dir, c, precision, readout, device, media, layers,
                 )?))
             }
+            PlannedPlacement::GemmaTables { device, w8a16 } => {
+                let Architecture::Gemma4(c) = cfg else {
+                    anyhow::bail!("table offload requires a Gemma model");
+                };
+                anyhow::ensure!(cfg!(feature = "cuda"), "Gemma table offload requires CUDA");
+                anyhow::ensure!(
+                    !media && quantization == Quantization::None && plan.kernel_set() == crate::KernelSet::V1,
+                    "Gemma table offload requires text input, quantization none and the V1 kernel set"
+                );
+                anyhow::ensure!(
+                    !w8a16 || (precision == Precision::Bf16 && readout == Readout::F32),
+                    "Gemma W8A16 requires BF16 precision and FP32 readout"
+                );
+                Self::Gemma(Box::new(crate::gemma::GemmaBackend::load_offloaded(
+                    dir, c, precision, readout, device, w8a16,
+                )?))
+            }
             PlannedPlacement::Split(split) => {
                 Self::load_split_with_media(dir, cfg, precision, readout, kernels, quantization, split, media)?
             }
@@ -150,6 +171,7 @@ impl RuntimeBackend {
             Self::Qwen35(b) => b.apply_plan(plan),
             Self::Llama(b) => b.apply_plan(plan),
             Self::Gemma(b) => b.apply_plan(plan),
+            Self::Edge(_) => Err(InferenceConfigError::PlanMismatch("Edge does not use a GPU execution plan")),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(_) => {
                 crate::inference::check_plan(plan)?;
@@ -270,7 +292,7 @@ impl RuntimeBackend {
         match self {
             Self::Llama(b) => b.stage_transfers(),
             Self::Gemma(b) => b.stage_transfers(),
-            Self::Qwen35(_) => None,
+            Self::Qwen35(_) | Self::Edge(_) => None,
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(_) => None,
         }
@@ -280,7 +302,7 @@ impl RuntimeBackend {
     pub fn dequant_profile(&self) -> Option<(Quantization, f64, u64)> {
         match self {
             Self::Llama(b) => b.dequant_profile(),
-            Self::Gemma(_) | Self::Qwen35(_) => None,
+            Self::Gemma(_) | Self::Qwen35(_) | Self::Edge(_) => None,
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.dequant_profile(),
         }
@@ -291,6 +313,7 @@ impl RuntimeBackend {
             Self::Llama(b) => b.load_s,
             Self::Gemma(b) => b.load_s,
             Self::Qwen35(b) => b.load_s,
+            Self::Edge(b) => b.load_s,
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.load_s,
         }
@@ -302,7 +325,7 @@ impl RuntimeBackend {
                 anyhow::ensure!(b.state_store.is_none(), "set the state cache budget before configuring its storage");
                 b.state_cache_bytes = bytes;
             }
-            Self::Gemma(_) | Self::Qwen35(_) => {
+            Self::Gemma(_) | Self::Qwen35(_) | Self::Edge(_) => {
                 anyhow::ensure!(bytes == 0, "this architecture does not support cross-request state cache; use 0")
             }
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
@@ -341,21 +364,21 @@ impl RuntimeBackend {
     pub fn state_cache_stats(&self) -> (u64, u64) {
         match self {
             Self::Llama(b) => (b.state_cache_hits, b.state_cache_inserts),
-            Self::Gemma(_) | Self::Qwen35(_) => (0, 0),
+            Self::Gemma(_) | Self::Qwen35(_) | Self::Edge(_) => (0, 0),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => (b.state_cache_hits, b.state_cache_inserts),
         }
     }
 
     pub fn supports_prefix_cache(&self) -> bool {
-        !matches!(self, Self::Gemma(_) | Self::Qwen35(_))
+        !matches!(self, Self::Gemma(_) | Self::Qwen35(_) | Self::Edge(_))
     }
 
     pub fn gemm_table_missing(&self) -> Vec<(usize, usize)> {
         match self {
             Self::Llama(b) => b.gemm_table_missing(),
             Self::Gemma(b) => b.gemm_table_missing(),
-            Self::Qwen35(_) => vec![],
+            Self::Qwen35(_) | Self::Edge(_) => vec![],
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.gemm_table_missing(),
         }
@@ -367,6 +390,7 @@ impl RuntimeBackend {
             Self::Llama(b) => b.load_gemm_table(v, name, table_only),
             Self::Gemma(b) => b.load_gemm_table(v, name),
             Self::Qwen35(b) => b.load_gemm_table(v, name),
+            Self::Edge(_) => anyhow::bail!("Edge does not use GEMM tables"),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.load_gemm_table(v, name),
         }
@@ -380,7 +404,7 @@ impl RuntimeBackend {
                     b.residual_max = Some(Default::default());
                 }
             }
-            Self::Gemma(_) | Self::Qwen35(_) => {
+            Self::Gemma(_) | Self::Qwen35(_) | Self::Edge(_) => {
                 anyhow::bail!("per-section profiling is not implemented for this architecture")
             }
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
@@ -397,7 +421,7 @@ impl RuntimeBackend {
     pub fn take_profile(&mut self) -> BTreeMap<&'static str, f64> {
         match self {
             Self::Llama(b) => b.profile.take().map(|p| p.into_inner()).unwrap_or_default(),
-            Self::Gemma(_) | Self::Qwen35(_) => Default::default(),
+            Self::Gemma(_) | Self::Qwen35(_) | Self::Edge(_) => Default::default(),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.profile.take().map(|p| p.into_inner()).unwrap_or_default(),
         }
@@ -406,7 +430,7 @@ impl RuntimeBackend {
     pub fn take_residual_max(&mut self) -> Vec<f32> {
         match self {
             Self::Llama(b) => b.residual_max.take().map(|p| p.into_inner()).unwrap_or_default(),
-            Self::Gemma(_) | Self::Qwen35(_) => vec![],
+            Self::Gemma(_) | Self::Qwen35(_) | Self::Edge(_) => vec![],
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.residual_max.take().map(|p| p.into_inner()).unwrap_or_default(),
         }
@@ -417,6 +441,7 @@ impl RuntimeBackend {
             Self::Llama(b) => b.memory_probe(),
             Self::Gemma(b) => GpuMemoryProbe::candle(b.dev.clone()),
             Self::Qwen35(b) => GpuMemoryProbe::candle(b.dev.clone()),
+            Self::Edge(_) => GpuMemoryProbe::candle(candle_core::Device::Cpu),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.memory_probe(),
         }
@@ -425,12 +450,13 @@ impl RuntimeBackend {
         self.memory_probe().snapshot()
     }
 
-    /// One memory probe per device of the model, with its ordinal, in stage order (one entry on one GPU).
+    /// One memory probe per GPU in stage order, with its ordinal. Edge exposes no GPU telemetry.
     pub fn memory_probes(&self) -> Vec<(usize, GpuMemoryProbe)> {
         match self {
             Self::Llama(b) => b.memory_probes(),
             Self::Gemma(b) => vec![(b.device, GpuMemoryProbe::candle(b.dev.clone()))],
             Self::Qwen35(b) => vec![(b.device, GpuMemoryProbe::candle(b.dev.clone()))],
+            Self::Edge(_) => vec![],
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => vec![(0, b.memory_probe())],
         }
@@ -442,6 +468,8 @@ impl RuntimeBackend {
     }
 }
 
+const EDGE_SINGLE_LANE: &str = "Edge supports only the main execution lane";
+
 impl Backend for RuntimeBackend {
     fn generation_logits(&mut self, prefix: &[u32], codes: &[u32]) -> Result<Vec<f32>> {
         // Only Llama specializes generation; the others keep the trait's full-prefix default.
@@ -449,6 +477,7 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => b.generation_logits(prefix, codes),
             Self::Gemma(b) => b.generation_logits(prefix, codes),
             Self::Qwen35(b) => b.generation_logits(prefix, codes),
+            Self::Edge(b) => b.generation_logits(prefix, codes),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.generation_logits(prefix, codes),
         }
@@ -537,6 +566,7 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => b.describe(),
             Self::Gemma(b) => b.describe(),
             Self::Qwen35(b) => b.describe(),
+            Self::Edge(b) => b.describe(),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.describe(),
         }
@@ -546,6 +576,7 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => b.letter_logits(rows, codes),
             Self::Gemma(b) => b.letter_logits(rows, codes),
             Self::Qwen35(b) => b.letter_logits(rows, codes),
+            Self::Edge(b) => b.letter_logits(rows, codes),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.letter_logits(rows, codes),
         }
@@ -553,7 +584,7 @@ impl Backend for RuntimeBackend {
     fn add_prefix(&mut self, ids: &[u32]) -> Result<()> {
         match self {
             Self::Llama(b) => b.add_prefix(ids),
-            Self::Gemma(_) | Self::Qwen35(_) => Ok(()),
+            Self::Gemma(_) | Self::Qwen35(_) | Self::Edge(_) => Ok(()),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.add_prefix(ids),
         }
@@ -561,7 +592,7 @@ impl Backend for RuntimeBackend {
     fn has_evidence(&self) -> bool {
         match self {
             Self::Llama(b) => b.has_evidence(),
-            Self::Gemma(_) | Self::Qwen35(_) => false,
+            Self::Gemma(_) | Self::Qwen35(_) | Self::Edge(_) => false,
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.has_evidence(),
         }
@@ -569,7 +600,7 @@ impl Backend for RuntimeBackend {
     fn evidence_scores(&mut self, ids: &[u32], t0: usize, t1: usize) -> Result<(Vec<f32>, Vec<f32>)> {
         match self {
             Self::Llama(b) => b.evidence_scores(ids, t0, t1),
-            Self::Gemma(_) | Self::Qwen35(_) => anyhow::bail!("this architecture has no evidence head"),
+            Self::Gemma(_) | Self::Qwen35(_) | Self::Edge(_) => anyhow::bail!("this architecture has no evidence head"),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.evidence_scores(ids, t0, t1),
         }
@@ -579,6 +610,7 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => Ok(Self::Llama(Box::new(b.fork()?))),
             Self::Gemma(b) => Ok(Self::Gemma(Box::new(b.fork()?))),
             Self::Qwen35(b) => Ok(Self::Qwen35(Box::new(b.fork()?))),
+            Self::Edge(_) => anyhow::bail!(EDGE_SINGLE_LANE),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => Ok(Self::Intel(Box::new(b.fork()?))),
         }
@@ -588,6 +620,7 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => b.set_gate(gate, urgent),
             Self::Gemma(b) => b.set_gate(gate, urgent),
             Self::Qwen35(b) => b.set_gate(gate, urgent),
+            Self::Edge(b) => b.set_gate(gate, urgent),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.set_gate(gate, urgent),
         }
@@ -597,6 +630,8 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => b.set_device_gate(device, gate, urgent),
             Self::Gemma(b) => b.set_device_gate(device, gate, urgent),
             Self::Qwen35(b) => b.set_device_gate(device, gate, urgent),
+            Self::Edge(_) if !urgent => anyhow::bail!(EDGE_SINGLE_LANE),
+            Self::Edge(b) => b.set_device_gate(device, gate, urgent),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.set_device_gate(device, gate, urgent),
         }
@@ -606,6 +641,7 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => b.device_health(),
             Self::Gemma(b) => b.device_health(),
             Self::Qwen35(b) => b.device_health(),
+            Self::Edge(b) => b.device_health(),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.device_health(),
         }
@@ -620,6 +656,10 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => b.set_device_work_class(device, gate, class),
             Self::Gemma(b) => b.set_device_work_class(device, gate, class),
             Self::Qwen35(b) => b.set_device_work_class(device, gate, class),
+            Self::Edge(_) if class != WorkClass::OnlineMain => {
+                Err(ExecutionError::Unsupported { reason: EDGE_SINGLE_LANE.into() })
+            }
+            Self::Edge(b) => b.set_device_work_class(device, gate, class),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.set_device_work_class(device, gate, class),
         }
@@ -629,6 +669,7 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => b.background_support(max_forward_tokens),
             Self::Gemma(b) => b.background_support(max_forward_tokens),
             Self::Qwen35(b) => b.background_support(max_forward_tokens),
+            Self::Edge(b) => b.background_support(max_forward_tokens),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.background_support(max_forward_tokens),
         }
@@ -638,6 +679,7 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => b.set_stop_token(stop),
             Self::Gemma(b) => b.set_stop_token(stop),
             Self::Qwen35(b) => b.set_stop_token(stop),
+            Self::Edge(b) => b.set_stop_token(stop),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.set_stop_token(stop),
         }
@@ -647,6 +689,7 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => b.configure_background(),
             Self::Gemma(b) => b.configure_background(),
             Self::Qwen35(b) => b.configure_background(),
+            Self::Edge(b) => b.configure_background(),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.configure_background(),
         }
@@ -656,6 +699,7 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => b.work_health(),
             Self::Gemma(b) => b.work_health(),
             Self::Qwen35(b) => b.work_health(),
+            Self::Edge(b) => b.work_health(),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.work_health(),
         }
@@ -665,6 +709,7 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => b.release_work(),
             Self::Gemma(b) => b.release_work(),
             Self::Qwen35(b) => b.release_work(),
+            Self::Edge(b) => b.release_work(),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.release_work(),
         }
@@ -674,6 +719,7 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => b.device_work_bound(shape),
             Self::Gemma(b) => b.device_work_bound(shape),
             Self::Qwen35(b) => b.device_work_bound(shape),
+            Self::Edge(b) => b.device_work_bound(shape),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.device_work_bound(shape),
         }
@@ -689,6 +735,7 @@ impl Backend for RuntimeBackend {
             Self::Llama(b) => b.host_staging(),
             Self::Gemma(b) => b.host_staging(),
             Self::Qwen35(b) => b.host_staging(),
+            Self::Edge(b) => b.host_staging(),
             #[cfg(all(feature = "intel", not(target_os = "macos")))]
             Self::Intel(b) => b.host_staging(),
         }
