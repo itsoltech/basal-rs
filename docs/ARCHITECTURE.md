@@ -235,6 +235,11 @@ profilu, a nowa arytmetyka to nowy wariant `KernelSet`; istniejące profile nie
 przechodzą na nie automatycznie. Przykładowo [profil `omni-last-token.v1`](EDGE.md#opcjonalny-profil-dla-krótkich-tekstów)
 wymaga jawnego włączenia. Używa `KernelSet::GemmaOmniV1`, ustala
 `auto` na BF16 i zachowuje dotychczasową politykę kolejkowania Omni.
+[Profil v2](EDGE.md#profil-dla-tekstów-do-4096-tokenów) używa osobnego
+`KernelSet::GemmaOmniV2`. Rozszerza odczyt na teksty dwukierunkowe
+do 4096 tokenów i grupuje zapytania według głowy KV. Limit jest częścią
+wersji obliczeń. [Powtórzenie przy progu](EDGE.md#powtórzenie-przy-progu)
+jest oddzielną opcją serwera. Pasmo trafia do sygnatury w `attn`.
 
 Plan powstaje w dwóch fazach. Najpierw CLI wybiera profil, ustala precyzję
 `dtype: auto` regułą profilu i pozyskuje oraz sprawdza tabelę GEMM (I/O,

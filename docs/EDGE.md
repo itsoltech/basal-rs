@@ -237,6 +237,85 @@ Profil ma osobną sygnaturę planu. Dopasuj ponownie reguły decyzyjne.
 Aby wrócić do poprzedniego profilu, pomiń opcję lub ustaw w YAML
 `omni_last_token: false`.
 
+### Profil dla tekstów do 4096 tokenów
+
+Profil `omni-last-token.v2` wybierasz zamiast v1 za pomocą
+`--omni-long-token` albo `omni_long_token: true`. Wymagania sprzętowe
+i opcje ładowania są takie same jak w v1. Oba profile są opcjonalne.
+Jawny wybór w CLI zastępuje wybór z YAML.
+
+```sh
+basal serve --model omni-2.0-nano --table-offload on --omni-long-token
+basal serve --model omni-2.0-mini --mode int8 --table-offload on --omni-long-token
+```
+
+Dla dwukierunkowego tekstu o długości do 4096 tokenów v2 zachowuje
+pełne klucze i wartości, a po ostatniej warstwie, która je tworzy,
+liczy dalej tylko pozycję odczytu. W warstwach z oknem przesuwnym
+ostatnie zapytanie widzi najwyżej 512 rzeczywistych tokenów.
+Długość obejmuje cały prompt z pytaniem i opcjami.
+
+Od 257 do 4096 tokenów v2 dzieli zapytania w warstwach z oknem na
+kafle po 256 pozycji. Każdy kafel przetwarza tylko potrzebny zakres
+kluczy z uwzględnieniem wyrównania. Głowy zapytań współdzielące K i V
+korzystają z tej samej macierzy. Mnożenie QK używa wejść BF16
+z akumulacją i wynikiem FP32. Softmax i mnożenie przez V pozostają
+w FP32. Zmienia się kolejność sumowania, więc porównaj decyzje
+z własną referencją i ponownie dopasuj reguły. Dla dłuższych wejść
+obowiązuje dotychczasowe przetwarzanie przyczynowe.
+Przełączenie na v2 nie podnosi limitu kontekstu.
+
+W [pomiarach na RTX 4060 i RTX 6000 Ada](../reports/omni-long-v2-2026-12-20/README.md)
+przy 4096 tokenach czas pojedynczego żądania był o 21,6–57,3% krótszy
+niż w odpowiednim trybie Basala 3.0.7. Przy 257 i 512 tokenach
+wynik zależał od modelu i karty. Sprawdź również ruch tuż powyżej
+4096 tokenów, gdzie czas odpowiedzi wyraźnie rośnie.
+
+### Powtórzenie przy progu
+
+W serwerze z profilem v1 lub v2 możesz włączyć `recheck` w konfiguracji
+konkretnego modelu. W przykładzie aplikacja automatyzuje odpowiedzi od
+90% pewności. Serwer ponawia obliczenia dla wyników od 89,5% do 90,5%
+włącznie. Samo ustawienie progu nie wprowadza reguły automatyzacji.
+
+```yaml
+models:
+  - repo: Remek/basal-omni-2.0-mini
+    revision: b536a8ad60f8dde12560378b4f36042197387012
+    mode: int8
+    orders: "1"
+    table_offload: "on"
+    omni_long_token: true
+    recheck: {threshold: 0.90, margin: 0.005}
+```
+
+- `threshold` musi być większy od 0 i mniejszy od 1. Dodatni
+  `margin` wyznacza połowę szerokości pasma, które musi się mieścić
+  w [0, 1]. Oba pola są wymagane. Aby wyłączyć powtórzenia, pomiń `recheck`.
+- Serwer porównuje `confidence` widoczne w odpowiedzi danego dialektu.
+  Dla natywnego Basala to największe prawdopodobieństwo. TypeSafe
+  normalizuje pewność względem liczby opcji, więc ten sam próg może tam
+  objąć inne przypadki.
+- Funkcja dotyczy bezpośrednich żądań HTTP z samymi zwykłymi, kalibrowanymi
+  pytaniami tekstowymi `choice` bez błędów. W partii muszą być co najmniej
+  dwa plany z pytaniami do obliczenia. Serwer może wewnętrznie podzielić
+  partię według długości. Wystarczy jedna odpowiedź w paśmie, aby silnik
+  ponowił cały plan raz, osobno, na tym samym workerze. Zwraca cały drugi
+  wynik, nawet gdy zmieniła się klasa. Błąd ponowienia dotyczy tylko tego
+  żądania.
+- W `/v1/models` pole `attn.recheck` opisuje konfigurację. Po rzeczywistym
+  powtórzeniu odpowiedź ma `usage.rechecked: true` i `usage.recheck_ms`.
+  Nagłówek `x-basal-batch-requests` zachowuje pierwotny rozmiar partii.
+  `x-basal-compute-ms` obejmuje pierwszą partię i własne powtórzenie,
+  bez oczekiwania na inne powtórzenia. Mierz też czas całego żądania.
+- Nie łącz tej opcji z cache odpowiedzi, `reread`, regułami decyzyjnymi
+  ani udziałem modelu w kaskadzie. Adaptery OpenAI, MCP, ranking i zadania
+  Batch nie korzystają z tej funkcji.
+
+Szersze pasmo może zwiększyć czas oczekiwania kolejnych klientów.
+Powtórzenie ogranicza wpływ grupowania na decyzje blisko progu.
+Nie gwarantuje prawidłowej odpowiedzi ani stabilności poza pasmem.
+
 ## Kalibracja
 
 W Edge dla domyślnego układu serwer wybiera pierwszy dostępny plik z listy.
