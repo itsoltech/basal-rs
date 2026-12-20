@@ -44,12 +44,8 @@ pub enum KernelSet {
     V1,
     /// Expert Compact with BF16 online attention in fused mode and FP32 accumulation.
     GemmaExpertCompactV1,
-    /// Opt-in Omni two-way BF16 reductions and short-text last-token readout.
-    GemmaOmniV1,
-    /// Omni V1 with long two-way last-token readout and windowed attention.
-    GemmaOmniV2,
-    /// Omni V2 with causal attention for documents above 4096 tokens.
-    GemmaOmniV3,
+    /// Omni text with causal document prefill and BF16 operands for long global PV.
+    GemmaOmniV4,
     /// Opt-in CUDA Llama BF16 thinking: BF16 RoPE table and q/k stores (C1/C2), an f32 interior residual with
     /// layer-end rounding (C3'), BF16 readout (C4), f32 SiLU through multiply (K3), and GEMM bias epilogues (K4-E).
     /// Not a parity mode: GEMM/FA2/norm/readout reductions, transcendentals and other backends remain deferred.
@@ -61,9 +57,7 @@ impl KernelSet {
     pub const SUPPORTED: &'static [KernelSet] = &[
         KernelSet::V1,
         KernelSet::GemmaExpertCompactV1,
-        KernelSet::GemmaOmniV1,
-        KernelSet::GemmaOmniV2,
-        KernelSet::GemmaOmniV3,
+        KernelSet::GemmaOmniV4,
         KernelSet::Qwen35V1,
         KernelSet::Qwen35V2,
         KernelSet::Qwen35V3,
@@ -74,24 +68,13 @@ impl KernelSet {
     pub fn id(self) -> &'static str {
         match self {
             Self::V1 => "basal-kernels.1",
-            Self::GemmaOmniV1 => "basal-gemma-omni-last-token.1",
-            Self::GemmaOmniV2 => "basal-gemma-omni-last-token.2",
-            Self::GemmaOmniV3 => "basal-gemma-omni-last-token.3",
+            Self::GemmaOmniV4 => "basal-gemma-omni-last-token.4",
             Self::GemmaExpertCompactV1 => "basal-gemma-expert-compact.1",
             Self::LlamaThinkBf16V1 => "basal-llama-think-bf16-pointwise.1",
             Self::Qwen35V1 => "basal-qwen35-reference.1",
             Self::Qwen35V2 => "basal-qwen35.2",
             Self::Qwen35V3 => "basal-qwen35.3",
             Self::Qwen35V4 => "basal-qwen35.4",
-        }
-    }
-
-    pub(crate) fn omni_ops(self) -> Option<GemmaOps> {
-        match self {
-            Self::GemmaOmniV1 => Some(GemmaOps::OmniBf16),
-            Self::GemmaOmniV2 => Some(GemmaOps::OmniLongBf16),
-            Self::GemmaOmniV3 => Some(GemmaOps::OmniDocumentBf16),
-            _ => None,
         }
     }
 }
@@ -534,7 +517,8 @@ impl DispatchRule {
                 {
                     match o.precision {
                         Precision::F16 => GemmaOps::FusedF16,
-                        Precision::Bf16 => kernel_set.omni_ops().unwrap_or(GemmaOps::FusedBf16),
+                        Precision::Bf16 if kernel_set == KernelSet::GemmaOmniV4 => GemmaOps::OmniDocumentBf16,
+                        Precision::Bf16 => GemmaOps::FusedBf16,
                         Precision::F32 => GemmaOps::Reference,
                     }
                 } else {
@@ -623,23 +607,8 @@ pub enum GemmaOps {
     FusedF16,
     /// Fused BF16 pointwise operations and short two-way text batches on CUDA.
     FusedBf16,
-    /// Omni Nano/Mini with FP32 warp reductions for RMSNorm and short text attention.
-    OmniBf16,
-    /// As above, with the long two-way profile up to 4096 tokens.
-    OmniLongBf16,
-    /// Long two-way profile plus causal documents above 4096 tokens.
+    /// Nano/Mini two-way text and causal documents on a single CUDA device.
     OmniDocumentBf16,
-}
-
-impl GemmaOps {
-    pub(crate) fn omni_kernels(self) -> Option<KernelSet> {
-        match self {
-            Self::OmniBf16 => Some(KernelSet::GemmaOmniV1),
-            Self::OmniLongBf16 => Some(KernelSet::GemmaOmniV2),
-            Self::OmniDocumentBf16 => Some(KernelSet::GemmaOmniV3),
-            _ => None,
-        }
-    }
 }
 
 /// The policy of one Gemma stage, decided with that stage's GPU.
@@ -677,14 +646,12 @@ impl ExecutionPolicy {
                 "device_default": {"rule": device_default.id(), "kernels": default_kernels},
             }),
             Self::Gemma { stages } => json!({"family": "gemma", "stages": stages.iter().map(|s| json!({
-                "attention_products": match s.attention_products { AttentionProducts::F32 => "f32", AttentionProducts::F16 => "f16" },
+                "attention_products": match s.attention_products { AttentionProducts::F32 if s.ops == GemmaOps::OmniDocumentBf16 => "f32_bf16_pv_above_32768", AttentionProducts::F32 => "f32", AttentionProducts::F16 => "f16" },
                 "ops": match s.ops {
                     GemmaOps::Reference => "reference",
                     GemmaOps::FusedF16 => "fused_f16",
                     GemmaOps::FusedBf16 => "fused_bf16",
-                    GemmaOps::OmniBf16 => KernelSet::GemmaOmniV1.id(),
-                    GemmaOps::OmniLongBf16 => KernelSet::GemmaOmniV2.id(),
-                    GemmaOps::OmniDocumentBf16 => KernelSet::GemmaOmniV3.id(),
+                    GemmaOps::OmniDocumentBf16 => KernelSet::GemmaOmniV4.id(),
                 },
             })).collect::<Vec<_>>()}),
         }
@@ -933,14 +900,14 @@ impl ResolvedExecutionPlan {
         let pinned = options.reproducibility == Reproducibility::Pinned;
         let gpus = InstanceGpus::query(devices)?;
         let policy = rule.policy(&options, &gpus, kernel_set)?;
-        if kernel_set.omni_ops().is_some()
+        if kernel_set == KernelSet::GemmaOmniV4
             && (options.quantization != Quantization::None
                 || !matches!(arch, Architecture::Gemma4(cfg) if !cfg.text_only && !cfg.unified
                     && cfg.moe.is_none() && matches!((cfg.hidden, cfg.layers.len()), (1536,35) | (2560,42)))
                 || !matches!(&policy, ExecutionPolicy::Gemma { stages }
-                    if matches!(stages.as_slice(), [stage] if stage.ops.omni_kernels() == Some(kernel_set))))
+                    if matches!(stages.as_slice(), [stage] if stage.ops == GemmaOps::OmniDocumentBf16)))
         {
-            return Err(PlanError::Option("Omni last-token profiles require two-way Omni Nano or Mini on one CUDA GPU with BF16, auto inference and fused kernels without pinned GEMM".into()));
+            return Err(PlanError::Option("The Omni document profile requires two-way Omni Nano or Mini on one CUDA GPU with BF16, auto inference and fused kernels without pinned GEMM".into()));
         }
         let fallback = match arch {
             _ if !tables_apply => GemmFallback::NotApplicable,

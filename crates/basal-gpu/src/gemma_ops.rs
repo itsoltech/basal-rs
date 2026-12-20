@@ -235,19 +235,20 @@ pub(crate) fn attention_pack(x: &Tensor, heads: usize, transpose: bool) -> Resul
     x.contiguous()?.apply_op1_no_bwd(&AttentionPack { heads, transpose })
 }
 
-/// Unscaled QK^T for Gemma. Q and K are already BF16 after RoPE. Keep
-/// the accumulator and the score matrix in FP32, including the GEMM store.
-struct OmniScores {
-    keys: std::ops::Range<usize>,
+/// BF16 inputs, FP32 accumulation and output. Scores may use packed keys
+/// or a single interleaved document. Values use only the latter layout.
+enum OmniProduct {
+    Scores(std::ops::Range<usize>),
+    Values,
 }
 
-impl CustomOp2 for OmniScores {
+impl CustomOp2 for OmniProduct {
     fn name(&self) -> &'static str {
-        "gemma-omni-scores"
+        "gemma-omni-product"
     }
 
     fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
-        candle_core::bail!("Omni scores require CUDA BF16")
+        candle_core::bail!("Omni attention products require CUDA BF16")
     }
 
     fn cuda_fwd(&self, q: &CudaStorage, ql: &Layout, k: &CudaStorage, kl: &Layout) -> Result<(CudaStorage, Shape)> {
@@ -255,61 +256,69 @@ impl CustomOp2 for OmniScores {
             cublas::{result, sys},
             driver::{DevicePtr, DevicePtrMut},
         };
-        let (matrices, rows, dim) = ql.shape().dims3()?;
-        let (km, tokens, width) = kl.shape().dims3()?;
-        let keys = self.keys.len();
-        // Even a full batch has at most 32 KV matrices (two heads per
-        // prompt). A query tile has at most 512 rows per grouped head.
+        let (matrices, rows, inner) = ql.shape().dims3()?;
+        let (tokens, dim, interleaved) = match kl.dims() {
+            &[m, t, d] if m == matrices && matches!(self, Self::Scores(_)) => (t, d, false),
+            &[1, t, m, d] if m == matrices && m <= 2 => (t, d, true),
+            _ => candle_core::bail!("invalid Omni KV layout"),
+        };
+        let (keys, first, columns, transpose) = match self {
+            Self::Scores(range) if range.end <= tokens && inner == dim => {
+                (range.len(), range.start, range.len(), sys::cublasOperation_t::CUBLAS_OP_T)
+            }
+            Self::Values if inner <= tokens => (inner, 0, dim, sys::cublasOperation_t::CUBLAS_OP_N),
+            _ => candle_core::bail!("invalid Omni product dimensions"),
+        };
         if !(1..=32).contains(&matrices)
             || !(1..=4096).contains(&rows)
             || !matches!(dim, 256 | 512)
-            || km != matrices
-            || width != dim
             || keys == 0
-            || self.keys.end > tokens
             || tokens > 131_072
             || matrices * rows * keys > (128 << 20) / std::mem::size_of::<f32>()
             || !q.device.same_device(&k.device)
         {
-            candle_core::bail!("invalid Omni QK tile");
+            candle_core::bail!("invalid Omni attention tile");
         }
+        let (leading, stride) = if interleaved { (matrices * dim, dim) } else { (dim, tokens * dim) };
         let dev = q.device.clone();
         let stream = dev.cuda_stream();
         let handle = dev.cublas_handle();
         let query = view::<half::bf16>(q, ql)?;
-        let key = view::<half::bf16>(k, kl)?.slice(self.keys.start * dim..);
+        let key = view::<half::bf16>(k, kl)?.slice(first * leading..);
         // SAFETY: beta=0 and the same-stream GEMM fills this entire owned allocation before use.
-        let mut output = unsafe { dev.alloc::<f32>(matrices * rows * keys)? };
+        let mut output = unsafe { dev.alloc::<f32>(matrices * rows * columns)? };
         let (qp, _qguard) = query.device_ptr(&stream);
         let (kp, _kguard) = key.device_ptr(&stream);
         let (out, guard) = output.device_ptr_mut(&stream);
         let (alpha, beta) = (1.0_f32, 0.0_f32);
         // SAFETY: contiguous BF16 views on one device, with the key range inside every matrix.
-        // cuBLAS sees column-major K^T Q. K retains the full token stride between KV heads.
+        // Column-major K^T Q or V P. With token-major KV, the last element touched is
+        // (first + keys - 1) * leading + (matrices - 1) * dim + dim - 1, within the written prefix.
+        // Packed keys instead have one complete tokens*dim matrix per head.
         // The layout bounds above keep sizes and strides within i32 and each product owns a disjoint FP32 output.
         // Host scalars and device guards live through enqueue on Candle's unchanged handle and stream.
         unsafe {
             result::gemm_strided_batched_ex(
                 *handle.handle(),
-                sys::cublasOperation_t::CUBLAS_OP_T,
+                transpose,
                 sys::cublasOperation_t::CUBLAS_OP_N,
-                keys as i32,
+                columns as i32,
                 rows as i32,
-                dim as i32,
+                inner as i32,
                 (&alpha as *const f32).cast(),
                 kp as *const _,
                 sys::cudaDataType::CUDA_R_16BF,
-                dim as i32,
-                (tokens * dim) as i64,
+                leading as i32,
+                stride as i64,
                 qp as *const _,
                 sys::cudaDataType::CUDA_R_16BF,
-                dim as i32,
-                (rows * dim) as i64,
+                inner as i32,
+                (rows * inner) as i64,
                 (&beta as *const f32).cast(),
                 out as *mut _,
                 sys::cudaDataType::CUDA_R_32F,
-                keys as i32,
-                (keys * rows) as i64,
+                columns as i32,
+                (columns * rows) as i64,
                 matrices as i32,
                 sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                 sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
@@ -317,12 +326,16 @@ impl CustomOp2 for OmniScores {
         }
         .w()?;
         drop(guard);
-        Ok((CudaStorage::wrap_cuda_slice(output, dev), (matrices, rows, keys).into()))
+        Ok((CudaStorage::wrap_cuda_slice(output, dev), (matrices, rows, columns).into()))
     }
 }
 
 pub(crate) fn omni_scores(q: &Tensor, k: &Tensor, keys: std::ops::Range<usize>) -> Result<Tensor> {
-    q.apply_op2_no_bwd(k, &OmniScores { keys })
+    q.apply_op2_no_bwd(k, &OmniProduct::Scores(keys))
+}
+
+pub(crate) fn omni_values(probs: &Tensor, v: &Tensor) -> Result<Tensor> {
+    probs.apply_op2_no_bwd(v, &OmniProduct::Values)
 }
 
 struct ExpertAttention {

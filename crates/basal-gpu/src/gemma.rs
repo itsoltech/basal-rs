@@ -98,8 +98,8 @@ impl Kv {
     ) -> Result<Self> {
         let (_, n, heads, dim) = key.dims4()?;
         if offset == 0 {
-            let k = Tensor::zeros((1, total, heads, dim), key.dtype(), key.device())?;
-            *cache = Some(Self { v: k.zeros_like()?, k, start: 0 });
+            let buffer = |x: &Tensor| Tensor::zeros((1, total, heads, dim), x.dtype(), x.device());
+            *cache = Some(Self { k: buffer(key)?, v: buffer(value)?, start: 0 });
         }
         let storage = cache.as_ref().context("missing global Omni document cache")?;
         storage.k.slice_set(key, 1, offset)?;
@@ -693,7 +693,7 @@ impl GemmaBackend {
         crate::inference::check_plan(plan)?;
         let expected = if self.packed_experts {
             crate::KernelSet::GemmaExpertCompactV1
-        } else if plan.kernel_set().omni_ops().is_some() && self.table_offload() && self.two_way.is_some() {
+        } else if plan.kernel_set() == crate::KernelSet::GemmaOmniV4 && self.table_offload() && self.two_way.is_some() {
             plan.kernel_set()
         } else {
             crate::KernelSet::V1
@@ -742,7 +742,7 @@ impl GemmaBackend {
             };
             if let Some(w) = weight.or(unit.as_ref()).filter(|w| w.dtype() == x.dtype()) {
                 #[cfg(feature = "cuda")]
-                if self.ops.omni_kernels().is_some()
+                if self.ops == GemmaOps::OmniDocumentBf16
                     && x.dtype() == DType::BF16
                     && matches!(w.elem_count(), 256 | 512 | 1536 | 2560)
                 {
@@ -817,7 +817,7 @@ impl GemmaBackend {
 
     const PREFILL_CHUNK: usize = 2048;
     const LONG_PROMPT: usize = 4096;
-    // Versioned limit for GemmaOmniV2, independent of Compact chunk sizes.
+    // Two-way collapse limit for Omni, independent of Compact chunk sizes.
     const OMNI_LONG_LIMIT: usize = 4096;
     const OMNI_DOCUMENT_LIMIT: usize = 131_072;
 
@@ -1091,7 +1091,7 @@ impl GemmaBackend {
         start: usize,
     ) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
-        let short = self.ops.omni_kernels().is_some()
+        let short = self.ops == GemmaOps::OmniDocumentBf16
             && mask.two_way
             && !mask.has_image_groups
             && mask.positions.is_none()
@@ -1257,8 +1257,17 @@ impl GemmaBackend {
         let k_len = kv.k.dim(1)?;
         // For a causal chunk the last query is at the end of the cached sequence.
         let past = k_len - n;
-        let key = kv.k.transpose(1, 2)?.reshape((matrices, k_len, dim))?;
-        let value = crate::gemma_ops::attention_pack(&kv.v, c.kv_heads, false)?;
+        // Long global KV stays in [1, tokens, kv_heads, dim]. Strided batched GEMM
+        // reads it directly, avoiding a full transpose and a second FP32 copy of V.
+        let direct = !c.sliding && !mask.two_way && k_len > 32_768;
+        let (key, value) = if direct {
+            (kv.k.clone(), kv.v.clone())
+        } else {
+            (
+                kv.k.transpose(1, 2)?.reshape((matrices, k_len, dim))?,
+                crate::gemma_ops::attention_pack(&kv.v, c.kv_heads, false)?,
+            )
+        };
         // Sliding tiles see at most 768 keys. Bound each full attention tile
         // to 128 MiB of FP32 scores even with a long global KV prefix.
         let tile = if c.sliding { 256 } else { QUERY_TILE.min((128 << 20) / (batch * heads * k_len * 4)).max(1) };
@@ -1277,7 +1286,7 @@ impl GemmaBackend {
                 crate::gemma_ops::omni_scores(&query, &key, first..end)?.reshape((batch * heads, len, keys))?;
             drop(query);
             let probs = if causal {
-                crate::fused::gemma_masked_softmax(
+                crate::fused::positional_masked_softmax(
                     &scores,
                     mask.device_groups,
                     crate::fused::GemmaMask {
@@ -1287,13 +1296,18 @@ impl GemmaBackend {
                         window: if c.sliding { self.cfg.sliding_window } else { 0 },
                         use_groups: false,
                     },
+                    if direct { DType::BF16 } else { DType::F32 },
                 )?
             } else {
                 self.attention_probs(&scores, kv, c, 0, mask, start)?
             };
             drop(scores);
             let probs = probs.reshape((matrices, group * len, keys))?;
-            let out = probs.matmul(&value.narrow(1, first, keys)?)?;
+            let out = if direct {
+                crate::gemma_ops::omni_values(&probs, &value)?
+            } else {
+                probs.matmul(&value.narrow(1, first, keys)?)?
+            };
             tiles.push(out.reshape((batch, heads, len, dim))?.transpose(1, 2)?.to_dtype(q.dtype())?);
         }
         Ok(Tensor::cat(&tiles, 1)?.reshape((batch, n, heads * dim))?)
@@ -1323,7 +1337,7 @@ impl GemmaBackend {
         // The tile bound below includes the full batch, so score workspace stays bounded.
         let k_len = kv.k.dim(1)?;
         #[cfg(feature = "cuda")]
-        let two_way_tile = matches!(self.ops, GemmaOps::OmniLongBf16 | GemmaOps::OmniDocumentBf16)
+        let two_way_tile = self.ops == GemmaOps::OmniDocumentBf16
             && mask.two_way
             && offset == 0
             && kv.start == 0
@@ -1587,11 +1601,6 @@ impl GemmaBackend {
         let mut rotations = Vec::new();
         // After the last KV producer, shared layers cannot change other tokens' keys or values.
         let (batch, tokens, _) = x.dims3()?;
-        let collapse_limit = match self.ops {
-            GemmaOps::OmniBf16 => self.cfg.sliding_window.min(256),
-            GemmaOps::OmniLongBf16 | GemmaOps::OmniDocumentBf16 => Self::OMNI_LONG_LIMIT,
-            _ => 0,
-        };
         // One causal sequence per chunk, with no right padding. The cache
         // holds only producer layers. Later layers cannot affect future chunks.
         let document = self.ops == GemmaOps::OmniDocumentBf16
@@ -1599,9 +1608,10 @@ impl GemmaBackend {
             && batch == 1
             && readouts == [tokens - 1]
             && (offset > 0 || cache_next);
-        let collapse = (prompt.two_way || document)
+        let collapse = self.ops == GemmaOps::OmniDocumentBf16
+            && (prompt.two_way || document)
             && media.is_none()
-            && (2..=collapse_limit).contains(&tokens)
+            && (2..=Self::OMNI_LONG_LIMIT).contains(&tokens)
             && self.range.len() == self.cfg.layers.len();
         let last_kv = if collapse { self.cfg.layers.iter().rposition(|c| !c.shared_kv) } else { None };
         // Share one [batch, 1, 1, keys] mask across all reduced sliding layers.
@@ -1865,7 +1875,7 @@ impl GemmaBackend {
     }
 
     fn two_way_alignment(&self) -> usize {
-        if self.ops.omni_kernels().is_some() {
+        if self.ops == GemmaOps::OmniDocumentBf16 {
             64
         } else {
             1
@@ -1919,7 +1929,7 @@ impl GemmaBackend {
         } else {
             None
         };
-        let prompt = Prompt { two_way, padding: padding.as_ref(), total_tokens: n, ..Prompt::default() };
+        let prompt = Prompt { two_way, padding: padding.as_ref(), ..Prompt::default() };
         let hidden = self.step(&ids, 0, &mut cache, prompt, &readouts, false, gates)?;
         prompts
             .iter()
@@ -2416,8 +2426,9 @@ impl Backend for GemmaBackend {
             description["encoder_weights"] = Value::Null;
             description["encoder_compute"] = Value::Null;
         }
-        if let Some(kernels) = self.ops.omni_kernels() {
-            description["attention_kernel"] = json!(kernels.id());
+        if self.ops == GemmaOps::OmniDocumentBf16 {
+            description["long_global_pv"] = json!("BF16 operands, FP32 accumulation above 32768 keys");
+            description["attention_kernel"] = json!(crate::KernelSet::GemmaOmniV4.id());
         }
         if self.expert_fused() {
             description["attention_kernel"] = json!(basal_core::calibration::EXPERT_ATTENTION_KERNEL);

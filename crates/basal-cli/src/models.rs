@@ -706,7 +706,7 @@ pub(crate) fn fused_compact(name: &str) -> Option<ModelId> {
 }
 
 static OMNI_DOCUMENT: Profile =
-    Profile { id: "omni-last-token.v3", kernel_set: KernelSet::GemmaOmniV3, ..GEMMA_TWO_WAY };
+    Profile { id: "omni-last-token.v4", kernel_set: KernelSet::GemmaOmniV4, ..GEMMA_TWO_WAY };
 
 /// Use the same resolved profile for GEMM tables and the execution plan.
 pub(crate) fn execution_profile(
