@@ -1302,8 +1302,8 @@ impl GemmaBackend {
             && offset == 0
             && kv.start == 0
             && n == k_len
-            && (257..=Self::LONG_PROMPT).contains(&n)
-            && batch <= Self::LONG_PROMPT / n
+            && (257..=Self::OMNI_LONG_LIMIT).contains(&n)
+            && batch <= Self::OMNI_LONG_LIMIT / n
             && attention_dtype == DType::F32
             && q.dtype() == DType::BF16
             && kv.k.dtype() == DType::BF16
