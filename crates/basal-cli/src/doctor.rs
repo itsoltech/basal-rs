@@ -1,7 +1,7 @@
 //! `basal doctor`: what this machine has for `basal serve` and what is missing, without loading a model.
 //!
-//! Checks the build, the system, the GPU (Apple Silicon and Metal; on Linux the NVIDIA driver, compute capability and
-//! the CUDA libraries the CUDA build loads), the server configuration `basal serve` would use, whether its models are
+//! Checks the build, the system, the Edge files or GPU (Apple Silicon and Metal; on Linux the NVIDIA driver,
+//! compute capability and CUDA libraries), the server configuration `basal serve` would use, whether its models are
 //! cached or how much has to be downloaded, the free disk space and memory for them, the Hugging Face Hub and the port.
 //! Every finding that needs action comes with the way to fix it.
 
@@ -78,11 +78,17 @@ pub fn run(file: Option<PathBuf>, model_refs: &[String], as_json: bool) -> Resul
     let mut r = Report::default();
     build(&mut r);
     system(&mut r);
-    let gpus = gpu(&mut r);
-    let config = configuration(&mut r, file, model_refs);
-    if let Some(c) = &config {
-        models(&mut r, c, gpus.as_deref());
-        port(&mut r, c);
+    if let Some(c) = configuration(&mut r, file, model_refs) {
+        // Even when Edge selects a GPU, its ggml modules have their own runtime requirements.
+        let gpus = if c.models.iter().any(|m| !m.model_options.is_edge()) { gpu(&mut r) } else { None };
+        if c.models.iter().any(|m| m.model_options.is_edge()) {
+            edge_library(&mut r);
+            if c.batches.enabled {
+                r.fail("config", "Edge does not support background batches", "disable `batches.enabled`");
+            }
+        }
+        models(&mut r, &c, gpus.as_deref());
+        port(&mut r, &c);
     }
     let worst = r.0.iter().map(|c| c.level).max().unwrap_or(Level::Ok);
     if as_json {
@@ -121,8 +127,8 @@ pub fn run(file: Option<PathBuf>, model_refs: &[String], as_json: bool) -> Resul
         println!();
         let (style, line) = match worst {
             Level::Fail => (Style::Red, "✗ `basal serve` cannot run here yet: fix the ✗ lines above."),
-            Level::Warn => (Style::Yellow, "! `basal serve` can run; the ! lines above may limit it."),
-            _ => (Style::Green, "✓ `basal serve` can run."),
+            Level::Warn => (Style::Yellow, "! No blockers found for `basal serve`. Check the warnings above."),
+            _ => (Style::Green, "✓ No blockers found for `basal serve`."),
         };
         println!("{}", rich(O, Some(style), line));
     }
@@ -150,13 +156,28 @@ fn build(r: &mut Report) {
     if let Some(v) = crate::update::notice() {
         r.warn("basal", format!("version {v} is available"), crate::update::how());
     }
-    if let Some(b) = crate::paths::cuda_binary() {
-        r.info("basal", format!("GPU commands run the CUDA build {}", crate::term::P(&b)));
-    } else if basal_gpu::BUILD_BACKEND == "no GPU backend" {
+}
+
+/// Inspect the path without loading any operator-supplied code.
+fn edge_library(r: &mut Report) {
+    let path = std::env::var_os("BASAL_EDGE_LIB").map(PathBuf::from);
+    if let Some(path) = path.filter(|p| p.is_absolute() && p.is_file()) {
+        r.info("edge", format!("BASAL_EDGE_LIB={} (ABI and backend availability unchecked)", crate::term::P(&path)));
+    } else {
         r.fail(
-            "basal",
-            "this build has no GPU backend",
-            "use a release package or the container image, or build with --features basal-cli/cuda",
+            "edge",
+            "BASAL_EDGE_LIB must be an absolute path to a regular file",
+            "set BASAL_EDGE_LIB to a trusted basal-edge ABI 1 library with its ggml modules (docs/EDGE.md)",
+        );
+    }
+    #[cfg(unix)]
+    if std::env::var_os("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT").is_none()
+        && std::env::var_os("BASAL_EDGE_VULKAN_INTEGER_DOT").is_none_or(|v| v != "1")
+    {
+        r.fail(
+            "edge",
+            "Edge requires a preset Vulkan policy before backend registration, even for CPU",
+            "set GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1 before starting the server",
         );
     }
 }
@@ -206,6 +227,15 @@ struct Gpu {
 /// GPU checks; returns the GPUs by `device` number, None when the numbers are unknown. CUDA: the devices the driver
 /// shows this process, by ordinal (the numbering of `basal serve` started with the same environment).
 fn gpu(r: &mut Report) -> Option<Vec<Gpu>> {
+    if let Some(b) = crate::paths::cuda_binary() {
+        r.info("gpu", format!("GPU commands run the CUDA build {}", crate::term::P(&b)));
+    } else if basal_gpu::BUILD_BACKEND == "no GPU backend" {
+        r.fail(
+            "gpu",
+            "this build has no GPU backend",
+            "use a release package or the container image, or build with --features basal-cli/cuda",
+        );
+    }
     #[cfg(all(feature = "intel", not(feature = "cuda"), not(target_os = "macos")))]
     return intel_gpu(r).map(|g| vec![g]);
     #[cfg(not(all(feature = "intel", not(feature = "cuda"), not(target_os = "macos"))))]
@@ -558,17 +588,63 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
         };
         let name = manifest_name(r, m, snapshot.as_deref());
         // Before download, the repository identifies a catalog entry. Routing always requires the actual manifest.
-        let packed = match &name {
+        let entry = match &name {
             Some(name) => crate::models::by_name(name),
             None => m.repo.as_deref().and_then(crate::models::by_repo),
+        };
+        let mut configured = m.clone();
+        let gpu = gpus.and_then(|gs| gs.get(m.device()));
+        let hardware = gpu.and_then(|gpu| gpu.cap.zip(gpu.memory));
+        if let (true, Some(entry), Some((cap, bytes))) = (cuda, entry, hardware) {
+            configured.select_omni(entry.id, cap, bytes);
         }
-        .filter(|e| e.requires_u1());
+        let m = &configured;
         if let (Some(routing), Some(name)) = (&c.routing, name) {
             if let Err(e) = routing.validate_model_options(&name, m) {
                 r.fail("models", format!("{e:#}"), "correct this model's options or remove it from the cascade");
             }
             manifest_names.push(name);
         }
+        let options = &m.model_options;
+        if options.omni_document {
+            let weights = if options.is_w8a16() { "W8A16" } else { "BF16" };
+            r.info("models", format!("{}: Omni document profile, {weights}, host tables", config::describe(m)));
+        } else if cuda && hardware.is_none() && m.recheck.is_some() && entry.is_some_and(|e| m.supports_omni(e.id)) {
+            r.warn(
+                "models",
+                format!("{}: cannot confirm the Omni profile for recheck", config::describe(m)),
+                "check the selected GPU's compute capability and total memory",
+            );
+        } else if m.recheck.is_some() {
+            r.fail(
+                "models",
+                format!("{}: recheck requires the Omni document profile", config::describe(m)),
+                "check the CUDA device, BF16 and host tables or remove recheck",
+            );
+        }
+        let table_estimate = if options.is_edge() || options.wants_tables() {
+            if options.wants_tables() && !cuda {
+                r.fail("models", format!("{}: table offload requires CUDA", config::describe(m)), "use a CUDA build");
+                continue;
+            }
+            let dir = m.path.as_deref().or(snapshot.as_deref());
+            let capacity = gpu.and_then(|gpu| gpu.memory);
+            match check_omni(r, m, entry, dir, capacity, &mut repos) {
+                Ok(_) if options.is_edge() => continue,
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    r.fail(
+                        "models",
+                        format!("{}: {e:#}", config::describe(m)),
+                        "check model files and mode in docs/EDGE.md",
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let packed = entry.filter(|e| e.requires_u1());
         if let Some(entry) = packed {
             if let Err(e) = m.check_compact(entry.name(), cuda) {
                 r.fail(
@@ -708,7 +784,9 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
         }
         match placement.split() {
             None => {
-                let estimate = if cuda && quantization == basal_gpu::Quantization::None {
+                let estimate = if options.wants_tables() {
+                    table_estimate
+                } else if cuda && quantization == basal_gpu::Quantization::None {
                     cuda_weight_bytes(r, m, model_dir.as_deref(), packed, bytes)
                         .inspect_err(|e| {
                             let message = format!("{}: weight estimate unavailable ({e:#})", config::describe(m));
@@ -861,29 +939,133 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
             Some(free) => r.ok("disk", format!("{}: {:.1} GB free", crate::term::P(&dir), free as f64 / GB)),
             None => {}
         }
+    }
+    if !repos.is_empty() {
         hub(r, &repos);
     }
-    if let Some(gc) = Some(&c.gemm_cache).filter(|_| cfg!(feature = "cuda")) {
+    if cfg!(feature = "cuda") && !resident.is_empty() {
         let gpus = crate::config::bundled_gpus();
         let built_in = if gpus.is_empty() { "none".to_string() } else { gpus.join(", ") };
-        r.info("models", format!("GEMM tables: {}; built in for: {built_in}", crate::term::P(&gc)));
+        r.info("models", format!("GEMM tables: {}; built in for: {built_in}", crate::term::P(&c.gemm_cache)));
     }
     check_routing(r, c, &manifest_names);
 }
 
+/// Inspect the file header only. The server verifies the content digest and loads the native library.
+fn edge_gguf(path: &Path) -> Result<u64> {
+    use std::io::Read;
+    let meta = path.metadata()?;
+    anyhow::ensure!(meta.is_file(), "expected a regular file");
+    let mut magic = [0; 4];
+    std::fs::File::open(path)?.read_exact(&mut magic)?;
+    anyhow::ensure!(&magic == b"GGUF", "missing GGUF signature");
+    Ok(meta.len())
+}
+
+/// Edge consumes just the base model metadata. Table offload also needs the normal checkpoint checks.
+fn check_omni(
+    r: &mut Report,
+    m: &config::ModelConfig,
+    entry: Option<&CatalogEntry>,
+    dir: Option<&Path>,
+    capacity: Option<u64>,
+    repos: &mut Vec<(String, String)>,
+) -> Result<Option<WeightBytes>> {
+    m.check_serving_mode()?;
+    let opts = &m.model_options;
+    let model = config::describe(m);
+    anyhow::ensure!(m.path.is_some() != m.repo.is_some(), "give exactly one of path or repo");
+    anyhow::ensure!(m.revision.is_none() || m.repo.is_some(), "revision needs repo");
+    anyhow::ensure!(!crate::row_fp8() && !crate::fused_u1(), "unset BASAL_GEMMA_FP8 and BASAL_U1_GEMM for Omni");
+    let expected_shape = match entry {
+        Some(model) => Some(opts.omni_shape(model.name())?),
+        None if dir.is_none_or(|d| !d.join("basal.json").is_file()) => None,
+        None => anyhow::bail!("Edge and table offload require Omni 2.0 Nano or Mini (excluding Preview)"),
+    };
+    if let Some(path) = &opts.calibration {
+        anyhow::ensure!(path.is_file(), "missing calibration file {}", crate::term::P(path));
+    }
+    if opts.is_edge() {
+        i32::try_from(opts.edge_threads.unwrap_or(0)).context("edge_threads exceeds C int")?;
+        i32::try_from(opts.edge_batch_tokens.unwrap_or(0)).context("edge_batch_tokens exceeds C int")?;
+        i64::try_from(opts.edge_gpu_mb.unwrap_or(0)).context("edge_gpu_mb exceeds int64")?;
+        let path = opts.gguf.as_deref().context("missing gguf")?;
+        let size = edge_gguf(path).with_context(|| format!("checking GGUF {}", crate::term::P(path)))?;
+        let device = opts.edge_device.as_deref().unwrap_or("auto");
+        r.info(
+            "models",
+            format!(
+                "{model}: Edge device requested: {device}, local GGUF {:.2} GB (excluded from memory estimates)",
+                size as f64 / GB
+            ),
+        );
+    }
+    let tables = if opts.table_offload.as_deref() == Some("auto") {
+        capacity.map(crate::omni::auto_table_offload)
+    } else {
+        Some(opts.wants_tables())
+    };
+    anyhow::ensure!(
+        !opts.is_w8a16() || tables != Some(false),
+        "W8A16 needs active host tables. Set `table_offload: on` above 10 GiB"
+    );
+    let auto_calibration = (opts.is_w8a16() && !opts.no_calibration && opts.calibration.is_none())
+        .then_some("CALIBRATION.int8_w8a16.json");
+    let mut files = config::MODEL_METADATA.into_iter().chain(auto_calibration);
+    if let Some(missing) = files.find(|f| dir.is_none_or(|d| !d.join(f).is_file())) {
+        let repo = m.repo.as_ref().with_context(|| format!("missing {missing}"))?;
+        // A missing checkpoint already schedules the Hub check below.
+        if opts.is_edge() || dir.is_some_and(config::has_model_files) {
+            r.info("models", format!("{model}: metadata to download at first start (missing {missing})"));
+            repos.push((repo.clone(), m.revision.as_deref().unwrap_or("main").to_owned()));
+        }
+        return Ok(None);
+    }
+    let dir = dir.context("missing model metadata")?;
+    let arch = architecture(dir)?;
+    let basal_core::architecture::Architecture::Gemma4(cfg) = &arch else {
+        anyhow::bail!("Edge and table offload require Gemma 4");
+    };
+    anyhow::ensure!(
+        expected_shape == Some((cfg.hidden, cfg.layers.len()))
+            && !cfg.text_only
+            && !cfg.unified
+            && cfg.moe.is_none()
+            && basal_core::manifest::TwoWay::load(dir)?
+                .is_some_and(|limits| !opts.is_edge() || limits.max_prompt <= 4096),
+        "expected the two-way Omni 2.0 Nano or Mini base model metadata"
+    );
+    if opts.is_edge() {
+        r.ok("models", format!("{model}: Edge metadata available locally"));
+        return Ok(None);
+    }
+    let Some(tables) = tables else {
+        r.info("models", format!("{model}: cannot resolve table_offload auto without CUDA device capacity"));
+        return Ok(None);
+    };
+    let precision = basal_gpu::model_precision(m.model_options.effective_dtype(&m.dtype), &arch)?;
+    let (mode, bytes) = if tables {
+        let mode = if opts.is_w8a16() { "W8A16 with host tables" } else { "dense with host tables" };
+        (mode, crate::benchmark::gemma_table_bytes(cfg, opts.is_w8a16())?)
+    } else {
+        ("table_offload auto off above 10 GiB", crate::benchmark::gemma_decoder_bytes(cfg, None, 0, precision)?)
+    };
+    r.info(
+        "models",
+        format!(
+            "{model}: {mode}, decoder matrices ~{:.2} GiB on CUDA \
+             (estimate excludes norms, OS page cache and temporary buffers)",
+            bytes.gpu as f64 / GIB
+        ),
+    );
+    Ok(Some(bytes))
+}
+
 /// Read only the identity used for placement and routing. A full manifest can hash checkpoint weights.
 fn manifest_name(r: &mut Report, model: &config::ModelConfig, snapshot: Option<&Path>) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Manifest {
-        name: String,
-    }
-
     let dir = model.path.as_deref().or_else(|| snapshot.filter(|d| d.join("basal.json").is_file()))?;
-    let manifest = std::fs::File::open(dir.join("basal.json")).context("reading basal.json").and_then(|file| {
-        serde_json::from_reader::<_, Manifest>(std::io::BufReader::new(file)).context("parsing basal.json")
-    });
-    match manifest {
-        Ok(manifest) => Some(manifest.name),
+    match crate::omni::manifest_name(dir) {
+        Ok(name) => Some(name),
         Err(e) => {
             r.fail(
                 "models",
@@ -984,7 +1166,7 @@ fn cuda_weight_bytes(
         );
     }
     // Gemma auto selects BF16 or FP16, both with the same storage size.
-    let precision = basal_gpu::model_precision(&m.dtype, &arch)?;
+    let precision = basal_gpu::model_precision(m.model_options.effective_dtype(&m.dtype), &arch)?;
     let bytes = crate::benchmark::gemma_decoder_bytes(cfg, gauge.as_ref(), host_layers, precision)?;
     r.info(
         "models",

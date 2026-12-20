@@ -1,6 +1,6 @@
 # Basal 3.0, Omni 2.0 i Cortex 1.0
 
-Silnik obsługuje natywne checkpointy decyzji z [Basal 3.0.6](https://github.com/rkinas/basal/tree/76042bdeda3c02fb42fc82f8148647edc0cc4ca0).
+Silnik obsługuje natywne checkpointy decyzji z [Basal 3.0.7](https://github.com/rkinas/basal/tree/f871378959c4dbe8c72fdc4af035fcb4ed73fafc).
 Dla każdego skrótu [katalog](../crates/basal-cli/src/models.rs) przypina rewizję repozytorium
 `Remek/basal-<skrót>`. Starsze skróty i model domyślny zachowują poprzednie znaczenie.
 
@@ -23,6 +23,10 @@ basal serve --model cortex-1.0-expert-edge --gemma-host-layers 10
 
 Każde polecenie uruchamia osobny serwer. Można też wskazać katalog checkpointu
 z kompletem oryginalnych plików.
+
+Dla Omni 2.0 Nano i Mini dostępne są też tekstowe tryby z upstreamu 3.0.7.
+[Instrukcja Edge](EDGE.md) opisuje wybór między lokalnym GGUF a checkpointem
+safetensors z tabelami na hoście, konfigurację YAML oraz dobór kalibracji.
 
 ## Max Compact i Expert Compact
 
@@ -60,11 +64,13 @@ próg 0,90. Przed włączeniem automatyzacji sprawdź progi na własnych danych.
   `--strict-calibration` odrzuca niedopasowaną kalibrację. Zasady porównania
   z grafem CUDA BF16 opisuje [eksport referencji](BENCHMARKS.md#cortex-compact).
 
-## Zakres zgodności z 3.0.6
+<a id="zakres-zgodności-z-306"></a>
+
+## Zakres integracji z 3.0.7
 
 Natywny serwer Rust działa samodzielnie. Narzędzia korzystające z Pythona
 uruchamia się oddzielnie. Wymagają ustawienia `BASAL_PYTHON` i zainstalowania
-`basal-engine` oraz `basal-sdk` w wersji 3.0.6. [Instrukcja instalacji](TOOLS.md)
+`basal-engine` oraz `basal-sdk` w wersji 3.0.7. [Instrukcja instalacji](TOOLS.md)
 opisuje wszystkie 20 poleceń, wymagania sprzętowe i dodatkowe pakiety.
 
 | Funkcja | Wykonanie |
@@ -74,8 +80,9 @@ opisuje wszystkie 20 poleceń, wymagania sprzętowe i dodatkowe pakiety.
 | HTTP i media | Rust udostępnia `/v1/capabilities`, multipart, cache odpowiedzi z TTL i [klasyfikację czatu](CHAT.md). Może też przekazywać czat do osobnego serwera. Zarządzanie procesem vLLM zapewnia `serve-upstream`. |
 | Ponowny odczyt i routing | Rust wykonuje warunkowy drugi odczyt tekstu i obrazów. `basal router` uruchamia w Pythonie kaskady, eskalację, łączenie odpowiedzi i model zapasowy. |
 | Obliczenia i pamięć | Rust udostępnia [FP8 row](FP8.md), [U1 W4A16](U1.md) i [cache stanu Llama](STATE_CACHE.md). Wybór dodatkowych trybów VarLoop, LoopCD, V6/V7, `dual`, `prefix_bidir` i izolacji opcji wymaga zgodnego modelu oraz `serve-upstream`. |
+| Omni 2.0 Nano i Mini | [Edge](EDGE.md) wywołuje bibliotekę upstream przez ABI 1. Backend CUDA basal-rs obsługuje tabele na hoście i W8A16 dla Mini od SM80. |
 | Nawigacja | [MCP w Rust](MCP.md) obsługuje `navigate` i `read_page` przez HTTP i stdio. Budowanie drzewa i czytanie PDF przez `basal navigate` wymaga Pythona. |
-| Trening i narzędzia | Trening LoRA, adaptery, interpolację, eksport GGUF, `selfcheck`, `agree` i `viz` wykonują oryginalne narzędzia Pythona. Natywny czytnik wag Rust nie przyjmuje dystrybucji GGUF, MLX ani ModelOpt FP8. |
+| Trening i narzędzia | Trening LoRA, adaptery, interpolację, eksport GGUF, `selfcheck`, `agree` i `viz` wykonują oryginalne narzędzia Pythona. Serwer Rust czyta GGUF wyłącznie w trybie Edge. Nie przyjmuje dystrybucji MLX ani ModelOpt FP8. |
 
 `basal serve --model 2.0-mini --reread 0.9` włącza drugi odczyt dla
 mało pewnych decyzji w modelu przyczynowym formatu 2. Domyślne
@@ -102,7 +109,7 @@ kandydatów niż u serwera Python. Zasady pracy w tle opisuje [Batch](BATCHES.md
 - W Omni 2.0 i Cortex model czyta dwukierunkowo warstwy globalne.
   Tekst w oknie przesuwnym zachowuje maskę przyczynową.
   [Omni](OMNI.md) opisuje obsługiwane wejścia multimedialne.
-- Przy `auto` na CUDA Bielik i Omni Nano używają FP16, pozostałe modele z tabeli
+- Przy `auto` dla safetensors na CUDA Bielik i Omni Nano używają FP16, pozostałe modele z tabeli
   BF16. Wieże mediów zachowują BF16 w trybie FP16 dekodera. Max Compact i Expert
   Compact wykluczają `--dtype f32`. `--inference-mode accurate` dla Gemmy
   wyłącza m.in. fuzję RoPE i grupowanie dwukierunkowych promptów, zachowując wybrany dtype.
@@ -118,7 +125,7 @@ kandydatów niż u serwera Python. Zasady pracy w tle opisuje [Batch](BATCHES.md
   W Gemmie silnik sprawdza metadane kalibracji, w tym ustawienia VarLoop dla Cortex.
   Przy niezgodności lub braku potwierdzenia pochodzenia progów silnik oznacza
   kalibrację jako niezweryfikowaną i nie stosuje jej progów. Temperatury mogą
-  nadal obowiązywać. Dotyczy to m.in. Preview i profili Edge dopasowanych
+  nadal obowiązywać. Dotyczy to m.in. Preview i profili Cortex Edge dopasowanych
   do arytmetyki FP8. `--no-calibration` wyłącza także temperatury.
   Zgodność decyzji na próbkach z raportu nie potwierdza gwarancji progów
   `max_error` dla innej precyzji, karty ani składu paczki.
@@ -139,7 +146,7 @@ wcześniejszych tokenów. Rust sprawdza długość pojedynczego promptu, a graf
 upstreamu długość po dopełnieniu paczki. Gdy krótszy prompt osiąga próg
 dopiero po dopełnieniu, jego wynik może się różnić.
 
-Edge wymaga dostarczonego cache `u1_a16_cache_*.safetensors` oraz metadanych
+Cortex Edge wymaga dostarczonego cache `u1_a16_cache_*.safetensors` oraz metadanych
 `u1a16_gauge_meta.json`. Czytnik kontroluje układ i opublikowany identyfikator
 cache. Nie regeneruje cache ani nie wylicza ponownie identyfikatora ze zmienionych
 wag. Warianty Compact zawierają spakowane tensory bezpośrednio w plikach

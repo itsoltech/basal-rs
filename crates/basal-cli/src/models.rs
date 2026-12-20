@@ -110,12 +110,14 @@ pub struct GemmPin {
 /// What a plan must provide for a scheduling feature to apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanFeature {
-    /// The operator selected an explicit window independently of the model profile.
+    /// The window is independent of the model profile.
     Explicit,
     /// The first stage computes Gemma attention products in FP16.
     F16AttentionProducts,
     /// The two-way Gemma profile can batch short rows without a table.
     BatchedGemma,
+    /// Nano Q8 verified parallel CUDA rows in the native Edge runtime.
+    EdgeCuda { rows: usize },
 }
 
 /// How the main lane of `basal serve` collects requests.
@@ -137,10 +139,23 @@ impl Profile {
 }
 
 impl SchedulingPolicy {
+    /// Collect returning clients after concurrent work, unless the window is disabled.
+    pub fn with_window_ms(ms: u64) -> Self {
+        if ms == 0 {
+            Self::Immediate
+        } else {
+            Self::CoalesceReturning {
+                window: Duration::from_millis(ms),
+                idle: Duration::from_millis(50),
+                requires: PlanFeature::Explicit,
+            }
+        }
+    }
+
     /// The policy for an instance with `plan`: features the plan lacks fall back to [`Self::Immediate`].
     pub fn resolve(self, plan: &ResolvedExecutionPlan) -> Self {
         match self {
-            Self::CoalesceReturning { requires: PlanFeature::Explicit, .. } => self,
+            Self::CoalesceReturning { requires: PlanFeature::Explicit | PlanFeature::EdgeCuda { .. }, .. } => self,
             Self::CoalesceReturning { requires: PlanFeature::F16AttentionProducts, .. }
                 if plan.first_stage_attention_products() == Some(AttentionProducts::F16) =>
             {
@@ -542,7 +557,7 @@ pub static CATALOG: [CatalogEntry; 26] = [
         ModelId::Omni20Nano,
         "omni-2.0-nano",
         "Remek/basal-omni-2.0-nano",
-        "2702c64c4528d3dbe925e1aa5a6c38d80f245a0a",
+        "bac6fe4106361459088a42e6038106f6993b9802",
         10.24,
         &GEMMA_TWO_WAY,
     ),
@@ -558,7 +573,7 @@ pub static CATALOG: [CatalogEntry; 26] = [
         ModelId::Omni20Mini,
         "omni-2.0-mini",
         "Remek/basal-omni-2.0-mini",
-        "b2c623e05d1ffa6f6d21d8dd0b2fd03df5a0ef60",
+        "b536a8ad60f8dde12560378b4f36042197387012",
         15.91,
         &GEMMA_TWO_WAY,
     ),
@@ -688,6 +703,21 @@ pub(crate) fn by_name(name: &str) -> Option<&'static CatalogEntry> {
 /// These checkpoints require fused CUDA BF16 projections. Ultra Compact retains its optional fused mode.
 pub(crate) fn fused_compact(name: &str) -> Option<ModelId> {
     by_name(name).map(|m| m.id).filter(|id| matches!(id, ModelId::Cortex10MaxCompact | ModelId::Cortex10ExpertCompact))
+}
+
+static OMNI_DOCUMENT: Profile =
+    Profile { id: "omni-last-token.v5", kernel_set: KernelSet::GemmaOmniV5, ..GEMMA_TWO_WAY };
+
+/// Use the same resolved profile for GEMM tables and the execution plan.
+pub(crate) fn execution_profile(
+    manifest: &ModelManifest,
+    options: &crate::model_options::ModelOptions,
+) -> &'static Profile {
+    if options.omni_document {
+        &OMNI_DOCUMENT
+    } else {
+        profile_for(manifest)
+    }
 }
 
 /// The profile of a loaded model: the catalog's for its `basal.json` name, else the generic one of its

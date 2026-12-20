@@ -5,6 +5,10 @@ tagów `v*` ([release.yml](../.github/workflows/release.yml)): macOS na Apple
 Silicon (Metal) i Linux x86_64 z kartą NVIDIA (CUDA). Bez instalacji na
 hoście: obraz Docker ([README](../README.md#uruchomienie-w-dockerze)).
 
+Dla [Omni 2.0 w trybie Edge](EDGE.md) przygotuj osobno bibliotekę ABI 1
+i lokalny GGUF. Instrukcja dotyczy kompilacji bieżących źródeł basal-rs.
+Sprawdź dostępne opcje zainstalowanej wersji przez `basal serve --help`.
+
 ## macOS (Apple Silicon)
 
 ```sh

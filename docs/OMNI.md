@@ -1,6 +1,8 @@
 # Basal Omni: tekst, obraz i audio
 
 Dla [Omni 2.0](UPSTREAM_3.0.md) dostępne są Nano, Mini Preview, Mini i Max.
+Tekst w Nano i Mini można też obsługiwać przez [Edge z GGUF lub CUDA
+z tabelami w pamięci hosta](EDGE.md). W tych konfiguracjach wyłącz media.
 Opis profili wykonania i pomiary serii 1.x poniżej dotyczą starszych wersji.
 
 Pico (`pico`, `Remek/basal-omni-pico`) jest modelem wyłącznie tekstowym,
@@ -13,11 +15,11 @@ Katalog zawiera `omni-mini` (`Remek/basal-omni-1.0-mini`, Gemma 4) oraz `omni-ma
 Podstawowe checkpointy są BF16. Sam mini ma około 15,9 GB wag, max około 23,9 GB;
 encoder, aktywacje i KV wymagają dodatkowej pamięci.
 
-Omni wymaga CUDA. Dla obu wymienionych modeli na RTX 6000 Ada `dtype: auto`
+Omni 1.0 w tym backendzie wymaga CUDA. Dla obu wymienionych modeli na RTX 6000 Ada `dtype: auto`
 wybiera dekoder FP16; pozostałe urządzenia zachowują BF16. Jawny `dtype` ma
 pierwszeństwo. Przy dekoderze FP16 wieże mediów zachowują wagi, obliczenia i granice
 clippingu BF16. `--dtype f32` wybiera obliczenia FP32 do porównań numerycznych.
-Metal i Intel Vulkan nie uruchamiają omni.
+Backendy Metal i Intel Vulkan basal-rs nie uruchamiają Omni 1.0.
 
 Na wielu GPU omni działa na wskazanej karcie (`device`) albo jako niezależne repliki
 (`replica_devices`, karty jednego typu). Przy replikach bez pasującej tabeli GEMM każda

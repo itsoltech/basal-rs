@@ -168,9 +168,20 @@ pub(crate) fn gelu_mul(gate: &Tensor, up: &Tensor, fp32: bool) -> Result<Tensor>
     gate.contiguous()?.apply_op2_no_bwd(&up.contiguous()?, &Pointwise::GeluMul { fp32 })
 }
 
+pub(crate) enum Pack {
+    Rows,
+    Keys,
+    OmniKeys,
+}
+
+/// Measured shapes shared by the tiled key transpose and the fused head merge.
+pub(crate) fn short_omni_shape(batch: usize, tokens: usize, heads: usize, dim: usize) -> bool {
+    batch <= 32 && matches!(tokens, 64 | 128 | 192 | 256) && heads == 8 && matches!(dim, 256 | 512)
+}
+
 struct AttentionPack {
     heads: usize,
-    transpose: bool,
+    pack: Pack,
 }
 
 impl CustomOp1 for AttentionPack {
@@ -196,22 +207,31 @@ impl CustomOp1 for AttentionPack {
             candle_core::bail!("invalid Gemma attention packing heads");
         }
         let dev = x.device.clone();
-        let shape = if self.transpose { (batch * self.heads, dim, tokens) } else { (batch * self.heads, tokens, dim) };
-        half_kernel!(x, "gemma_attention_pack_f32", "gemma_attention_pack_bf16_f32", |T, name| {
+        let transpose = !matches!(self.pack, Pack::Rows);
+        let shape = if transpose { (batch * self.heads, dim, tokens) } else { (batch * self.heads, tokens, dim) };
+        let (bf16, cfg) = if matches!(self.pack, Pack::OmniKeys)
+            && x.dtype() == candle_core::DType::BF16
+            && matches!(source_heads, 1 | 2)
+            && short_omni_shape(batch, tokens, self.heads, dim)
+        {
+            let cfg = LaunchConfig {
+                grid_dim: ((batch * self.heads) as u32, dim as u32 / 32, tokens as u32 / 32),
+                block_dim: (32, 8, 1),
+                shared_mem_bytes: 0,
+            };
+            ("omni_pack_keys", cfg)
+        } else {
+            ("gemma_attention_pack_bf16_f32", LaunchConfig::for_num_elems(count as u32))
+        };
+        half_kernel!(x, "gemma_attention_pack_f32", bf16, |T, name| {
             let input = view::<T>(x, layout)?;
             // SAFETY: the kernel initializes all count owned FP32 elements on this
             // device's stream before the returned tensor can be consumed.
             let mut output = unsafe { dev.alloc::<f32>(count)? };
             let kernel = cu::func(&dev, name, "basal_fused", cu::ptx)?;
             let mut args = kernel.builder();
-            let (tokens, source_heads, heads, dim, count, transpose) = (
-                tokens as u32,
-                source_heads as u32,
-                self.heads as u32,
-                dim as u32,
-                count as u32,
-                u32::from(self.transpose),
-            );
+            let (tokens, source_heads, heads, dim, count, transpose) =
+                (tokens as u32, source_heads as u32, self.heads as u32, dim as u32, count as u32, u32::from(transpose));
             args.arg(&input)
                 .arg(&mut output)
                 .arg(&tokens)
@@ -220,19 +240,122 @@ impl CustomOp1 for AttentionPack {
                 .arg(&dim)
                 .arg(&count)
                 .arg(&transpose);
-            // SAFETY: the contiguous [B,N,H,D] input matches the kernel dtype. Target heads are a
-            // positive multiple of H. Both element counts fit u32, so mapped indices are in bounds.
-            // Each thread writes one distinct FP32 output. The builder tracks stream accesses and
-            // both allocations live through enqueue.
-            unsafe { args.launch(LaunchConfig::for_num_elems(count)) }.w()?;
+            // SAFETY: contiguous [B,N,H,D] matches the kernel dtype, target heads are a multiple
+            // of H and both counts fit u32. The tiled grid covers whole disjoint 32x32 tiles
+            // with eight warps per block. Both paths write each FP32 output once. The builder
+            // tracks stream accesses and both allocations live through enqueue.
+            unsafe { args.launch(cfg) }.w()?;
             Ok((CudaStorage::wrap_cuda_slice(output, dev), shape.into()))
         })
     }
 }
 
 /// Reorder `[B,N,H,D]`, repeat GQA heads and widen FP16 or BF16 to FP32 in one pass.
-pub(crate) fn attention_pack(x: &Tensor, heads: usize, transpose: bool) -> Result<Tensor> {
-    x.contiguous()?.apply_op1_no_bwd(&AttentionPack { heads, transpose })
+pub(crate) fn attention_pack(x: &Tensor, heads: usize, pack: Pack) -> Result<Tensor> {
+    x.contiguous()?.apply_op1_no_bwd(&AttentionPack { heads, pack })
+}
+
+/// BF16 inputs, FP32 accumulation and output. Scores may use packed keys
+/// or a single interleaved document. Values use only the latter layout.
+enum OmniProduct {
+    Scores(std::ops::Range<usize>),
+    Values,
+}
+
+impl CustomOp2 for OmniProduct {
+    fn name(&self) -> &'static str {
+        "gemma-omni-product"
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("Omni attention products require CUDA BF16")
+    }
+
+    fn cuda_fwd(&self, q: &CudaStorage, ql: &Layout, k: &CudaStorage, kl: &Layout) -> Result<(CudaStorage, Shape)> {
+        use candle_core::cuda_backend::cudarc::{
+            cublas::{result, sys},
+            driver::{DevicePtr, DevicePtrMut},
+        };
+        let (matrices, rows, inner) = ql.shape().dims3()?;
+        let (tokens, dim, interleaved) = match *kl.dims() {
+            [m, t, d] if m == matrices && matches!(self, Self::Scores(_)) => (t, d, false),
+            [1, t, m, d] if m == matrices && m <= 2 => (t, d, true),
+            _ => candle_core::bail!("invalid Omni KV layout"),
+        };
+        let (keys, first, columns, transpose) = match self {
+            Self::Scores(range) if range.end <= tokens && inner == dim => {
+                (range.len(), range.start, range.len(), sys::cublasOperation_t::CUBLAS_OP_T)
+            }
+            Self::Values if inner <= tokens => (inner, 0, dim, sys::cublasOperation_t::CUBLAS_OP_N),
+            _ => candle_core::bail!("invalid Omni product dimensions"),
+        };
+        if !(1..=32).contains(&matrices)
+            || !(1..=4096).contains(&rows)
+            || !matches!(dim, 256 | 512)
+            || keys == 0
+            || tokens > 131_072
+            || matrices * rows * keys > (512 << 20) / std::mem::size_of::<f32>()
+            || !q.device.same_device(&k.device)
+        {
+            candle_core::bail!("invalid Omni attention tile");
+        }
+        let (leading, stride) = if interleaved { (matrices * dim, dim) } else { (dim, tokens * dim) };
+        let dev = q.device.clone();
+        let stream = dev.cuda_stream();
+        let handle = dev.cublas_handle();
+        let query = view::<half::bf16>(q, ql)?;
+        let key = view::<half::bf16>(k, kl)?.slice(first * leading..);
+        // SAFETY: beta=0 and the same-stream GEMM fills this entire owned allocation before use.
+        let mut output = unsafe { dev.alloc::<f32>(matrices * rows * columns)? };
+        let (qp, _qguard) = query.device_ptr(&stream);
+        let (kp, _kguard) = key.device_ptr(&stream);
+        let (out, guard) = output.device_ptr_mut(&stream);
+        let (alpha, beta) = (1.0_f32, 0.0_f32);
+        // SAFETY: contiguous BF16 views on one device, with the key range inside every matrix.
+        // Column-major K^T Q or V P. With token-major KV, the last element touched is
+        // (first + keys - 1) * leading + (matrices - 1) * dim + dim - 1, within the written prefix.
+        // Packed keys instead have one complete tokens*dim matrix per head.
+        // The layout bounds above keep sizes and strides within i32 and each product owns a disjoint FP32 output.
+        // Host scalars and device guards live through enqueue on Candle's unchanged handle and stream.
+        unsafe {
+            result::gemm_strided_batched_ex(
+                *handle.handle(),
+                transpose,
+                sys::cublasOperation_t::CUBLAS_OP_N,
+                columns as i32,
+                rows as i32,
+                inner as i32,
+                (&alpha as *const f32).cast(),
+                kp as *const _,
+                sys::cudaDataType::CUDA_R_16BF,
+                leading as i32,
+                stride as i64,
+                qp as *const _,
+                sys::cudaDataType::CUDA_R_16BF,
+                inner as i32,
+                (rows * inner) as i64,
+                (&beta as *const f32).cast(),
+                out as *mut _,
+                sys::cudaDataType::CUDA_R_32F,
+                columns as i32,
+                (columns * rows) as i64,
+                matrices as i32,
+                sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            )
+        }
+        .w()?;
+        drop(guard);
+        Ok((CudaStorage::wrap_cuda_slice(output, dev), (matrices, rows, columns).into()))
+    }
+}
+
+pub(crate) fn omni_scores(q: &Tensor, k: &Tensor, keys: std::ops::Range<usize>) -> Result<Tensor> {
+    q.apply_op2_no_bwd(k, &OmniProduct::Scores(keys))
+}
+
+pub(crate) fn omni_values(probs: &Tensor, v: &Tensor) -> Result<Tensor> {
+    probs.apply_op2_no_bwd(v, &OmniProduct::Values)
 }
 
 struct ExpertAttention {
@@ -315,42 +438,55 @@ pub(crate) fn expert_attention(q: &Tensor, k: &Tensor, v: &Tensor, window: usize
     q.apply_op3_no_bwd(k, v, &ExpertAttention { window, two_way })?.flatten_from(2)
 }
 
-struct ExpertNorm(f32);
+enum Bf16Norm {
+    Expert(f32),
+    Omni(f32),
+}
 
-impl CustomOp2 for ExpertNorm {
+impl CustomOp2 for Bf16Norm {
     fn name(&self) -> &'static str {
-        "gemma-expert-norm"
+        match self {
+            Self::Expert(_) => "gemma-expert-norm",
+            Self::Omni(_) => "gemma-omni-norm",
+        }
     }
 
     fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
-        candle_core::bail!("Expert Compact normalization requires CUDA BF16")
+        candle_core::bail!("Gemma normalization requires CUDA BF16")
     }
 
     fn cuda_fwd(&self, x: &CudaStorage, xl: &Layout, w: &CudaStorage, wl: &Layout) -> Result<(CudaStorage, Shape)> {
         let width = wl.shape().dims1()?;
         let count = xl.shape().elem_count();
-        if !matches!(width, 256 | 512 | 2816)
-            || xl.shape().dims().last() != Some(&width)
+        let (name, threads, eps) = match *self {
+            Self::Expert(eps) if matches!(width, 256 | 512 | 2816) => {
+                ("gemma_compact_norm", if width == 2816 { 256 } else { 128 }, eps)
+            }
+            Self::Omni(eps) if matches!(width, 256 | 512 | 1536 | 2560) => {
+                let rows = (count / width).clamp(1, 16);
+                let threads = (512 >> rows.ilog2()).min(1 << (width / 4).ilog2());
+                ("omni_norm", threads, eps)
+            }
+            _ => candle_core::bail!("unsupported Gemma norm width"),
+        };
+        if xl.shape().dims().last() != Some(&width)
             || count == 0
             || count > u32::MAX as usize
             || !x.device.same_device(&w.device)
         {
-            candle_core::bail!("invalid Expert Compact norm layout");
+            candle_core::bail!("invalid Gemma BF16 norm layout");
         }
         let dev = x.device.clone();
         let x = view::<half::bf16>(x, xl)?;
         let w = view::<half::bf16>(w, wl)?;
         // SAFETY: the same-stream kernel initializes every element of this owned output.
         let mut output = unsafe { dev.alloc::<half::bf16>(count)? };
-        let kernel = cu::func(&dev, "gemma_compact_norm", "basal_fused", cu::ptx)?;
+        let kernel = cu::func(&dev, name, "basal_fused", cu::ptx)?;
         let mut args = kernel.builder();
         let width = width as u32;
-        args.arg(&x).arg(&w).arg(&mut output).arg(&width).arg(&self.0);
-        let cfg = LaunchConfig {
-            grid_dim: (count as u32 / width, 1, 1),
-            block_dim: (if width == 2816 { 256 } else { 128 }, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        args.arg(&x).arg(&w).arg(&mut output).arg(&width).arg(&eps);
+        let cfg =
+            LaunchConfig { grid_dim: (count as u32 / width, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: one CTA per row, with the exact thread count for each validated width.
         // The views are contiguous BF16 on this device. The stream tracks the inputs
         // and output through enqueue. Each thread writes disjoint in-bounds features.
@@ -360,5 +496,48 @@ impl CustomOp2 for ExpertNorm {
 }
 
 pub(crate) fn expert_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
-    x.contiguous()?.apply_op2_no_bwd(weight, &ExpertNorm(eps))
+    x.contiguous()?.apply_op2_no_bwd(weight, &Bf16Norm::Expert(eps))
+}
+
+pub(crate) fn omni_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
+    x.contiguous()?.apply_op2_no_bwd(weight, &Bf16Norm::Omni(eps))
+}
+
+struct OmniSoftmax(bool);
+impl CustomOp1 for OmniSoftmax {
+    fn name(&self) -> &'static str {
+        "omni-softmax"
+    }
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("Omni softmax requires CUDA")
+    }
+    fn cuda_fwd(&self, s: &CudaStorage, l: &Layout) -> Result<(CudaStorage, Shape)> {
+        let (_, queries, keys) = l.shape().dims3()?;
+        let count = l.shape().elem_count();
+        if count == 0
+            || count > u32::MAX as usize
+            || (queries != keys && (self.0 || queries != 1))
+            || !(1..=256).contains(&keys)
+        {
+            candle_core::bail!("invalid Omni softmax layout");
+        }
+        let dev = s.device.clone();
+        let scores = view::<f32>(s, l)?;
+        // SAFETY: the same-stream kernel initializes all elements of this owned allocation.
+        let mut output = unsafe { dev.alloc::<f32>(count)? };
+        let kernel = cu::func(&dev, "omni_softmax", "basal_fused", cu::ptx)?;
+        let mut args = kernel.builder();
+        let n = keys as u32;
+        let causal = u32::from(self.0);
+        args.arg(&scores).arg(&mut output).arg(&n).arg(&causal);
+        let cfg = LaunchConfig { grid_dim: (count as u32 / n, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: one warp owns each contiguous FP32 row of at most 256 scores.
+        // Checked indexing covers every element once and the stream tracks both buffers.
+        unsafe { args.launch(cfg) }.w()?;
+        Ok((CudaStorage::wrap_cuda_slice(output, dev), l.shape().clone()))
+    }
+}
+
+pub(crate) fn omni_softmax(scores: &Tensor, causal: bool) -> Result<Tensor> {
+    scores.apply_op1_no_bwd(&OmniSoftmax(causal))
 }

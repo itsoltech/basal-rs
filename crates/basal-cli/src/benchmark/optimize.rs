@@ -84,6 +84,7 @@ fn target_ms(text: &str) -> Result<f64, String> {
 }
 
 pub(crate) fn optimize(model: &ModelArgs, gpu: &GpuArgs, args: &OptimizeOptions) -> Result<()> {
+    ensure!(!gpu.model_options.is_edge(), "Edge uses its own native scheduler and kernels");
     ensure!((0.0..=1.0).contains(&args.max_abs_diff), "--max-abs-diff musi należeć do [0,1]");
     ensure!(args.out.is_none() || args.out != args.config_out, "--out i --config-out muszą być różnymi plikami");
     for path in args.out.iter().chain(&args.config_out) {

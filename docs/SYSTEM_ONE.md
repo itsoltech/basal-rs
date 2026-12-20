@@ -4,7 +4,7 @@ Serwer domyślnie udostępnia dwa kontrakty decyzji:
 
 - `POST /v1/systemone`: kontrakt TypeSafe System One. Na nim opiera się
   integracja z aplikacjami.
-- `POST /v1/basal`: konwencje `Server.decide` upstream basal 3.0.6, dla
+- `POST /v1/basal`: konwencje `Server.decide` upstream basal 3.0.7, dla
   klientów napisanych pod serwer upstream.
 
 `basal serve --systemone-dialect upstream` (globalna flaga) lub YAML
@@ -316,12 +316,18 @@ przy `systemone_dialect: upstream`.
 `GET /v1/capabilities` opisuje obsługiwane endpointy i typy pytań, zakres
 `options.min`–`options.max`, dostępne opcje `request` i limity `limits`.
 Zarówno dla modelu, jak i dla kaskady pole `version` podaje wersję API
-(`3.0.6`), a `engine_version` wskazuje wersję basal-rs.
+(`3.0.7`), a `engine_version` wskazuje wersję basal-rs.
 Aby sprawdzić inny model, podaj jego nazwę jako parametr zapytania, np.
 `GET /v1/capabilities?model=basal-2.0-mini`. Przed wysłaniem pliku sprawdź
 `request.media` i `request.media_upload`. `request.coverage` i
 `request.max_error` podają poziomy dostępne w kalibracji. Konkretny próg
 zależy też od typu pytania.
+
+W [Omni 2.0 Nano i Mini](EDGE.md) tryb wykonania wybiera administrator serwera.
+Przy `mode: "edge"` w `GET /v1/models` pola `model_content` i `gguf` identyfikują
+lokalny plik wag. `model_weights` ma wartość `null`, a `revision` może wskazywać
+rewizję repozytorium z metadanymi. `device` podaje urządzenie wybrane
+przez bibliotekę. Dla Mini w trybie `int8` pole `quant` wskazuje `int8_w8a16`.
 
 ### Kaskady w natywnym HTTP
 
@@ -540,6 +546,6 @@ walidacja jest ściślejsza od upstream: skończone liczby w `[0,1]`, LO ≤ HI.
   SHA-256 `ee599512…5c057c3`; [opis migawki](../contracts/typesafe/README.md)).
 - [Obrazy](https://docs.typesafe.ai/images), [Box](https://docs.typesafe.ai/primitives/box).
 - [Confidence](https://docs.typesafe.ai/confidence), [Score](https://docs.typesafe.ai/primitives/score).
-- [basal 3.0.6](https://github.com/rkinas/basal/tree/76042bdeda3c02fb42fc82f8148647edc0cc4ca0)
+- [basal 3.0.7](https://github.com/rkinas/basal/tree/f871378959c4dbe8c72fdc4af035fcb4ed73fafc)
   obejmuje `docs/API.md`, `docs/QUESTION_TYPES.md`, `basal/server.py`,
   `basal/rank.py`, `basal/trace.py` i `basal/decision_rules.py`.

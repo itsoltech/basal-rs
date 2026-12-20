@@ -164,6 +164,9 @@ pub struct ModelConfig {
     /// Milliseconds to wait for returning clients after a concurrent batch (0 disables coalescing).
     #[serde(default)]
     pub batch_window_ms: Option<u64>,
+    /// Replay eligible online choices in isolation near the operator's confidence threshold.
+    #[serde(default, deserialize_with = "read_recheck")]
+    pub(crate) recheck: Option<crate::serve::recheck::Recheck>,
     #[serde(default = "default_schedule")]
     pub schedule: Schedule,
     /// Requests above this many packed tokens run in this model's long lane (0 = none).
@@ -185,6 +188,17 @@ pub struct ModelConfig {
     /// Explicit evidence and memory limits of background batch execution; disabled by default.
     #[serde(default)]
     pub(crate) batch_profile: crate::serve::batches::config::BackgroundProfileConfig,
+}
+
+fn read_recheck<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::serve::recheck::Recheck>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Band {
+        threshold: f64,
+        margin: f64,
+    }
+    let Band { threshold, margin } = Band::deserialize(d)?;
+    crate::serve::recheck::Recheck::new(threshold, margin).map(Some).map_err(serde::de::Error::custom)
 }
 
 fn default_addr() -> SocketAddr {
@@ -231,6 +245,49 @@ fn default_tree_max_tokens() -> usize {
 }
 
 impl ModelConfig {
+    pub(crate) fn check_serving_mode(&self) -> Result<()> {
+        let options = &self.model_options;
+        if options.is_edge() || options.wants_tables() {
+            ensure!(
+                !self.media
+                    && self.state_cache_mb == 0
+                    && self.quantization == "none"
+                    && self.layer_split.is_none()
+                    && self.replica_devices.is_none(),
+                "Edge and table offload require a single text instance without KV cache or extra quantization"
+            );
+        }
+        if options.is_edge() {
+            ensure!(self.device.is_none(), "select the Edge device with edge_device");
+            ensure!(
+                self.dtype == "auto"
+                    && self.inference_mode == "auto"
+                    && matches!(self.gemm_table.as_str(), "auto" | "none"),
+                "Edge uses the GGUF dtype and native kernels without GEMM tables"
+            );
+        }
+        if options.wants_tables() {
+            ensure!(self.inference_mode != "balanced", "Gemma table offload does not support balanced inference");
+        }
+        if self.recheck.is_some() {
+            // The profile is resolved later, once the model and device are known.
+            ensure!(!options.no_calibration, "recheck requires calibration");
+        }
+        if options.omni_document {
+            ensure!(
+                matches!(self.dtype.as_str(), "auto" | "bf16")
+                    && self.inference_mode == "auto"
+                    && crate::gemm_artifact::TableRequest::parse(&self.gemm_table)?.reproducibility()
+                        == basal_gpu::Reproducibility::Adaptive,
+                "the Omni BF16 profile requires auto inference, BF16 and unpinned GEMM"
+            );
+        }
+        if options.is_w8a16() {
+            ensure!(matches!(self.dtype.as_str(), "auto" | "bf16"), "W8A16 requires BF16 activations");
+        }
+        Ok(())
+    }
+
     /// Actual configured source, without a routing alias or an unresolved revision suffix.
     pub(crate) fn source_name(&self) -> String {
         self.repo
@@ -662,13 +719,12 @@ pub(crate) const CORTEX_FILES: &[&str] = &[
     "u1a16_gauge_meta.json",
 ];
 
-/// Files of a model directory the runtime reads (`evidence_head.pt` is optional: without it `evidence` is refused).
+/// Required prompt and model metadata, including for Edge with a separate GGUF.
+pub(crate) const MODEL_METADATA: [&str; 5] =
+    ["config.json", "basal.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"];
+
+/// Additional files for safetensors checkpoints.
 const MODEL_FILES: &[&str] = &[
-    "config.json",
-    "basal.json",
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "chat_template.jinja",
     "CALIBRATION.json",
     "model.safetensors",
     "evidence_head.pt",
@@ -714,7 +770,8 @@ pub fn select(config: Option<PathBuf>, models: &[String]) -> Result<(Source, Ser
 pub(crate) fn cached_snapshot(repo: &str, revision: Option<&str>) -> Option<PathBuf> {
     let (owner, name) = repo.split_once('/')?;
     let client = hf_hub::HFClientSync::new().ok()?;
-    let files: Vec<String> = MODEL_FILES.iter().chain(CORTEX_FILES).map(|f| f.to_string()).collect();
+    let files: Vec<String> =
+        MODEL_METADATA.iter().chain(MODEL_FILES).chain(CORTEX_FILES).map(|f| f.to_string()).collect();
     client
         .model(owner, name)
         .snapshot_download()
@@ -726,7 +783,7 @@ pub(crate) fn cached_snapshot(repo: &str, revision: Option<&str>) -> Option<Path
 }
 
 pub(crate) fn has_model_files(dir: &Path) -> bool {
-    MODEL_FILES[..5].iter().all(|f| dir.join(f).exists()) && basal_core::checkpoint::files(dir).is_ok()
+    MODEL_METADATA.iter().all(|f| dir.join(f).exists()) && basal_core::checkpoint::files(dir).is_ok()
 }
 
 /// Directory of a configured model: `path`, or the Hugging Face snapshot of `repo` at `revision` (downloaded when
@@ -754,20 +811,28 @@ pub fn model_dir(m: &ModelConfig) -> Result<PathBuf> {
             ensure!(m.revision.is_none(), "model {}: revision needs repo", crate::term::P(&p));
             Ok(p.clone())
         }
-        (None, Some(repo)) => {
-            download(repo, m.revision.as_deref(), thinking, exits && m.model_options.exit_heads.is_none())
-        }
+        (None, Some(repo)) => download(
+            repo,
+            m.revision.as_deref(),
+            thinking,
+            exits && m.model_options.exit_heads.is_none(),
+            m.model_options.is_edge(),
+        ),
         (Some(_), Some(_)) => bail!("model entry: give either path or repo, not both"),
         (None, None) => bail!("model entry: needs path or repo"),
     }
 }
 
-fn download(repo: &str, revision: Option<&str>, thinking: bool, exits: bool) -> Result<PathBuf> {
+fn download(repo: &str, revision: Option<&str>, thinking: bool, exits: bool, edge: bool) -> Result<PathBuf> {
     let (owner, name) = repo.split_once('/').with_context(|| format!("repo {repo:?}: expected owner/name"))?;
     let client = hf_hub::HFClientSync::new().context("Hugging Face client")?;
     let r = client.model(owner, name);
     let at = short_revision(revision.unwrap_or("main"));
-    let mut files: Vec<String> = MODEL_FILES.iter().chain(CORTEX_FILES).map(|f| f.to_string()).collect();
+    let mut files: Vec<String> = if edge {
+        MODEL_METADATA.iter().copied().chain(["CALIBRATION.json", "CALIBRATION.*.json"]).map(str::to_owned).collect()
+    } else {
+        MODEL_METADATA.iter().chain(MODEL_FILES).chain(CORTEX_FILES).map(|f| f.to_string()).collect()
+    };
     if thinking {
         files.extend(["think/*.json", "think/*.safetensors", "think/chat_template.jinja"].map(str::to_string));
     }
@@ -796,11 +861,11 @@ fn download(repo: &str, revision: Option<&str>, thinking: bool, exits: bool) -> 
         }
     };
     // Calibration is optional: explicit/off loads must not require the automatic file.
-    for f in &MODEL_FILES[..5] {
+    for f in &MODEL_METADATA {
         ensure!(dir.join(f).exists(), "{repo}@{at}: {f} missing in {}", crate::term::P(&dir));
     }
     ensure!(
-        dir.join("model.safetensors").exists() || dir.join("model.safetensors.index.json").exists(),
+        edge || dir.join("model.safetensors").exists() || dir.join("model.safetensors.index.json").exists(),
         "{repo}@{at}: model checkpoint missing"
     );
     let s = t.elapsed().as_secs_f64();
