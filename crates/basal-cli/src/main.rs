@@ -1867,11 +1867,14 @@ fn run() -> Result<()> {
                 let r = basal_gpu::gemm_microbench(&[480], &[(2048, 11008)], "f16", 30, device)?;
                 Ok(r.iter().filter_map(|x| x["tflops"].as_f64()).fold(0.0, f64::max))
             };
-            let devices = g.devices();
+            // Edge owns its device selection and may run without a GPU.
+            let devices = if engine.manifest.is_edge() { Vec::new() } else { g.devices() };
             let before = devices.iter().map(|&d| probe(d)).collect::<Result<Vec<_>>>()?;
             let mut r = bench::bench(&mut engine, &reference, lat_n, batch)?;
             let after = devices.iter().map(|&d| probe(d)).collect::<Result<Vec<_>>>()?;
-            r["gpu_probe_tflops"] = json!({"before": before[0], "after": after[0]});
+            if let Some((b, a)) = before.first().zip(after.first()) {
+                r["gpu_probe_tflops"] = json!({"before": b, "after": a});
+            }
             if g.layer_split.is_some() {
                 r["gpu_probe_tflops_per_device"] = json!(devices
                     .iter()

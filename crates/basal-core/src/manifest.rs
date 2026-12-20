@@ -191,6 +191,10 @@ impl ModelLoadOptions<'_> {
             "Gemma Edge requires Omni Nano or Mini, int8_w8a16 requires Omni Mini"
         );
         if let Some(path) = self.edge_gguf {
+            ensure!(
+                two_way.is_some_and(|limits| limits.max_prompt <= 4096),
+                "Edge requires two_way.max_prompt <= 4096"
+            );
             let metadata = path.metadata().with_context(|| format!("checking GGUF {}", path.display()))?;
             ensure!(metadata.is_file(), "--gguf requires a regular file");
         }
@@ -372,6 +376,18 @@ impl ModelManifest {
     fn load_readout(dir: &Path, options: ModelLoadOptions<'_>, thinking: bool) -> Result<Self> {
         let cfg = read_json(&dir.join("config.json"))?;
         let config = crate::architecture::Architecture::parse(&cfg)?;
+        if options.edge_gguf.is_some() {
+            // Edge implements the two_way prompt contract on a causal checkpoint.
+            // A checkpoint with inherently non-causal text attention needs another forward.
+            for section in [&cfg, &cfg["text_config"]] {
+                ensure!(
+                    section["is_causal"] != false
+                        && section["use_bidirectional_attention"] != true
+                        && section["use_bidirectional_attention"] != "all",
+                    "Edge requires a causal text checkpoint"
+                );
+            }
+        }
         let mut chat_style = match &config {
             crate::architecture::Architecture::Llama(_) => ChatStyle::Llama,
             crate::architecture::Architecture::Gemma4(_) => ChatStyle::Gemma4,

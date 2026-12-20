@@ -126,6 +126,16 @@ impl ModelOptions {
         matches!(self.table_offload.as_deref(), Some("on" | "auto"))
     }
 
+    /// Mini Preview has the same dimensions as Mini, so require the canonical name too.
+    pub(crate) fn omni_shape(&self, name: &str) -> Result<(usize, usize)> {
+        match name {
+            "basal-omni-2.0-mini" => Ok((2560, 42)),
+            "basal-omni-2.0-nano" if !self.is_w8a16() => Ok((1536, 35)),
+            _ if self.is_w8a16() => anyhow::bail!("--mode int8 requires Omni 2.0 Mini"),
+            _ => anyhow::bail!("Edge and table offload require Omni 2.0 Nano or Mini (excluding Preview)"),
+        }
+    }
+
     fn has_edge_options(&self) -> bool {
         self.gguf.is_some()
             || self.edge_device.is_some()
@@ -406,7 +416,7 @@ impl ModelOptions {
         )?;
         // Config and tokenizer identity is checked before the expensive weight digests and before any load.
         let mut sources = json!({"repo":THINK_REPO,"revision":THINK_REVISION,"checkpoint":"think/","files":{}});
-        for name in ["config.json", "basal.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"] {
+        for name in crate::config::MODEL_METADATA {
             let base_bytes = std::fs::read(base.dir.join(name)).with_context(|| format!("reading base {name}"))?;
             let think_bytes = std::fs::read(dir.join(name)).with_context(|| format!("reading think {name}"))?;
             if name == "tokenizer.json" {
@@ -529,15 +539,14 @@ impl ModelOptions {
             let basal_core::architecture::Architecture::Gemma4(cfg) = &mut manifest.config else {
                 anyhow::bail!("Edge and table offload require Gemma 4");
             };
-            // Mini Preview has the same dimensions as Mini. Check the declared model name as well.
-            let profile = (manifest.name.as_str(), cfg.hidden, cfg.layers.len());
-            let mini = profile == ("basal-omni-2.0-mini", 2560, 42);
-            let nano = profile == ("basal-omni-2.0-nano", 1536, 35);
             ensure!(
-                manifest.two_way.is_some() && !cfg.unified && !cfg.text_only && cfg.moe.is_none() && (nano || mini),
-                "Edge and table offload require Omni 2.0 Nano or Mini (excluding Preview)"
+                self.omni_shape(&manifest.name)? == (cfg.hidden, cfg.layers.len())
+                    && manifest.two_way.is_some()
+                    && !cfg.unified
+                    && !cfg.text_only
+                    && cfg.moe.is_none(),
+                "expected the two-way Omni 2.0 Nano or Mini base model metadata"
             );
-            ensure!(!self.is_w8a16() || mini, "--mode int8 requires Omni 2.0 Mini");
             if self.is_edge() {
                 let batch_tokens = self.edge_batch_tokens.unwrap_or(EDGE_MAX_PROMPT);
                 cfg.max_positions = cfg.max_positions.min(EDGE_MAX_PROMPT).min(batch_tokens);
@@ -616,7 +625,7 @@ pub(crate) fn bind_execution_plan(manifest: &mut ModelManifest, plan: &basal_gpu
 pub(crate) fn bind_edge_plan(manifest: &mut ModelManifest, backend: &Value) -> Result<()> {
     // Includes the full GGUF digest and resolved numerics, never the path or load duration.
     let mut plan = json!({"abi": 1, "execution": backend});
-    for name in ["config.json", "basal.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"] {
+    for name in crate::config::MODEL_METADATA {
         plan[name] = file_hash(&manifest.dir.join(name))?.into();
     }
     manifest.execution_plan_sha256 = Some(content_hash(&serde_json::to_vec(&plan)?));

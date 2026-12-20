@@ -53,6 +53,34 @@ nie jest ścisłą referencją FP32. Dla `bfloat16` domyślnie pozostaje wybór
 automatyczny. Ustawienia serwera upstream i natywne obliczenia basal-rs
 pozostają niezależne od eksportera.
 
+### Omni Nano Q8 w Edge
+
+Aby sprawdzić integrację z [Edge](EDGE.md), użyj tych samych metadanych Nano,
+pliku GGUF, biblioteki i urządzenia w obu przebiegach. Poniższe polecenia
+zakładają aktywne środowisko referencyjne upstream 3.0.7, ustawione
+`BASAL_UPSTREAM`, `BASAL_EDGE_LIB` i `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1`.
+Ustaw `NANO` na katalog modelu bazowego i `GGUF` na ścieżkę pliku Nano Q8.
+Uruchom z katalogu głównego basal-rs. Dla CPU zmień `device` na `cpu`.
+
+```sh
+set -eu
+device=cuda
+mkdir -p .cache/measurement-artifacts
+run=$(mktemp -d ".cache/measurement-artifacts/edge-$(date +%F)-XXXXXX")
+python tools/reference/export_reference_v3.py --model "$NANO" --mode edge \
+  --gguf "$GGUF" --edge-device "$device" --edge-threads 4 --orders 2 \
+  --no-system-one --out "$run/upstream"
+basal export --model "$NANO" --mode edge --gguf "$GGUF" --edge-device "$device" \
+  --edge-threads 4 --orders 2 --strict-calibration --inputs "$run/upstream" --out "$run/rust"
+basal compare --a "$run/upstream" --b "$run/rust" --out "$run/compare.json"
+```
+
+Ten przebieg porównuje 44 przykłady w dwóch porządkach opcji.
+Obie implementacje korzystają z tych samych skwantowanych wag.
+Do oceny wpływu kwantyzacji potrzebna jest osobna referencja FP32
+z bazowego checkpointu. Eksporter przechwytuje logity podczas obliczeń,
+więc czas eksportu nie jest miarą opóźnienia serwera.
+
 ### Cortex Compact
 
 Przykład odtwarza referencję dla Max Compact i Expert Compact ze źródeł

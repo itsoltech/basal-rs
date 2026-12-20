@@ -253,6 +253,9 @@ impl ModelConfig {
                 "Edge uses the GGUF dtype and native kernels without GEMM tables or a batch window"
             );
         }
+        if options.wants_tables() {
+            ensure!(self.inference_mode != "balanced", "Gemma table offload does not support balanced inference");
+        }
         if options.is_w8a16() {
             ensure!(matches!(self.dtype.as_str(), "auto" | "bf16"), "W8A16 requires BF16 activations");
         }
@@ -690,13 +693,12 @@ pub(crate) const CORTEX_FILES: &[&str] = &[
     "u1a16_gauge_meta.json",
 ];
 
-/// Files of a model directory the runtime reads (`evidence_head.pt` is optional: without it `evidence` is refused).
+/// Required prompt and model metadata, including for Edge with a separate GGUF.
+pub(crate) const MODEL_METADATA: [&str; 5] =
+    ["config.json", "basal.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"];
+
+/// Additional files for safetensors checkpoints.
 const MODEL_FILES: &[&str] = &[
-    "config.json",
-    "basal.json",
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "chat_template.jinja",
     "CALIBRATION.json",
     "model.safetensors",
     "evidence_head.pt",
@@ -742,7 +744,8 @@ pub fn select(config: Option<PathBuf>, models: &[String]) -> Result<(Source, Ser
 pub(crate) fn cached_snapshot(repo: &str, revision: Option<&str>) -> Option<PathBuf> {
     let (owner, name) = repo.split_once('/')?;
     let client = hf_hub::HFClientSync::new().ok()?;
-    let files: Vec<String> = MODEL_FILES.iter().chain(CORTEX_FILES).map(|f| f.to_string()).collect();
+    let files: Vec<String> =
+        MODEL_METADATA.iter().chain(MODEL_FILES).chain(CORTEX_FILES).map(|f| f.to_string()).collect();
     client
         .model(owner, name)
         .snapshot_download()
@@ -754,7 +757,7 @@ pub(crate) fn cached_snapshot(repo: &str, revision: Option<&str>) -> Option<Path
 }
 
 pub(crate) fn has_model_files(dir: &Path) -> bool {
-    MODEL_FILES[..5].iter().all(|f| dir.join(f).exists()) && basal_core::checkpoint::files(dir).is_ok()
+    MODEL_METADATA.iter().all(|f| dir.join(f).exists()) && basal_core::checkpoint::files(dir).is_ok()
 }
 
 /// Directory of a configured model: `path`, or the Hugging Face snapshot of `repo` at `revision` (downloaded when
@@ -800,9 +803,9 @@ fn download(repo: &str, revision: Option<&str>, thinking: bool, exits: bool, edg
     let r = client.model(owner, name);
     let at = short_revision(revision.unwrap_or("main"));
     let mut files: Vec<String> = if edge {
-        MODEL_FILES[..5].iter().copied().chain(["CALIBRATION.json", "CALIBRATION.*.json"]).map(str::to_owned).collect()
+        MODEL_METADATA.iter().copied().chain(["CALIBRATION.json", "CALIBRATION.*.json"]).map(str::to_owned).collect()
     } else {
-        MODEL_FILES.iter().chain(CORTEX_FILES).map(|f| f.to_string()).collect()
+        MODEL_METADATA.iter().chain(MODEL_FILES).chain(CORTEX_FILES).map(|f| f.to_string()).collect()
     };
     if thinking {
         files.extend(["think/*.json", "think/*.safetensors", "think/chat_template.jinja"].map(str::to_string));
@@ -832,7 +835,7 @@ fn download(repo: &str, revision: Option<&str>, thinking: bool, exits: bool, edg
         }
     };
     // Calibration is optional: explicit/off loads must not require the automatic file.
-    for f in &MODEL_FILES[..5] {
+    for f in &MODEL_METADATA {
         ensure!(dir.join(f).exists(), "{repo}@{at}: {f} missing in {}", crate::term::P(&dir));
     }
     ensure!(

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::benchmark::WeightBytes;
 use crate::config::{self, short_revision, ServeConfig};
-use crate::models::{CatalogEntry, ModelId};
+use crate::models::CatalogEntry;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Level {
@@ -954,12 +954,10 @@ fn check_omni(
     anyhow::ensure!(m.path.is_some() != m.repo.is_some(), "give exactly one of path or repo");
     anyhow::ensure!(m.revision.is_none() || m.repo.is_some(), "revision needs repo");
     anyhow::ensure!(!crate::row_fp8() && !crate::fused_u1(), "unset BASAL_GEMMA_FP8 and BASAL_U1_GEMM for Omni");
-    let expected_shape = match entry.map(|e| e.id) {
-        Some(ModelId::Omni20Mini) => Some((2560, 42)),
-        Some(ModelId::Omni20Nano) if !opts.is_w8a16() => Some((1536, 35)),
+    let expected_shape = match entry {
+        Some(model) => Some(opts.omni_shape(model.name())?),
         None if dir.is_none_or(|d| !d.join("basal.json").is_file()) => None,
-        _ if opts.is_w8a16() => anyhow::bail!("W8A16 requires Omni 2.0 Mini"),
-        _ => anyhow::bail!("Edge and table offload require Omni 2.0 Nano or Mini (excluding Preview)"),
+        None => anyhow::bail!("Edge and table offload require Omni 2.0 Nano or Mini (excluding Preview)"),
     };
     if let Some(path) = &opts.calibration {
         anyhow::ensure!(path.is_file(), "missing calibration file {}", crate::term::P(path));
@@ -988,11 +986,9 @@ fn check_omni(
         !opts.is_w8a16() || tables != Some(false),
         "W8A16 needs active host tables. Set `table_offload: on` above 10 GiB"
     );
-    const METADATA: [&str; 5] =
-        ["basal.json", "config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"];
     let auto_calibration = (opts.is_w8a16() && !opts.no_calibration && opts.calibration.is_none())
         .then_some("CALIBRATION.int8_w8a16.json");
-    let mut files = METADATA.into_iter().chain(auto_calibration);
+    let mut files = config::MODEL_METADATA.into_iter().chain(auto_calibration);
     if let Some(missing) = files.find(|f| dir.is_none_or(|d| !d.join(f).is_file())) {
         let repo = m.repo.as_ref().with_context(|| format!("missing {missing}"))?;
         // A missing checkpoint already schedules the Hub check below.
@@ -1012,7 +1008,8 @@ fn check_omni(
             && !cfg.text_only
             && !cfg.unified
             && cfg.moe.is_none()
-            && basal_core::manifest::TwoWay::load(dir)?.is_some(),
+            && basal_core::manifest::TwoWay::load(dir)?
+                .is_some_and(|limits| !opts.is_edge() || limits.max_prompt <= 4096),
         "expected the two-way Omni 2.0 Nano or Mini base model metadata"
     );
     if opts.is_edge() {

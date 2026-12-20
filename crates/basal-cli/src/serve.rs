@@ -1690,19 +1690,22 @@ fn serve_inner<B: Backend + Send + 'static>(
                 if let Some(stats) = &main_lane.stats {
                     stats.set_cache(engine.backend.cache_stats());
                 }
-                threads.push(
-                    std::thread::Builder::new()
-                        .name(label)
-                        .spawn(move || scheduler(engine, rx, main_lane, long, scheduling))
-                        .context("starting a GPU thread")?,
-                );
                 let on = match devices.as_slice() {
+                    _ if engine.manifest.is_edge() => {
+                        format!("Edge {}", engine.backend.describe()["device"].as_str().unwrap_or("unknown"))
+                    }
                     [device] => format!("GPU {device}"),
                     stages => format!(
                         "GPUs {} (layer split)",
                         stages.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
                     ),
                 };
+                threads.push(
+                    std::thread::Builder::new()
+                        .name(label)
+                        .spawn(move || scheduler(engine, rx, main_lane, long, scheduling))
+                        .context("starting a GPU thread")?,
+                );
                 crate::note!(
                     "serving {name}{} on {on} (batch {max_batch_tokens} tokens, {schedule:?}{})",
                     if group { format!(" replica {index}") } else { String::new() },

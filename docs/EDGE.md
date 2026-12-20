@@ -132,6 +132,11 @@ Warstwy globalne mogą czytać dwukierunkowo do **4096 tokenów** włącznie,
 z uwzględnieniem [limitu rekordu](UPSTREAM_3.0.md#odczyt-i-kalibracja).
 Dłuższy prompt jest czytany przyczynowo. Okno przesuwne zawsze pozostaje
 przyczynowe. Wspólne wywołanie biblioteki zachowuje izolację promptów.
+Serwer odrzuci podczas startu metadane ustawiające `two_way.max_prompt`
+powyżej 4096. Po przekroczeniu limitu kontekstu basal-rs domyślnie zwraca
+HTTP 422. Aby włączyć domyślne zachowanie serwera upstream 3.0.7,
+ustaw `--context-overflow truncate`. Serwer może wtedy skrócić środek
+tekstu stanu, zachowując pytania i opcje.
 
 Edge ma jeden tor obsługi online. Nie obsługuje podziału warstw, replik,
 drugiego toru dla długich żądań, cache KV między żądaniami, mediów ani

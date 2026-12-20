@@ -30,9 +30,9 @@ pub struct EdgeBackend {
 impl EdgeBackend {
     /// Load a trusted GGUF matching the manifest's full content digest. Keep the weights and path unchanged
     /// from the start of this call through model destruction. `BASAL_EDGE_LIB` must point to a trusted
-    /// absolute library path, including trusted ggml modules in its directory. On dynamic or Vulkan builds,
-    /// preset `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` before process startup or load before starting threads
-    /// that access the environment, since upstream can set the variable at first registration.
+    /// absolute library path, including trusted ggml modules in its directory. On Unix, preset
+    /// `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` or `BASAL_EDGE_VULKAN_INTEGER_DOT=1` before process
+    /// startup to prevent dynamic or Vulkan builds from changing the environment at first registration.
     pub fn load(
         path: &Path,
         cfg: &GemmaConfig,
