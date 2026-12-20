@@ -25,7 +25,7 @@ impl ModelConfig {
             Some(dir) => models::by_name(&manifest_name(dir)?),
             None => self.repo.as_deref().and_then(models::by_repo),
         };
-        if let Some(entry) = entry.filter(|e| matches!(e.id, ModelId::Omni20Nano | ModelId::Omni20Mini)) {
+        if let Some(entry) = entry.filter(|e| self.supports_omni(e.id)) {
             let device = self.device();
             let cap = basal_gpu::gpu_identity(device)?.compute_capability;
             let bytes = basal_gpu::gpu_memory(device)?.budget_bytes;
@@ -38,32 +38,37 @@ impl ModelConfig {
         Ok(())
     }
 
+    pub(crate) fn supports_omni(&self, id: ModelId) -> bool {
+        let options = &self.model_options;
+        matches!(id, ModelId::Omni20Nano | ModelId::Omni20Mini)
+            && !options.is_edge()
+            && options.table_offload.as_deref() != Some("off")
+            && options.gemma_host_layers.unwrap_or(0) == 0
+            && !options.exits_enabled()
+            && matches!(options.think.as_deref(), None | Some("off"))
+            && !options.has_think_options()
+            && !self.media
+            && self.state_cache_mb == 0
+            && self.layer_split.is_none()
+            && self.replica_devices.is_none()
+            && self.quantization == "none"
+            && self.inference_mode == "auto"
+            && matches!(self.dtype.as_str(), "auto" | "bf16")
+            && matches!(self.gemm_table.as_str(), "auto" | "none")
+    }
+
     /// Use total capacity, never transient free memory, to keep calibration stable across restarts.
     /// The manifest loader still verifies the actual model name, dimensions and two-way contract.
     pub(crate) fn select_omni(&mut self, id: ModelId, cap: (u32, u32), bytes: u64) {
-        let options = &mut self.model_options;
         let small = bytes <= 10 << 30;
-        if !matches!(id, ModelId::Omni20Nano | ModelId::Omni20Mini)
+        if !self.supports_omni(id)
             || cap.0 < 8
-            || (cap != (8, 9) && !options.wants_tables())
-            || options.is_edge()
-            || options.table_offload.as_deref() == Some("off")
-            || (options.table_offload.as_deref() == Some("auto") && !small)
-            || options.gemma_host_layers.unwrap_or(0) != 0
-            || options.exits_enabled()
-            || options.think.as_deref().is_some_and(|t| t != "off")
-            || options.has_think_options()
-            || self.media
-            || self.state_cache_mb != 0
-            || self.layer_split.is_some()
-            || self.replica_devices.is_some()
-            || self.quantization != "none"
-            || self.inference_mode != "auto"
-            || !matches!(self.dtype.as_str(), "auto" | "bf16")
-            || !matches!(self.gemm_table.as_str(), "auto" | "none")
+            || (cap != (8, 9) && !self.model_options.wants_tables())
+            || (self.model_options.table_offload.as_deref() == Some("auto") && !small)
         {
             return;
         }
+        let options = &mut self.model_options;
         // Only the unqualified Mini default can change weight format. Explicit dense
         // precision, table placement and user calibration retain their meaning.
         if id == ModelId::Omni20Mini

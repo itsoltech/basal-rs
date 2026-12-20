@@ -608,7 +608,7 @@ fn models(r: &mut Report, c: &ServeConfig, gpus: Option<&[Gpu]>) {
         if options.omni_document {
             let weights = if options.is_w8a16() { "W8A16" } else { "BF16" };
             r.info("models", format!("{}: Omni document profile, {weights}, host tables", config::describe(m)));
-        } else if cuda && hardware.is_none() && m.recheck.is_some() {
+        } else if cuda && hardware.is_none() && m.recheck.is_some() && entry.is_some_and(|e| m.supports_omni(e.id)) {
             r.warn(
                 "models",
                 format!("{}: cannot confirm the Omni profile for recheck", config::describe(m)),
