@@ -117,19 +117,36 @@ impl RuntimeBackend {
         placement: PlannedPlacement<'_>,
         media: bool,
     ) -> Result<(Self, Option<usize>)> {
+        Self::load_planned_with_varloop(dir, cfg, plan, placement, media, None)
+    }
+
+    /// As [`Self::load_planned`], with Cortex settings from the manifest used for calibration.
+    pub fn load_planned_with_varloop(
+        dir: &Path,
+        cfg: &Architecture,
+        plan: &ResolvedExecutionPlan,
+        placement: PlannedPlacement<'_>,
+        media: bool,
+        point: Option<&basal_core::calibration::VarLoopPoint>,
+    ) -> Result<(Self, Option<usize>)> {
+        if point.is_some() {
+            anyhow::ensure!(
+                matches!(cfg, Architecture::Gemma4(c) if c.text_only)
+                    && !matches!(placement, PlannedPlacement::Split(_)),
+                "VarLoop requires Cortex on a single GPU"
+            );
+        }
         let (precision, readout, kernels, quantization) =
             (plan.precision(), plan.readout(), plan.kernels(), plan.quantization());
         let mut backend = match placement {
-            PlannedPlacement::Single(device) => {
-                Self::load(dir, cfg, precision, readout, kernels, quantization, device, media, plan.kernel_set())?
-            }
+            PlannedPlacement::Single(device) => Self::load(dir, cfg, plan, device, media, point)?,
             PlannedPlacement::GemmaHost { device, layers } => {
                 let Architecture::Gemma4(c) = cfg else {
                     anyhow::bail!("host-backed Gemma layers require a Gemma model");
                 };
                 anyhow::ensure!(quantization == Quantization::None, "Gemma needs quantization none");
                 Self::Gemma(Box::new(crate::gemma::GemmaBackend::load(
-                    dir, c, precision, readout, device, media, layers,
+                    dir, c, precision, readout, device, media, layers, point,
                 )?))
             }
             PlannedPlacement::GemmaTables { device, w8a16 } => {
@@ -194,18 +211,16 @@ impl RuntimeBackend {
     /// Load a model onto GPU `device`, without its execution policy: only for [`RuntimeBackend::load_planned`], which
     /// applies the plan's policy next. Projection quantization exists for Llama only: an Omni (Gemma) model is refused
     /// any format other than `none` before its weights are read.
-    #[expect(clippy::too_many_arguments, reason = "the load options of every architecture, validated together")]
     fn load(
         dir: &Path,
         cfg: &Architecture,
-        precision: Precision,
-        readout: Readout,
-        kernels: Kernels,
-        quantization: Quantization,
+        plan: &ResolvedExecutionPlan,
         device: usize,
         media: bool,
-        kernel_set: crate::KernelSet,
+        point: Option<&basal_core::calibration::VarLoopPoint>,
     ) -> Result<Self> {
+        let (precision, readout, kernels, quantization) =
+            (plan.precision(), plan.readout(), plan.kernels(), plan.quantization());
         match cfg {
             Architecture::Qwen35(c) => {
                 anyhow::ensure!(
@@ -213,7 +228,12 @@ impl RuntimeBackend {
                     "Qwen3.5 requires text-only input and quantization none"
                 );
                 Ok(Self::Qwen35(Box::new(crate::qwen35::Qwen35Backend::load(
-                    dir, c, precision, readout, device, kernel_set,
+                    dir,
+                    c,
+                    precision,
+                    readout,
+                    device,
+                    plan.kernel_set(),
                 )?)))
             }
             Architecture::Gemma4(c) => {
@@ -222,7 +242,7 @@ impl RuntimeBackend {
                     "quantization {quantization} is implemented for Llama models only; Gemma needs none"
                 );
                 Ok(Self::Gemma(Box::new(crate::gemma::GemmaBackend::load(
-                    dir, c, precision, readout, device, media, 0,
+                    dir, c, precision, readout, device, media, 0, point,
                 )?)))
             }
             Architecture::Llama(c) => {

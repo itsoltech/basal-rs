@@ -146,13 +146,6 @@ struct ModelArgs {
     model: String,
 }
 
-impl ModelArgs {
-    /// The model directory (a repository is downloaded into the Hugging Face cache when missing).
-    fn dir(&self) -> Result<PathBuf> {
-        config::model_dir(&config::model_ref(&self.model)?)
-    }
-}
-
 const INFERENCE_MODES: [&str; 3] = ["auto", "accurate", "balanced"];
 
 #[derive(Args, Clone)]
@@ -1101,7 +1094,9 @@ fn planned_engine_from_manifest(
         .transpose()?;
     let loaded = match &exits {
         Some(exits) => GpuBackend::load_planned_with_exits(dir, &manifest.config, &plan, placement, g.media, exits),
-        None => GpuBackend::load_planned(dir, &manifest.config, &plan, placement, g.media),
+        None => {
+            GpuBackend::load_planned_with_varloop(dir, &manifest.config, &plan, placement, g.media, manifest.varloop())
+        }
     };
     let (mut backend, gemm_classes) = loaded.with_context(|| match &g.layer_split {
         None => format!("loading {}", manifest.name),
@@ -1864,7 +1859,8 @@ fn run() -> Result<()> {
         Cmd::GemmSearch { m, dtype, out, max_m, m_classes, invariant, device } => {
             #[cfg(feature = "cuda")]
             {
-                let manifest = ModelManifest::load(&m.dir()?)?;
+                let dir = config::model_dir(&config::model_ref(&m.model)?)?;
+                let manifest = ModelManifest::load(&dir)?;
                 let compact = models::fused_compact(&manifest.name).is_some();
                 let dtype = dtype.as_deref().unwrap_or(if compact { "bf16" } else { "f16" });
                 anyhow::ensure!(!compact || dtype == "bf16", "{} requires --dtype bf16", manifest.name);

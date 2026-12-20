@@ -12,6 +12,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use basal_core::calibration::VarLoopController;
 use basal_core::planner::{HostStaging, RequestPlanner, ShapeLimits};
 use basal_core::{Backend, BackgroundSupport, Engine};
 use serde_json::Value;
@@ -240,13 +241,14 @@ impl ModelProfile {
         ProfileError::Invalid { model: self.name.clone(), reason: reason.into() }
     }
 
-    /// Calibration variants and U1 A16 Edge caches in deterministic order.
+    /// Calibration variants, Cortex controllers and U1 A16 Edge caches in deterministic order.
     fn sidecar_files(&self) -> std::io::Result<Vec<String>> {
         let mut names = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let name = entry?.file_name();
             if let Some(name) = name.to_str().filter(|n| {
-                (n.starts_with("CALIBRATION") && n.ends_with(".json"))
+                [VarLoopController::V6.file(), VarLoopController::V7.file()].contains(n)
+                    || (n.starts_with("CALIBRATION") && n.ends_with(".json"))
                     || (n.starts_with("u1_a16_cache_") && n.ends_with(".safetensors"))
             }) {
                 names.push(name.to_string());
