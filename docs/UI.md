@@ -122,7 +122,7 @@ state zeruje statystyki procesu (bez wpływu na `/metrics`).
 
 ### Źródła danych
 
-- **Żądania.** Middleware na trasach `/v1/systemone`, `/v1/basal` i `/v1/decisions`
+- **Żądania.** Middleware na trasach `/v1/systemone`, `/v1/basal`, `/v1/decisions` i `/v1beta/decisions`
   liczy każde żądanie z kodem HTTP i czasem od wejścia do zbudowania odpowiedzi,
   tak jak `basal_http_*`. Porzucony handler ma status `cancelled` i nie trafia do
   percentyli. Błąd to status od 400 albo `cancelled`. Percentyle od startu pochodzą

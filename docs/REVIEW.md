@@ -40,7 +40,7 @@ z ostatniego wiersza, zachowuje próbkę z zapisanym żądaniem i pomija media o
 ważności 600 sekund od zapisu (domyślny TTL). **Nie łącz jej z `--review-sample`**. Losowanie może
 zależeć od identyfikatora bieżącego żądania. Obie funkcje są domyślnie wyłączone.
 
-Dla `/v1/systemone`, `/v1/basal` i `/v1/decisions` klucz zależy od trasy i bajtów żądania.
+Dla `/v1/systemone`, `/v1/basal`, `/v1/decisions` i `/v1beta/decisions` klucz zależy od trasy i bajtów żądania.
 W multipart liczą się nazwy, typy i zawartość części w kolejności wysłania, bez losowej granicy.
 Z włączoną autoryzacją każdy klucz API i każda sesja UI mają osobne wpisy we wspólnym budżecie.
 **Bez autoryzacji klienci współdzielą wpisy** i mogą rozpoznać wcześniejsze identyczne żądanie.

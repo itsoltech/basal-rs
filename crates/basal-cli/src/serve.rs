@@ -1,5 +1,5 @@
 //! `basal serve`: HTTP server: POST /v1/systemone (TypeSafe System One), POST /v1/basal (upstream basal conventions),
-//! POST /v1/decisions (OpenAI Decisions API over the TypeSafe path), GET /v1/models, GET /health, opt-in GET /metrics
+//! POST /v1/decisions (OpenAI), POST /v1beta/decisions (Gemini), GET /v1/models, GET /health, opt-in GET /metrics
 //! (Prometheus).
 //!
 //! One thread owns the GPU engine; HTTP handlers (tokio) send jobs to it over a channel. The scheduler plans arriving
@@ -63,6 +63,7 @@ pub(crate) mod batches;
 mod cascade;
 mod chat;
 mod decisions;
+mod gemini;
 mod http;
 mod metrics;
 mod native;
@@ -1233,12 +1234,14 @@ async fn models_list(State(app): State<Arc<App>>) -> Json<Value> {
 /// Admit large or chunked inference bodies before reading/allocating them.
 async fn large_body_admission(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
     let mcp = request.uri().path() == "/mcp";
+    let gemini = request.uri().path() == gemini::PATH;
     let openai = matches!(request.uri().path(), "/v1/decisions" | "/v1/chat/completions");
     let typesafe =
         request.uri().path() == "/v1/systemone" && matches!(app.systemone_dialect, SystemOneDialect::TypeSafe);
-    if typesafe || mcp || openai {
+    if typesafe || mcp || openai || gemini {
         let permit = match app.reserve_decoder() {
             Ok(permit) => permit,
+            Err(error) if gemini => return gemini::failure(error),
             Err(_) if openai => {
                 return openai::Error::overloaded("Too many requests decoding. Retry after a short delay.")
                     .into_response()
@@ -1257,6 +1260,9 @@ async fn large_body_admission(State(app): State<Arc<App>>, mut request: Request,
     let _permit = if large {
         match app.large_bodies.clone().try_acquire_owned() {
             Ok(permit) => Some(Arc::new(permit)),
+            Err(_) if gemini => {
+                return gemini::error(StatusCode::SERVICE_UNAVAILABLE, "Too many large requests in flight.")
+            }
             Err(_) if openai => {
                 return openai::Error::overloaded("Too many large requests in flight. Retry after a short delay.")
                     .into_response()
@@ -1766,9 +1772,12 @@ fn serve_inner<B: Backend + Send + 'static>(
                 route
             }
         };
-        let typesafe = cached(post(systemone))
-            .layer(axum::extract::DefaultBodyLimit::max(basal_core::systemone::MAX_BODY_BYTES))
-            .layer(axum::middleware::from_fn_with_state(app.clone(), large_body_admission));
+        let decision_route = |route| {
+            cached(route)
+                .layer(axum::extract::DefaultBodyLimit::max(basal_core::systemone::MAX_BODY_BYTES))
+                .layer(axum::middleware::from_fn_with_state(app.clone(), large_body_admission))
+        };
+        let typesafe = decision_route(post(systemone));
         let basal = if supports_media {
             cached(post(basal))
                 .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024))
@@ -1780,11 +1789,11 @@ fn serve_inner<B: Backend + Send + 'static>(
             SystemOneDialect::TypeSafe => typesafe,
             SystemOneDialect::Upstream => basal.clone(),
         };
-        let decisions = cached(post(openai_decisions))
-            .layer(axum::extract::DefaultBodyLimit::max(basal_core::systemone::MAX_BODY_BYTES))
-            .layer(axum::middleware::from_fn_with_state(app.clone(), large_body_admission));
-        let router =
-            Router::new().route("/v1/systemone", systemone).route("/v1/basal", basal).route("/v1/decisions", decisions);
+        let router = Router::new()
+            .route("/v1/systemone", systemone)
+            .route("/v1/basal", basal)
+            .route("/v1/decisions", decision_route(post(openai_decisions)))
+            .route(gemini::PATH, decision_route(post(gemini::create)));
         let router = if app.chat.is_some() {
             router.route(
                 "/v1/chat/completions",

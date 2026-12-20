@@ -67,7 +67,9 @@ dostaje 422 `INVALID_REQUEST` z polem `detail`. Brak pamięci GPU daje 503
 Szczegóły błędu silnika można odszukać w logu po identyfikatorze z odpowiedzi.
 Przeciążenie daje 503 `OVERLOADED` z `Retry-After: 1`.
 `/v1/decisions` ma kopertę błędów OpenAI i 503
-przy przeciążeniu ([OPENAI_DECISIONS.md](OPENAI_DECISIONS.md#błędy)). Kontrakt błędów TypeSafe `/v1/systemone` i trwałych
+przy przeciążeniu ([OPENAI_DECISIONS.md](OPENAI_DECISIONS.md#błędy)).
+[Gemini Decisions](GEMINI_DECISIONS.md#wykonanie-i-błędy) na `/v1beta/decisions`
+zwraca `error.message` i `error.code`, przy przeciążeniu także 503. Kontrakt błędów TypeSafe `/v1/systemone` i trwałych
 rekordów batches pozostaje bez zmian. Opis określa reguły implementacji;
 nie stanowi pomiaru ani weryfikacji runtime.
 
@@ -103,7 +105,8 @@ dostęp do `/metrics` na reverse proxy do sieci monitoringu.
 | `basal_model_inflight_requests` | gauge | `model` | przyjęte żądania oczekujące na odpowiedź wątku modelu |
 | `basal_max_inflight_requests` | gauge | — | skonfigurowany limit przyjęć dla wszystkich modeli łącznie |
 
-`endpoint` to `/v1/systemone`, `/v1/basal` lub `/v1/decisions`. Metryki obejmują również błędne
+`endpoint` to `/v1/systemone`, `/v1/basal`, `/v1/decisions`, `/v1beta/decisions`
+lub `/v1/chat/completions`. Metryki obejmują również błędne
 metody na tych trasach (405), niepoprawny JSON, przekroczenie limitu body (413),
 błędy walidacji, awarie oraz przeciążenie (503 lub w TypeSafe 529). `/metrics`, `/health`,
 `/v1/models` i nieznane ścieżki nie są liczone.
