@@ -44,6 +44,8 @@ pub enum KernelSet {
     V1,
     /// Expert Compact with BF16 online attention in fused mode and FP32 accumulation.
     GemmaExpertCompactV1,
+    /// Opt-in Omni two-way BF16 reductions and short-text last-token readout.
+    GemmaOmniV1,
     /// Opt-in CUDA Llama BF16 thinking: BF16 RoPE table and q/k stores (C1/C2), an f32 interior residual with
     /// layer-end rounding (C3'), BF16 readout (C4), f32 SiLU through multiply (K3), and GEMM bias epilogues (K4-E).
     /// Not a parity mode: GEMM/FA2/norm/readout reductions, transcendentals and other backends remain deferred.
@@ -55,6 +57,7 @@ impl KernelSet {
     pub const SUPPORTED: &'static [KernelSet] = &[
         KernelSet::V1,
         KernelSet::GemmaExpertCompactV1,
+        KernelSet::GemmaOmniV1,
         KernelSet::Qwen35V1,
         KernelSet::Qwen35V2,
         KernelSet::Qwen35V3,
@@ -65,6 +68,7 @@ impl KernelSet {
     pub fn id(self) -> &'static str {
         match self {
             Self::V1 => "basal-kernels.1",
+            Self::GemmaOmniV1 => "basal-gemma-omni-last-token.1",
             Self::GemmaExpertCompactV1 => "basal-gemma-expert-compact.1",
             Self::LlamaThinkBf16V1 => "basal-llama-think-bf16-pointwise.1",
             Self::Qwen35V1 => "basal-qwen35-reference.1",
@@ -450,7 +454,12 @@ impl DispatchRule {
         }
     }
 
-    fn policy(&self, o: &PlanOptions, gpus: &InstanceGpus) -> Result<ExecutionPolicy, PlanError> {
+    fn policy(
+        &self,
+        o: &PlanOptions,
+        gpus: &InstanceGpus,
+        kernel_set: KernelSet,
+    ) -> Result<ExecutionPolicy, PlanError> {
         let overrides = DiagnosticOverrides::process();
         match self {
             Self::Qwen35V1 | Self::Qwen35V2 | Self::Qwen35V3 | Self::Qwen35V4 => {
@@ -508,6 +517,7 @@ impl DispatchRule {
                 {
                     match o.precision {
                         Precision::F16 => GemmaOps::FusedF16,
+                        Precision::Bf16 if kernel_set == KernelSet::GemmaOmniV1 => GemmaOps::OmniBf16,
                         Precision::Bf16 => GemmaOps::FusedBf16,
                         Precision::F32 => GemmaOps::Reference,
                     }
@@ -597,6 +607,8 @@ pub enum GemmaOps {
     FusedF16,
     /// Fused BF16 pointwise operations and short two-way text batches on CUDA.
     FusedBf16,
+    /// Omni Nano/Mini with FP32 warp reductions for RMSNorm and short text attention.
+    OmniBf16,
 }
 
 /// The policy of one Gemma stage, decided with that stage's GPU.
@@ -635,7 +647,7 @@ impl ExecutionPolicy {
             }),
             Self::Gemma { stages } => json!({"family": "gemma", "stages": stages.iter().map(|s| json!({
                 "attention_products": match s.attention_products { AttentionProducts::F32 => "f32", AttentionProducts::F16 => "f16" },
-                "ops": match s.ops { GemmaOps::Reference => "reference", GemmaOps::FusedF16 => "fused_f16", GemmaOps::FusedBf16 => "fused_bf16" },
+                "ops": match s.ops { GemmaOps::Reference => "reference", GemmaOps::FusedF16 => "fused_f16", GemmaOps::FusedBf16 => "fused_bf16", GemmaOps::OmniBf16 => KernelSet::GemmaOmniV1.id() },
             })).collect::<Vec<_>>()}),
         }
     }
@@ -882,7 +894,16 @@ impl ResolvedExecutionPlan {
         }
         let pinned = options.reproducibility == Reproducibility::Pinned;
         let gpus = InstanceGpus::query(devices)?;
-        let policy = rule.policy(&options, &gpus)?;
+        let policy = rule.policy(&options, &gpus, kernel_set)?;
+        if kernel_set == KernelSet::GemmaOmniV1
+            && (options.quantization != Quantization::None
+                || !matches!(arch, Architecture::Gemma4(cfg) if !cfg.text_only && !cfg.unified
+                    && cfg.moe.is_none() && matches!((cfg.hidden, cfg.layers.len()), (1536,35) | (2560,42)))
+                || !matches!(&policy, ExecutionPolicy::Gemma { stages }
+                    if matches!(stages.as_slice(), [GemmaStagePolicy { ops: GemmaOps::OmniBf16, .. }])))
+        {
+            return Err(PlanError::Option("omni_last_token requires two-way Omni Nano or Mini on one CUDA GPU with BF16, auto inference and fused kernels without pinned GEMM".into()));
+        }
         let fallback = match arch {
             _ if !tables_apply => GemmFallback::NotApplicable,
             Architecture::Llama(_) if pinned => GemmFallback::Refused,

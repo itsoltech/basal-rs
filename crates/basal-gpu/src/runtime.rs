@@ -138,8 +138,10 @@ impl RuntimeBackend {
                 };
                 anyhow::ensure!(cfg!(feature = "cuda"), "Gemma table offload requires CUDA");
                 anyhow::ensure!(
-                    !media && quantization == Quantization::None && plan.kernel_set() == crate::KernelSet::V1,
-                    "Gemma table offload requires text input, quantization none and the V1 kernel set"
+                    !media
+                        && quantization == Quantization::None
+                        && matches!(plan.kernel_set(), crate::KernelSet::V1 | crate::KernelSet::GemmaOmniV1),
+                    "Gemma table offload requires text input, quantization none and a compatible Gemma kernel set"
                 );
                 anyhow::ensure!(
                     !w8a16 || (precision == Precision::Bf16 && readout == Readout::F32),

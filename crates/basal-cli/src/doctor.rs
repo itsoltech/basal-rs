@@ -1020,7 +1020,7 @@ fn check_omni(
         r.info("models", format!("{model}: cannot resolve table_offload auto without CUDA device capacity"));
         return Ok(None);
     };
-    let precision = basal_gpu::model_precision(&m.dtype, &arch)?;
+    let precision = basal_gpu::model_precision(m.model_options.effective_dtype(&m.dtype), &arch)?;
     let (mode, bytes) = if tables {
         let mode = if opts.is_w8a16() { "W8A16 with host tables" } else { "dense with host tables" };
         (mode, crate::benchmark::gemma_table_bytes(cfg, opts.is_w8a16())?)
@@ -1151,7 +1151,7 @@ fn cuda_weight_bytes(
         );
     }
     // Gemma auto selects BF16 or FP16, both with the same storage size.
-    let precision = basal_gpu::model_precision(&m.dtype, &arch)?;
+    let precision = basal_gpu::model_precision(m.model_options.effective_dtype(&m.dtype), &arch)?;
     let bytes = crate::benchmark::gemma_decoder_bytes(cfg, gauge.as_ref(), host_layers, precision)?;
     r.info(
         "models",

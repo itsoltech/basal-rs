@@ -315,42 +315,55 @@ pub(crate) fn expert_attention(q: &Tensor, k: &Tensor, v: &Tensor, window: usize
     q.apply_op3_no_bwd(k, v, &ExpertAttention { window, two_way })?.flatten_from(2)
 }
 
-struct ExpertNorm(f32);
+enum Bf16Norm {
+    Expert(f32),
+    Omni(f32),
+}
 
-impl CustomOp2 for ExpertNorm {
+impl CustomOp2 for Bf16Norm {
     fn name(&self) -> &'static str {
-        "gemma-expert-norm"
+        match self {
+            Self::Expert(_) => "gemma-expert-norm",
+            Self::Omni(_) => "gemma-omni-norm",
+        }
     }
 
     fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
-        candle_core::bail!("Expert Compact normalization requires CUDA BF16")
+        candle_core::bail!("Gemma normalization requires CUDA BF16")
     }
 
     fn cuda_fwd(&self, x: &CudaStorage, xl: &Layout, w: &CudaStorage, wl: &Layout) -> Result<(CudaStorage, Shape)> {
         let width = wl.shape().dims1()?;
         let count = xl.shape().elem_count();
-        if !matches!(width, 256 | 512 | 2816)
-            || xl.shape().dims().last() != Some(&width)
+        let (name, threads, eps) = match *self {
+            Self::Expert(eps) if matches!(width, 256 | 512 | 2816) => {
+                ("gemma_compact_norm", if width == 2816 { 256 } else { 128 }, eps)
+            }
+            Self::Omni(eps) if matches!(width, 256 | 512 | 1536 | 2560) => {
+                let rows = (count / width).clamp(1, 16);
+                let threads = (512 >> rows.ilog2()).min(1 << (width / 4).ilog2());
+                ("omni_norm", threads, eps)
+            }
+            _ => candle_core::bail!("unsupported Gemma norm width"),
+        };
+        if xl.shape().dims().last() != Some(&width)
             || count == 0
             || count > u32::MAX as usize
             || !x.device.same_device(&w.device)
         {
-            candle_core::bail!("invalid Expert Compact norm layout");
+            candle_core::bail!("invalid Gemma BF16 norm layout");
         }
         let dev = x.device.clone();
         let x = view::<half::bf16>(x, xl)?;
         let w = view::<half::bf16>(w, wl)?;
         // SAFETY: the same-stream kernel initializes every element of this owned output.
         let mut output = unsafe { dev.alloc::<half::bf16>(count)? };
-        let kernel = cu::func(&dev, "gemma_compact_norm", "basal_fused", cu::ptx)?;
+        let kernel = cu::func(&dev, name, "basal_fused", cu::ptx)?;
         let mut args = kernel.builder();
         let width = width as u32;
-        args.arg(&x).arg(&w).arg(&mut output).arg(&width).arg(&self.0);
-        let cfg = LaunchConfig {
-            grid_dim: (count as u32 / width, 1, 1),
-            block_dim: (if width == 2816 { 256 } else { 128 }, 1, 1),
-            shared_mem_bytes: 0,
-        };
+        args.arg(&x).arg(&w).arg(&mut output).arg(&width).arg(&eps);
+        let cfg =
+            LaunchConfig { grid_dim: (count as u32 / width, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: one CTA per row, with the exact thread count for each validated width.
         // The views are contiguous BF16 on this device. The stream tracks the inputs
         // and output through enqueue. Each thread writes disjoint in-bounds features.
@@ -360,5 +373,48 @@ impl CustomOp2 for ExpertNorm {
 }
 
 pub(crate) fn expert_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
-    x.contiguous()?.apply_op2_no_bwd(weight, &ExpertNorm(eps))
+    x.contiguous()?.apply_op2_no_bwd(weight, &Bf16Norm::Expert(eps))
+}
+
+pub(crate) fn omni_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
+    x.contiguous()?.apply_op2_no_bwd(weight, &Bf16Norm::Omni(eps))
+}
+
+struct OmniSoftmax(bool);
+impl CustomOp1 for OmniSoftmax {
+    fn name(&self) -> &'static str {
+        "omni-softmax"
+    }
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("Omni softmax requires CUDA")
+    }
+    fn cuda_fwd(&self, s: &CudaStorage, l: &Layout) -> Result<(CudaStorage, Shape)> {
+        let (_, queries, keys) = l.shape().dims3()?;
+        let count = l.shape().elem_count();
+        if count == 0
+            || count > u32::MAX as usize
+            || (queries != keys && (self.0 || queries != 1))
+            || !(1..=256).contains(&keys)
+        {
+            candle_core::bail!("invalid Omni softmax layout");
+        }
+        let dev = s.device.clone();
+        let scores = view::<f32>(s, l)?;
+        // SAFETY: the same-stream kernel initializes all elements of this owned allocation.
+        let mut output = unsafe { dev.alloc::<f32>(count)? };
+        let kernel = cu::func(&dev, "omni_softmax", "basal_fused", cu::ptx)?;
+        let mut args = kernel.builder();
+        let n = keys as u32;
+        let causal = u32::from(self.0);
+        args.arg(&scores).arg(&mut output).arg(&n).arg(&causal);
+        let cfg = LaunchConfig { grid_dim: (count as u32 / n, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: one warp owns each contiguous FP32 row of at most 256 scores.
+        // Checked indexing covers every element once and the stream tracks both buffers.
+        unsafe { args.launch(cfg) }.w()?;
+        Ok((CudaStorage::wrap_cuda_slice(output, dev), l.shape().clone()))
+    }
+}
+
+pub(crate) fn omni_softmax(scores: &Tensor, causal: bool) -> Result<Tensor> {
+    scores.apply_op1_no_bwd(&OmniSoftmax(causal))
 }

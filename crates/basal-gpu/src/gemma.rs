@@ -16,6 +16,7 @@ use basal_core::Backend;
 use candle_core::{DType, Device, Tensor, D};
 use serde_json::{json, Value};
 
+use crate::plan::GemmaOps;
 use crate::{GateOwners, Lineage, OnStage, Precision, Readout, StageGates};
 
 #[cfg(feature = "cuda")]
@@ -102,7 +103,7 @@ pub struct GemmaBackend {
     transfers: Option<Arc<crate::TransferStats>>,
     precision: Precision,
     attention_dtype: DType,
-    optimized: bool,
+    ops: GemmaOps,
     readout: Readout,
     gate: Option<(Arc<Gate>, WorkClass)>,
     /// Stop token of background work (the controller's; following stages are driven by it).
@@ -130,6 +131,8 @@ struct Prompt<'a> {
 }
 
 struct AttentionMask<'a> {
+    /// Only the last live token queries the entire short, right-padded sequence.
+    last_only: bool,
     two_way: bool,
     positions: Option<&'a [u32]>,
     padding: Option<&'a Tensor>,
@@ -533,7 +536,7 @@ impl GemmaBackend {
             packed_experts: experts.is_some(),
             precision,
             attention_dtype: DType::F32,
-            optimized: false,
+            ops: GemmaOps::Reference,
             readout,
             gate: None,
             stop: None,
@@ -663,7 +666,13 @@ impl GemmaBackend {
             return Err(crate::InferenceConfigError::CacheInitialized);
         }
         crate::inference::check_plan(plan)?;
-        let expected = if self.packed_experts { crate::KernelSet::GemmaExpertCompactV1 } else { crate::KernelSet::V1 };
+        let expected = if self.packed_experts {
+            crate::KernelSet::GemmaExpertCompactV1
+        } else if plan.kernel_set() == crate::KernelSet::GemmaOmniV1 && self.table_offload() && self.two_way.is_some() {
+            crate::KernelSet::GemmaOmniV1
+        } else {
+            crate::KernelSet::V1
+        };
         if plan.kernel_set() != expected {
             return Err(crate::InferenceConfigError::PlanMismatch("Gemma kernel set"));
         }
@@ -688,21 +697,32 @@ impl GemmaBackend {
             crate::plan::AttentionProducts::F16 => DType::F16,
             crate::plan::AttentionProducts::F32 => DType::F32,
         };
-        self.optimized = policy.ops != crate::plan::GemmaOps::Reference;
+        self.ops = policy.ops;
+    }
+
+    fn optimized(&self) -> bool {
+        self.ops != GemmaOps::Reference
     }
 
     fn expert_fused(&self) -> bool {
-        self.packed_experts && self.optimized
+        self.packed_experts && self.optimized()
     }
 
     fn decoder_norm(&self, x: &Tensor, weight: Option<&Tensor>, eps: f64) -> Result<Tensor> {
-        if self.optimized && matches!(x.dtype(), DType::F16 | DType::BF16) {
+        if self.optimized() && matches!(x.dtype(), DType::F16 | DType::BF16) {
             let unit = if weight.is_none() {
                 Some(self.weights.get().unit_norm.narrow(0, 0, x.dim(D::Minus1)?)?)
             } else {
                 None
             };
             if let Some(w) = weight.or(unit.as_ref()).filter(|w| w.dtype() == x.dtype()) {
+                #[cfg(feature = "cuda")]
+                if self.ops == GemmaOps::OmniBf16
+                    && x.dtype() == DType::BF16
+                    && matches!(w.elem_count(), 256 | 512 | 1536 | 2560)
+                {
+                    return Ok(crate::gemma_ops::omni_norm(x, w, eps as f32)?);
+                }
                 #[cfg(feature = "cuda")]
                 if self.packed_experts && matches!(w.elem_count(), 256 | 512 | 2816) {
                     return Ok(crate::gemma_ops::expert_norm(x, w, eps as f32)?);
@@ -721,7 +741,7 @@ impl GemmaBackend {
     fn layer_scale(&self, x: &Tensor, scale: &Tensor) -> Result<Tensor> {
         let scale = scale.to_dtype(x.dtype())?;
         #[cfg(feature = "cuda")]
-        if self.optimized {
+        if self.optimized() {
             return Ok(crate::gemma_ops::scale(x, &scale)?);
         }
         Ok(x.broadcast_mul(&scale)?)
@@ -834,7 +854,7 @@ impl GemmaBackend {
 
     fn gelu_mul(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
-        if self.optimized {
+        if self.optimized() {
             return Ok(crate::gemma_ops::gelu_mul(gate, up, self.two_way.is_some())?);
         }
         Ok((self.gelu(gate)? * up)?)
@@ -854,7 +874,7 @@ impl GemmaBackend {
                     .reshape((batch, n, out))?);
             }
         }
-        if self.optimized && self.two_way.is_some() {
+        if self.optimized() && self.two_way.is_some() {
             return linear(x, w);
         }
         let rows: Vec<Tensor> =
@@ -994,7 +1014,7 @@ impl GemmaBackend {
         let cos = r.cos.narrow(1, start, n)?;
         let sin = r.sin.narrow(1, start, n)?;
         #[cfg(feature = "cuda")]
-        if self.optimized && matches!(x.dtype(), DType::F16 | DType::BF16) {
+        if self.optimized() && matches!(x.dtype(), DType::F16 | DType::BF16) {
             return Ok(crate::gemma_ops::rope(&x, &cos, &sin)?);
         }
         let half = r.head_dim / 2;
@@ -1041,15 +1061,37 @@ impl GemmaBackend {
         mask: &AttentionMask<'_>,
         start: usize,
     ) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        let short = self.ops == GemmaOps::OmniBf16
+            && mask.two_way
+            && !mask.has_image_groups
+            && mask.positions.is_none()
+            && offset == 0
+            && start == 0
+            && kv.start == 0
+            && (mask.last_only || scores.dim(1)? == scores.dim(2)?)
+            && scores.dim(2)? <= self.cfg.sliding_window.min(256);
         // Only global attention sees future text. Right padding is already
         // invisible to all live queries in causal sliding-window layers.
-        if mask.two_way && !c.sliding {
-            if let Some(padding) = mask.padding {
+        if mask.two_way && (!c.sliding || mask.last_only) {
+            let masked;
+            let scores = if let Some(padding) = mask.padding {
                 let (_, queries, keys) = scores.dims3()?;
                 let rows = scores.reshape(((), c.heads, queries, keys))?.broadcast_add(padding)?;
-                return Ok(candle_nn::ops::softmax_last_dim(&rows.reshape(scores.shape())?)?);
+                masked = rows.reshape(scores.shape())?;
+                &masked
+            } else {
+                scores
+            };
+            #[cfg(feature = "cuda")]
+            if short {
+                return Ok(crate::gemma_ops::omni_softmax(scores, false)?);
             }
             return Ok(candle_nn::ops::softmax_last_dim(scores)?);
+        }
+        #[cfg(feature = "cuda")]
+        if short {
+            return Ok(crate::gemma_ops::omni_softmax(scores, true)?);
         }
         #[cfg(feature = "cuda")]
         if mask.positions.is_none() && !(self.cfg.unified && self.two_way.is_some() && mask.has_image_groups) {
@@ -1138,7 +1180,7 @@ impl GemmaBackend {
         map: &Tensor,
     ) -> Result<(Tensor, Tensor, Tensor)> {
         #[cfg(feature = "cuda")]
-        if self.optimized {
+        if self.optimized() {
             return Ok((
                 crate::gemma_ops::attention_pack(&kv.k, c.heads, true)?,
                 crate::gemma_ops::attention_pack(&kv.v, c.heads, false)?,
@@ -1181,7 +1223,7 @@ impl GemmaBackend {
     ) -> Result<Tensor> {
         let attention_dtype = self.attention_dtype;
         let (batch, n, _, _) = q.dims4()?;
-        if batch > 1 && !self.optimized && !mask.two_way {
+        if batch > 1 && !self.optimized() && !mask.two_way {
             let mut parts = Vec::with_capacity(batch);
             for i in 0..batch {
                 let kv = Kv { k: kv.k.narrow(0, i, 1)?, v: kv.v.narrow(0, i, 1)?, start: kv.start };
@@ -1355,7 +1397,7 @@ impl GemmaBackend {
                 #[cfg(not(feature = "cuda"))]
                 anyhow::bail!("Gemma layer split needs CUDA");
             }
-            x = stage.layers(x, offset, cache[index].get_mut(), prompt, ple.as_ref(), cache_next, gates)?;
+            x = stage.layers(x, offset, cache[index].get_mut(), prompt, ple.as_ref(), cache_next, gates, readouts)?;
             if self.cfg.text_only {
                 // VarLoop owns the final normalization because Compact also reads out pass one.
                 return Ok(x);
@@ -1366,6 +1408,9 @@ impl GemmaBackend {
             }
         }
         let last = self.following.last().unwrap_or(self);
+        if n > 1 && x.dim(1)? == 1 {
+            return last.decoder_norm(&x.squeeze(1)?, last.weights.get().norm.as_ref(), self.cfg.rms_eps);
+        }
         let states: Vec<Tensor> = readouts
             .iter()
             .enumerate()
@@ -1387,6 +1432,7 @@ impl GemmaBackend {
         ple: Option<&Tensor>,
         cache_next: bool,
         gates: &mut StageGates<'_>,
+        readouts: &[usize],
     ) -> Result<Tensor> {
         let media = prompt.media;
         #[cfg(feature = "cuda")]
@@ -1406,6 +1452,7 @@ impl GemmaBackend {
             self.weights.get().empty_mask_group.clone()
         };
         let mask = AttentionMask {
+            last_only: false,
             two_way: prompt.two_way,
             padding: prompt.padding,
             positions: None,
@@ -1416,6 +1463,19 @@ impl GemmaBackend {
             has_image_groups: image_groups.is_some(),
         };
         let mut rotations = Vec::new();
+        // After the last KV producer, shared layers cannot change other tokens' keys or values.
+        // On a whole short text row, the final query sees every non-padding key even in sliding layers.
+        let (_, tokens, _) = x.dims3()?;
+        let collapse = self.ops == GemmaOps::OmniBf16
+            && prompt.two_way
+            && media.is_none()
+            && tokens > 1
+            && tokens <= self.cfg.sliding_window.min(256)
+            && self.range.len() == self.cfg.layers.len();
+        let last_kv = if collapse { self.cfg.layers.iter().rposition(|c| !c.shared_kv) } else { None };
+        let mut short_ple = None;
+        let mut positions_ro = Vec::new();
+
         // A model without cross-layer KV sharing needs no completed layer's KV in this
         // forward. Only an actual continuation chunk needs the cache after step returns.
         let discard_kv = self.discard_unused_kv();
@@ -1430,7 +1490,12 @@ impl GemmaBackend {
             let (batch, n, _) = x.dims3()?;
             let adapters = feedback.map(|f| f.adapters());
             let positions = feedback.and_then(|f| f.positions());
-            let rotary = self.rotary(n, c, offset, positions, &mut rotations)?;
+            let reduced = !positions_ro.is_empty();
+            let rotary = if reduced {
+                self.rotary(batch, c, 0, Some(&positions_ro), &mut rotations)?
+            } else {
+                self.rotary(n, c, offset, positions, &mut rotations)?
+            };
             // VarLoop's final coda layer feeds only the decision at the last unpadded token.
             // Keep K/V over the full prompt, including in the causal fallback.
             let readout = self.chunk_long && i + 1 == self.cfg.layers.len();
@@ -1452,8 +1517,14 @@ impl GemmaBackend {
             }
             .reshape((batch, n - first, c.heads, c.head_dim))?;
             drop(q);
-            let query = self
-                .compact_blocks(query, 1024, |part, start| self.rotate(part, Some(&l.q_norm), rotary, first + start))?;
+            let query = if reduced {
+                self.rotate(&query.reshape((1, batch, c.heads, c.head_dim))?, Some(&l.q_norm), rotary, 0)?
+                    .reshape(query.shape())?
+            } else {
+                self.compact_blocks(query, 1024, |part, start| {
+                    self.rotate(part, Some(&l.q_norm), rotary, first + start)
+                })?
+            };
             let kv = if c.shared_kv {
                 active[c.kv_source].as_ref().context("Gemma KV producer not run")?.clone()
             } else {
@@ -1487,7 +1558,7 @@ impl GemmaBackend {
                 Some(f) => f.update_kv(kv)?,
                 None => kv,
             };
-            let mask = AttentionMask { positions, ..mask };
+            let mask = AttentionMask { positions, last_only: reduced, ..mask };
             if readout && n > 1 {
                 // A narrow view alone would keep the whole residual live through attention.
                 x = x.narrow(1, first, 1)?.force_contiguous()?;
@@ -1511,11 +1582,27 @@ impl GemmaBackend {
             } else {
                 drop(kv);
             }
+            let attended = if Some(i) == last_kv {
+                let indices = readouts.iter().enumerate().map(|(r, &p)| (r * tokens + p) as u32).collect::<Vec<_>>();
+                let indices = Tensor::from_vec(indices, batch, &self.dev)?;
+                let select = |t: &Tensor| -> Result<Tensor> {
+                    let mut shape = t.dims().to_vec();
+                    shape[1] = 1;
+                    Ok(t.flatten(0, 1)?.index_select(&indices, 0)?.reshape(shape)?)
+                };
+                x = select(&x)?;
+                short_ple = ple.map(select).transpose()?;
+                positions_ro.extend(readouts.iter().map(|&p| p as u32));
+                rotations.clear();
+                select(&attended)?
+            } else {
+                attended
+            };
             let attn = self.project(&attended, &l.o, adapters.map(|a| &a.o), None)?;
             drop(attended);
             x = (x + self.decoder_norm(&attn, Some(&l.post_attn_norm), self.cfg.rms_eps)?)?;
             drop(attn);
-            x = self.finish_layer(x, i, feedback, ple)?;
+            x = self.finish_layer(x, i, feedback, short_ple.as_ref().or(ple))?;
             gates.checkpoint()?;
             Ok(x)
         };
@@ -1596,7 +1683,7 @@ impl GemmaBackend {
 
     fn discard_unused_kv(&self) -> bool {
         self.cfg.text_only
-            || ((self.optimized || self.two_way.is_some()) && self.cfg.layers.iter().all(|c| !c.shared_kv))
+            || ((self.optimized() || self.two_way.is_some()) && self.cfg.layers.iter().all(|c| !c.shared_kv))
     }
 
     /// Two-way rows have already been validated as complete prompts. Only causal rows need reconstruction.
@@ -1616,6 +1703,14 @@ impl GemmaBackend {
         Ok(Cow::Owned(ids))
     }
 
+    fn two_way_alignment(&self) -> usize {
+        if self.ops == GemmaOps::OmniBf16 {
+            64
+        } else {
+            1
+        }
+    }
+
     fn read_batch(
         &self,
         prompts: &[(&[u32], &[u32])],
@@ -1624,14 +1719,15 @@ impl GemmaBackend {
     ) -> Result<Vec<Vec<f32>>> {
         ensure!(!prompts.is_empty() && prompts.len() <= 32, "Gemma batch size");
         let alignment = if two_way {
-            1
-        } else if self.optimized {
+            self.two_way_alignment()
+        } else if self.optimized() {
             8
         } else {
             32
         };
-        let n = prompts.iter().map(|(ids, _)| ids.len()).max().context("empty Gemma batch")?.div_ceil(alignment)
-            * alignment;
+        let longest = prompts.iter().map(|(ids, _)| ids.len()).max().context("empty Gemma batch")?;
+        let padded = longest.div_ceil(alignment) * alignment;
+        let n = if two_way && padded > self.cfg.max_positions { longest } else { padded };
         ensure!(
             n > 0
                 && n <= 512
@@ -1683,7 +1779,7 @@ impl GemmaBackend {
         let mut jobs = Vec::new();
         let mut singles = std::collections::BTreeMap::<usize, Vec<(usize, usize)>>::new();
         // The two-way padding mask belongs to the first device and cannot follow a layer split.
-        let batch_two_way = self.optimized && self.following.is_empty();
+        let batch_two_way = self.optimized() && self.following.is_empty();
         for (row_index, (row, codes)) in rows.iter().zip(letters).enumerate() {
             ensure!(
                 row.ids.len() == row.node.len() && row.ids.len() == row.pos.len() && row.last.len() == codes.len(),
@@ -1909,7 +2005,7 @@ impl GemmaBackend {
             let limit = Self::LONG_PROMPT as u64;
             return t.peak(self.attention_work(1, n.min(limit), limit, c));
         }
-        if cfg!(feature = "cuda") && self.dev.is_cuda() && self.optimized {
+        if cfg!(feature = "cuda") && self.dev.is_cuda() && self.optimized() {
             // attention_pack: K and V with GQA heads repeated, Q, all f32; contiguous copies of the inputs
             t.add_n(2, crate::prod(&[b, heads, keys, hd, 4]));
             t.add(crate::prod(&[b, heads, n, hd, 4]));
@@ -2100,13 +2196,13 @@ impl Backend for GemmaBackend {
     fn describe(&self) -> Value {
         let mut description = json!({"backend":"cuda", "device": self.device, "architecture":if self.cfg.unified {"gemma4_unified"} else {"gemma4"},
             "precision":format!("{:?}",self.precision), "attention_products":format!("{:?}",self.attention_dtype),
-            "fused_weighted_norm":self.optimized, "fused_rope":self.optimized,
-            "fused_value_norm":self.optimized, "fused_gelu_mul":self.optimized,
-            "fused_layer_scale":self.optimized, "text_padding_multiple":if self.optimized {8} else {32},
+            "fused_weighted_norm":self.optimized(), "fused_rope":self.optimized(),
+            "fused_value_norm":self.optimized(), "fused_gelu_mul":self.optimized(),
+            "fused_layer_scale":self.optimized(), "text_padding_multiple":if self.optimized() {8} else {32},
             "chunk_kv_retention":if self.discard_unused_kv() {"continuation chunks only"} else {"original"},
             "attention_accumulation":"F32", "softmax":"F32 with positional masks on CUDA", "query_tile_max":QUERY_TILE,
             "score_workspace_mib":128, "long_attention":"unique GQA K/V", "prefill_chunk":2048,
-            "short_attention_batch":if self.optimized {32} else {1}, "text_bucket_tokens":32,
+            "short_attention_batch":if self.optimized() {32} else {1}, "text_bucket_tokens":32,
             "text_batch_max":32, "text_batch_tokens_max":8192,
             "gemm":"covered invariant table shapes share a GEMM; otherwise fixed per-prompt GEMMs",
             "readout":"FP32 code rows, final logit softcap", "state_cache":false,
@@ -2114,11 +2210,11 @@ impl Backend for GemmaBackend {
         if let Some(limits) = self.two_way {
             description["two_way"] = json!({"max_prompt":limits.max_prompt,"max_record":limits.max_record,
                 "global_attention":"whole prompt excluding padding", "sliding_attention":"causal text",
-                "padding_multiple":1, "batch":if self.optimized && !self.cfg.text_only {
+                "padding_multiple":self.two_way_alignment(), "batch":if self.optimized() && !self.cfg.text_only {
                     Some(json!({"bucket_tokens":64,"max_tokens":2048,"max_prompt":512,"max_rows":32}))
                 } else {None}});
         }
-        if self.optimized && self.two_way.is_some() && !self.cfg.text_only {
+        if self.optimized() && self.two_way.is_some() && !self.cfg.text_only {
             description["gemm"] = json!("invariant table when covered, otherwise batched cuBLAS");
         }
         #[cfg(feature = "cuda")]
@@ -2158,6 +2254,9 @@ impl Backend for GemmaBackend {
             description["chunk_kv_retention"] = Value::Null;
             description["encoder_weights"] = Value::Null;
             description["encoder_compute"] = Value::Null;
+        }
+        if self.ops == GemmaOps::OmniBf16 {
+            description["attention_kernel"] = json!(crate::KernelSet::GemmaOmniV1.id());
         }
         if self.expert_fused() {
             description["attention_kernel"] = json!(basal_core::calibration::EXPERT_ATTENTION_KERNEL);
@@ -2210,7 +2309,7 @@ impl Backend for GemmaBackend {
             weights: self.weights.clone(),
             precision: self.precision,
             attention_dtype: self.attention_dtype,
-            optimized: self.optimized,
+            ops: self.ops,
             readout: self.readout,
             gate: None,
             stop: None,
@@ -2343,7 +2442,7 @@ impl Backend for GemmaBackend {
                 if self.cfg.unified { "unified" } else { "towers" },
                 self.precision,
                 self.attention_dtype,
-                self.optimized,
+                self.optimized(),
                 count,
                 shape.longest_prompt,
                 shape.short_prompts,

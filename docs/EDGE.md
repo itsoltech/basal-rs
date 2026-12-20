@@ -190,6 +190,38 @@ models:
     table_offload: "on"
 ```
 
+### Opcjonalny profil dla krótkich tekstów
+
+Dla Nano BF16 i Mini (również W8A16) możesz włączyć profil
+`omni-last-token.v1`. Zmienia sposób liczenia, więc przed wdrożeniem
+porównaj odpowiedzi i kwalifikację do automatyzacji na własnych danych.
+
+```sh
+basal serve --model omni-2.0-nano --table-offload on --omni-last-token
+basal serve --model omni-2.0-mini --mode int8 --table-offload on --omni-last-token
+```
+
+W YAML dodaj `omni_last_token: true` obok `table_offload: "on"`.
+Profil wymaga pojedynczej karty CUDA, tekstu, `inference_mode: auto`,
+scalonych kerneli i niezablokowanego doboru GEMM. W tym profilu
+`dtype: auto` wybiera BF16 również dla Nano. Bez tej opcji Nano na CUDA
+zachowuje domyślne FP16. Do porównania profili przy tej samej precyzji
+podaj w obu uruchomieniach `--dtype bf16`.
+
+Tak jak [Basal 3.0.7 Remka Kinasa](https://github.com/rkinas/basal/blob/f871378959c4dbe8c72fdc4af035fcb4ed73fafc/basal/gemma4_graph.py#L970-L990),
+po wyliczeniu pełnych kluczy i wartości silnik może ograniczyć dalszą
+pracę do pozycji odczytu. W basal-rs robimy to po operacji uwagi
+ostatniej warstwy wytwarzającej KV, dla dwukierunkowych partii
+do 256 tokenów na wiersz, mieszczących się w oknie przesuwnym.
+Każdy wiersz zachowuje pozycję ostatniego rzeczywistego tokenu.
+
+Profil zmienia też wyrównanie krótkich partii dwukierunkowych do
+wielokrotności 64 tokenów i kolejność sumowania FP32 w softmaksie
+oraz RMSNorm. Zmiana RMSNorm obejmuje również dłuższe prompty.
+Profil ma osobną sygnaturę planu. Dopasuj ponownie reguły decyzyjne.
+Aby wrócić do poprzedniego profilu, pomiń opcję lub ustaw w YAML
+`omni_last_token: false`.
+
 ## Kalibracja
 
 W Edge dla domyślnego układu serwer wybiera pierwszy dostępny plik z listy.

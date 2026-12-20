@@ -46,6 +46,10 @@ pub(crate) struct ModelOptions {
     #[arg(long, value_parser = ["off", "on", "auto"])]
     #[serde(default)]
     pub table_offload: Option<String>,
+    /// Opt into the Omni BF16 short-text profile (changes numerics, requires --table-offload on)
+    #[arg(long)]
+    #[serde(default)]
+    pub omni_last_token: bool,
     /// Two-way Gemma on one CUDA GPU: keep the first N layers' MLP or expert weights and
     /// the per-layer token embedding (if present) in host RAM. Transfers on each forward.
     #[arg(long)]
@@ -122,6 +126,15 @@ impl ModelOptions {
         self.mode.as_deref() == Some("int8")
     }
 
+    /// The optional profile uses BF16 reductions even on GPUs where Nano defaults to FP16.
+    pub(crate) fn effective_dtype<'a>(&self, dtype: &'a str) -> &'a str {
+        if self.omni_last_token && dtype == "auto" {
+            "bf16"
+        } else {
+            dtype
+        }
+    }
+
     pub(crate) fn wants_tables(&self) -> bool {
         matches!(self.table_offload.as_deref(), Some("on" | "auto"))
     }
@@ -171,6 +184,7 @@ impl ModelOptions {
         self.mode.is_some()
             || self.has_edge_options()
             || self.table_offload.is_some()
+            || self.omni_last_token
             || self.gemma_host_layers.is_some()
             || self.exits_enabled()
             || self.think.is_some()
@@ -198,6 +212,7 @@ impl ModelOptions {
         self.edge_threads = cli.edge_threads.or(self.edge_threads);
         self.edge_gpu_mb = cli.edge_gpu_mb.or(self.edge_gpu_mb);
         self.edge_batch_tokens = cli.edge_batch_tokens.or(self.edge_batch_tokens);
+        self.omni_last_token |= cli.omni_last_token;
         if cli.table_offload.is_some() {
             self.table_offload.clone_from(&cli.table_offload);
         }
@@ -281,6 +296,10 @@ impl ModelOptions {
         } else {
             ensure!(!self.has_edge_options(), "--gguf and --edge-* options require --mode edge");
         }
+        ensure!(
+            !self.omni_last_token || self.table_offload.as_deref() == Some("on"),
+            "omni_last_token requires --table-offload on"
+        );
         ensure!(!self.is_w8a16() || self.wants_tables(), "--mode int8 requires --table-offload on or auto");
         let thinking = self.thinking_enabled()?;
         if self.is_edge() || self.wants_tables() {

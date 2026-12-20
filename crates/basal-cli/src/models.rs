@@ -703,6 +703,18 @@ pub(crate) fn fused_compact(name: &str) -> Option<ModelId> {
     by_name(name).map(|m| m.id).filter(|id| matches!(id, ModelId::Cortex10MaxCompact | ModelId::Cortex10ExpertCompact))
 }
 
+static OMNI_LAST_TOKEN: Profile =
+    Profile { id: "omni-last-token.v1", kernel_set: KernelSet::GemmaOmniV1, ..GEMMA_TWO_WAY };
+
+/// Select explicitly before resolving GEMM tables or freezing the execution plan.
+pub(crate) fn execution_profile(manifest: &ModelManifest, omni_last_token: bool) -> &'static Profile {
+    if omni_last_token {
+        &OMNI_LAST_TOKEN
+    } else {
+        profile_for(manifest)
+    }
+}
+
 /// The profile of a loaded model: the catalog's for its `basal.json` name, else the generic one of its
 /// architecture.
 pub fn profile_for(manifest: &ModelManifest) -> &'static Profile {

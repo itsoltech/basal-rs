@@ -255,6 +255,15 @@ impl ModelConfig {
         if options.wants_tables() {
             ensure!(self.inference_mode != "balanced", "Gemma table offload does not support balanced inference");
         }
+        if options.omni_last_token {
+            ensure!(
+                matches!(self.dtype.as_str(), "auto" | "bf16")
+                    && self.inference_mode == "auto"
+                    && crate::gemm_artifact::TableRequest::parse(&self.gemm_table)?.reproducibility()
+                        == basal_gpu::Reproducibility::Adaptive,
+                "omni_last_token requires auto inference, BF16 and unpinned GEMM"
+            );
+        }
         if options.is_w8a16() {
             ensure!(matches!(self.dtype.as_str(), "auto" | "bf16"), "W8A16 requires BF16 activations");
         }

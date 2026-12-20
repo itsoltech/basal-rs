@@ -232,7 +232,9 @@ GPU, na których obowiązują zmierzone polityki, uporządkowaną listę tabel G
 wbudowanych w build (nazwa pliku i SHA-256 znormalizowanej treści) oraz
 politykę harmonogramu `serve`. Zmiana zmierzonej polityki to nowa wersja
 profilu, a nowa arytmetyka to nowy wariant `KernelSet`; istniejące profile nie
-przechodzą na nie automatycznie.
+przechodzą na nie automatycznie. Przykładowo [profil `omni-last-token.v1`](EDGE.md#opcjonalny-profil-dla-krótkich-tekstów)
+wymaga jawnego włączenia. Używa `KernelSet::GemmaOmniV1`, ustala
+`auto` na BF16 i zachowuje dotychczasową politykę kolejkowania Omni.
 
 Plan powstaje w dwóch fazach. Najpierw CLI wybiera profil, ustala precyzję
 `dtype: auto` regułą profilu i pozyskuje oraz sprawdza tabelę GEMM (I/O,

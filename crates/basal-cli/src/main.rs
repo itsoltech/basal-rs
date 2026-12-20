@@ -963,7 +963,7 @@ fn planned_engine_from_manifest(
     // Validate architecture-specific quantization and split constraints before any weight is read.
     config::check_architecture(&manifest, quantization, g.layer_split.is_some())?;
     let readout = g.readout()?;
-    let profile = models::profile_for(&manifest);
+    let profile = models::execution_profile(&manifest, g.model_options.omni_last_token);
     let kernels = Kernels::parse(&g.kernels)?;
     // Before precision/device/GEMM work below, heads are validated from the exact published model.
     if g.model_options.exits_enabled() {
@@ -980,7 +980,7 @@ fn planned_engine_from_manifest(
     if let Some(artifacts) = &exits {
         GpuBackend::early_exit_resident_bytes(artifacts, &manifest.config)?;
     }
-    let precision = config::model_precision(&g.dtype, &manifest, g.devices()[0])?;
+    let precision = config::model_precision(g.model_options.effective_dtype(&g.dtype), &manifest, g.devices()[0])?;
     if let Some(split) = &g.layer_split {
         // the stages must cover the model's layers exactly: checked before any weight is read
         config::check_split_coverage(&manifest.name, split, manifest.config.num_layers())?;
@@ -1694,8 +1694,8 @@ fn run() -> Result<()> {
                     continue;
                 }
                 let device = placement.first_device();
-                let precision = config::model_precision(&mc.dtype, manifest, device)?;
-                let profile = models::profile_for(manifest);
+                let precision = config::model_precision(mc.model_options.effective_dtype(&mc.dtype), manifest, device)?;
+                let profile = models::execution_profile(manifest, mc.model_options.omni_last_token);
                 let table = gemm_artifact::resolve(
                     &gemm_artifact::TableRequest::parse(&mc.gemm_table)?,
                     manifest,
