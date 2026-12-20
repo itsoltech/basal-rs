@@ -135,3 +135,90 @@ extern "C" __global__ void gemma_w8a16_readout(const unsigned *x, const unsigned
         out[row * (n / 2) + blockIdx.x * 4 + pair] = u1_pair(acc.x, acc.y);
     }
 }
+
+// One 128-thread block (four warps) shares a 64 x 128 activation tile. Swizzle 16-byte segments
+// within each row as in the attention kernel. ldsm4 moves raw BF16 bits.
+__device__ __forceinline__ void w8a16_copy(__half *dst, const __nv_bfloat16 *x, unsigned row,
+                                           unsigned m, unsigned k, unsigned group) {
+    static_assert(ATT_HD == 128, "tc_at must use a stride of 128 for W8A16");
+    const unsigned r = threadIdx.x / 16, col = (threadIdx.x % 16) * 8;
+    // The swizzle repeats every eight rows for both cp.async and ldsm4.
+    dst += tc_at<true>(r, col);
+#pragma unroll
+    for (unsigned i = 0; i < 64; i += 8) {
+        const unsigned src_row = row + r + i;
+        const unsigned at = min(src_row, m - 1) * k + group * 128 + col;
+        cp_async16(dst + i * 128, x + at, src_row < m ? 16 : 0);
+    }
+    cp_async_commit();
+}
+
+// Each warp covers 64 x 16, reusing each decoded B fragment for four MMAs.
+extern "C" __global__ void gemma_w8a16_large(const __nv_bfloat16 *x, const unsigned *codes, const float2 *scales,
+                                             unsigned *out, unsigned m, unsigned n, unsigned k) {
+    __shared__ __align__(16) __half a[2][64 * 128];
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32, pair = lane % 4;
+    const unsigned row = (blockIdx.z * gridDim.y + blockIdx.y) * 64;
+    const unsigned col = blockIdx.x * 64 + warp * 16;
+    const unsigned groups = k / 128, first_j = (warp % 2) * 2;
+    float acc[4][2][4] = {};
+    w8a16_copy(a[0], x, row, m, k, 0);
+    for (unsigned group = 0; group < groups; ++group) {
+        const unsigned slot = group % 2, tile = (col / 32) * groups + group;
+        // Fetch the warp's half of a 32-column weight tile while A is in flight.
+        const unsigned *w = codes + tile * 1024 + first_j * 32 + lane;
+        float2 scale[2];
+        unsigned words[8][2];
+#pragma unroll
+        for (unsigned j = 0; j < 2; ++j) {
+            scale[j] = scales[tile * 16 + (first_j + j) * 4 + pair];
+#pragma unroll
+            for (unsigned step = 0; step < 8; ++step)
+                words[step][j] = w[step * 128 + j * 32];
+        }
+        cp_async_wait<0>();
+        // All copies into this slot and all reads of the previous slot
+        // must finish before the block reads one and refills the other.
+        __syncthreads();
+        if (group + 1 < groups) w8a16_copy(a[slot ^ 1], x, row, m, k, group + 1);
+        float dot[4][2][4] = {};
+#pragma unroll
+        for (unsigned step = 0; step < 8; ++step) {
+            uint2 b[2];
+#pragma unroll
+            for (unsigned j = 0; j < 2; ++j) {
+                const unsigned word = words[step][j];
+                b[j] = make_uint2(w8a16_pair(word), w8a16_pair(word >> 8));
+            }
+            const __half *src = a[slot] + tc_at<true>(lane % 16, step * 16 + lane / 16 * 8);
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                unsigned frag[4];
+                ldsm4(frag, src + i * 16 * 128);
+                const uint4 v = make_uint4(frag[0], frag[1], frag[2], frag[3]);
+                u1_mma(dot[i][0], v, b[0]);
+                u1_mma(dot[i][1], v, b[1]);
+            }
+        }
+#pragma unroll
+        for (unsigned j = 0; j < 2; ++j) {
+#pragma unroll
+            for (unsigned e = 0; e < 4; ++e) {
+                const float s = e % 2 ? scale[j].y : scale[j].x;
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i)
+                    acc[i][j][e] = fmaf(dot[i][j][e], s, acc[i][j][e]);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+        const unsigned r = row + i * 8 + lane / 4;
+        if (r >= m) continue;
+#pragma unroll
+        for (unsigned j = 0; j < 2; ++j) {
+            const float *v = acc[i / 2][j] + (i % 2) * 2;
+            out[(r * n + col + j * 8) / 2 + pair] = u1_pair(v[0], v[1]);
+        }
+    }
+}
