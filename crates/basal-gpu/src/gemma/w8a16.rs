@@ -15,7 +15,7 @@ const BLOCK: usize = 128;
 const TILE: u32 = 64;
 
 pub(super) struct Weight {
-    codes: CudaSlice<i8>,
+    codes: CudaSlice<u32>, // Four signed bytes per MMA lane, in B fragment order.
     scales: CudaSlice<f32>,
     n: usize,
     k: usize,
@@ -46,18 +46,20 @@ impl Weight {
         );
         let count = elements(n, k)?;
         let groups = count / BLOCK;
+        let groups_per_row = (k / BLOCK) as u32;
         let dev = weight.device().as_cuda_device()?;
         let (storage, layout) = weight.storage_and_layout();
         let src = input(dev, &storage, layout, count)?;
         let kernel = cu::func(dev, "gemma_w8a16_quantize", "basal_fused", cu::ptx)?;
         // SAFETY: the checked shape sizes both owned allocations. The same-stream
         // kernel initializes all codes and scales before either can be consumed.
-        let (mut codes, mut scales) = unsafe { (dev.alloc::<i8>(count)?, dev.alloc::<f32>(groups)?) };
+        let (mut codes, mut scales) = unsafe { (dev.alloc::<u32>(count / 4)?, dev.alloc::<f32>(groups)?) };
         let mut args = kernel.builder();
-        args.arg(&src).arg(&mut codes).arg(&mut scales);
+        args.arg(&src).arg(&mut codes).arg(&mut scales).arg(&groups_per_row);
         let config = LaunchConfig { grid_dim: (groups as u32, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: one warp per full group of 128 contiguous BF16 values writes
-        // 128 disjoint codes and a single scale. All buffers live through enqueue
+        // 32 disjoint words and a single scale in a complete 32-row tile. N and K
+        // are multiples of 128. All buffers live through enqueue
         // and their use and release are ordered on the owning CUDA stream.
         unsafe { args.launch(config) }.w()?;
         Ok(Self { codes, scales, n, k, device: dev.id() })
@@ -87,7 +89,8 @@ impl Weight {
         let mut args = kernel.builder();
         args.arg(&src).arg(&self.codes).arg(&self.scales).arg(&mut output).arg(&m).arg(&n).arg(&k);
         let config = LaunchConfig { grid_dim: grid, block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-        // SAFETY: N and K are multiples of 128. All paired accesses are aligned.
+        // SAFETY: N and K are multiples of 128. Scales are a whole CUDA allocation
+        // with 32 floats per tile, aligned for float2. BF16 pairs are aligned.
         // Four warps cover each disjoint 64x64 tile, masking the final M rows.
         // The immutable weight and input share the device. All buffers outlive
         // enqueue and the stream orders their use before release.

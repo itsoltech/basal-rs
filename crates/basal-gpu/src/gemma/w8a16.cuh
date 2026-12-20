@@ -1,12 +1,16 @@
 // Gemma Mini, basal/blockquant.py. Included after u1_mma and u1_pair.
-// One warp owns a single 1 x 128 block of a BF16 weight row.
-extern "C" __global__ void gemma_w8a16_quantize(const __nv_bfloat16 *w, signed char *codes, float *scales) {
-    const unsigned at = blockIdx.x * 128 + threadIdx.x;
+// One warp quantizes a 1 x 128 block. Store 32 such rows together for the
+// projection warp: scales [N/32, K/128, 32], words [N/32, K/128, step, j, lane].
+extern "C" __global__ void gemma_w8a16_quantize(const __nv_bfloat16 *w, unsigned *codes, float *scales,
+                                               unsigned groups) {
+    const unsigned step = threadIdx.x / 4, pair = threadIdx.x % 4;
+    const unsigned at = blockIdx.x * 128 + step * 16 + pair * 2;
     float values[4];
     unsigned peak = 0;
 #pragma unroll
     for (unsigned i = 0; i < 4; ++i) {
-        values[i] = __bfloat162float(w[at + i * 32]);
+        // Interleave both B registers: bytes 0,2 are the low pair and 1,3 the pair eight apart.
+        values[i] = __bfloat162float(w[at + (i % 2) * 8 + i / 2]);
         // Absolute FP32 bit patterns order NaNs above infinity, as needed for amax.
         peak = max(peak, __float_as_uint(values[i]) & 0x7fffffffu);
     }
@@ -14,17 +18,34 @@ extern "C" __global__ void gemma_w8a16_quantize(const __nv_bfloat16 *w, signed c
     // PyTorch CUDA divides by a host scalar via its FP32 reciprocal. Division
     // by the scale tensor below is a correctly rounded FP32 division.
     const float scale = (amax < 1e-12f ? 1e-12f : amax) * (1.0f / 127.0f);
-    if (threadIdx.x == 0) scales[blockIdx.x] = scale;
+    const unsigned col = blockIdx.x / groups;
+    const unsigned tile = (col / 32) * groups + blockIdx.x % groups;
+    if (threadIdx.x == 0) scales[tile * 32 + col % 32] = scale;
+    unsigned word = 0;
 #pragma unroll
     for (unsigned i = 0; i < 4; ++i) {
         const float q = __fdiv_rn(values[i], scale);
-        codes[at + i * 32] = isnan(q) ? 0 : max(-127, min(127, __float2int_rn(q)));
+        const int code = isnan(q) ? 0 : max(-127, min(127, __float2int_rn(q)));
+        word |= (unsigned(code) & 0xffu) << (8 * i);
     }
+    // Four lanes per column: (col % 32) * 4 + pair = j * 32 + lane in the projection.
+    codes[(tile * 8 + step) * 128 + (col % 32) * 4 + pair] = word;
+}
+
+// Decode two signed bytes in bits 0..7 and 16..23. The low seven bits give
+// BF16 128 + (code & 127). Subtract 128 for nonnegative codes and 256 for
+// negative ones. Both operands and the result (including +0) are exact.
+__device__ __forceinline__ unsigned w8a16_pair(unsigned bytes) {
+    const unsigned biased = (bytes & 0x007f007fu) | 0x43004300u;
+    const unsigned offset = (bytes & 0x00800080u) | 0xc300c300u;
+    unsigned pair;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(pair) : "r"(biased), "r"(0x3f803f80u), "r"(offset));
+    return pair;
 }
 
 // Each warp computes 32 x 32. A holds BF16 pairs, B converts signed pairs
 // exactly to BF16 in registers. Only the completed 128-wide dot is scaled.
-extern "C" __global__ void gemma_w8a16_mm(const unsigned *x, const char2 *codes, const float *scales,
+extern "C" __global__ void gemma_w8a16_mm(const unsigned *x, const unsigned *codes, const float2 *scales,
                                           unsigned *out, unsigned m, unsigned n, unsigned k) {
     const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned row = blockIdx.y * 64 + (warp / 2) * 32 + lane / 4;
@@ -33,6 +54,7 @@ extern "C" __global__ void gemma_w8a16_mm(const unsigned *x, const char2 *codes,
     const unsigned out_col = col + pair * 2;
     float acc[2][4][4] = {};
     for (unsigned group = 0; group < groups; ++group) {
+        const unsigned tile = (col / 32) * groups + group;
         float dot[2][4][4] = {};
         // Triton accumulates the second BK=64 dot into the first one's FP32 result.
 #pragma unroll
@@ -48,19 +70,18 @@ extern "C" __global__ void gemma_w8a16_mm(const unsigned *x, const char2 *codes,
             }
 #pragma unroll
             for (unsigned j = 0; j < 4; ++j) {
-                const unsigned at = (col + j * 8 + lane / 4) * (k / 2) + p;
-                const char2 lo = codes[at], hi = codes[at + 4];
-                const uint2 b = make_uint2(u1_pair(lo.x, lo.y), u1_pair(hi.x, hi.y));
+                const unsigned word = codes[(tile * 8 + step) * 128 + j * 32 + lane];
+                const uint2 b = make_uint2(w8a16_pair(word), w8a16_pair(word >> 8));
                 u1_mma(dot[0][j], a[0], b);
                 u1_mma(dot[1][j], a[1], b);
             }
         }
 #pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
+            const float2 scale = scales[tile * 16 + j * 4 + pair];
 #pragma unroll
             for (unsigned e = 0; e < 4; ++e) {
-                const unsigned c = out_col + j * 8 + e % 2;
-                const float s = scales[c * groups + group];
+                const float s = e % 2 ? scale.y : scale.x;
 #pragma unroll
                 for (unsigned i = 0; i < 2; ++i)
                     acc[i][j][e] = fmaf(dot[i][j][e], s, acc[i][j][e]);
