@@ -243,8 +243,16 @@ przechodzą na nie automatycznie.
 [Profil Omni dla tekstu](EDGE.md#profil-dla-długich-dokumentów)
 używa `KernelSet::GemmaOmniV4`. Przed ładowaniem kalibracji i wyborem
 GEMM serwer ustala położenie tabel i wariant wag na podstawie modelu,
-ustawień użytkownika, architektury GPU i pojemności VRAM. Powyżej
-32 768 kluczy globalne iloczyny QK i PV czytają przeplatane K/V w BF16
+ustawień użytkownika, architektury GPU i pojemności VRAM. Dla wejść
+dopełnionych do 64, 128, 192 lub 256 pozycji kernel pakuje klucze
+BF16 do macierzy FP32 kaflami 32 × 32.
+
+Dla długiego dokumentu początkowy bufor globalnych K/V mieści do
+32 768 pozycji. Gdy kolejny fragment przekracza tę granicę, silnik
+powiększa najpierw K, potem V do długości dokumentu. W dokumentach
+powyżej tej granicy kopiuje też końcówkę okna przesuwnego, żeby móc
+zwolnić pamięć pozostałych pozycji. Powyżej 32 768 kluczy w bieżącym
+prefiksie globalne iloczyny QK i PV czytają przeplatane K/V w BF16
 bezpośrednio, z akumulacją i zapisem FP32. Między nimi prawdopodobieństwa
 softmax są zaokrąglane do BF16. W uwadze przyczynowej silnik przesuwa
 początek okna wraz z kolejnymi fragmentami i zachowuje bezwzględną

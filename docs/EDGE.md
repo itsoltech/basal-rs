@@ -252,7 +252,9 @@ Profil ma identyfikator `omni-last-token.v4`. Gdy globalny prefiks
 w danym fragmencie przekracza 32 768 kluczy, silnik odczytuje K i V
 bezpośrednio z bufora. Softmax liczy w FP32, zaokrągla prawdopodobieństwa
 do BF16 przed mnożeniem przez V i akumuluje wynik w FP32.
-Sprawdź [pomiary do 131 072 tokenów](../reports/omni-auto-2026-12-20/README.md).
+Zobacz [pomiary do 131 072 tokenów](../reports/omni-auto-2026-12-20/README.md)
+oraz [porównanie z szybkimi trybami Basala 3.0.7](../reports/omni-four-2026-12-20/README.md)
+na RTX 4060 i RTX 6000 Ada, w tym zużycie pamięci i zgodność decyzji z FP32.
 
 Jeżeli używasz wcześniejszej wersji z tej gałęzi, usuń z poleceń
 `--omni-last-token`, `--omni-long-token` i `--omni-document` oraz z YAML
