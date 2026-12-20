@@ -257,9 +257,9 @@ impl CustomOp2 for OmniProduct {
             driver::{DevicePtr, DevicePtrMut},
         };
         let (matrices, rows, inner) = ql.shape().dims3()?;
-        let (tokens, dim, interleaved) = match kl.dims() {
-            &[m, t, d] if m == matrices && matches!(self, Self::Scores(_)) => (t, d, false),
-            &[1, t, m, d] if m == matrices && m <= 2 => (t, d, true),
+        let (tokens, dim, interleaved) = match *kl.dims() {
+            [m, t, d] if m == matrices && matches!(self, Self::Scores(_)) => (t, d, false),
+            [1, t, m, d] if m == matrices && m <= 2 => (t, d, true),
             _ => candle_core::bail!("invalid Omni KV layout"),
         };
         let (keys, first, columns, transpose) = match self {
