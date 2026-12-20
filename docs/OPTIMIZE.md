@@ -17,25 +17,45 @@ a postęp na stderr. Nie zmienia działającego serwera ani domyślnego pliku
 konfiguracji. Pierwsze uruchomienie może pobrać wagi z Hugging Face i dobrać
 tabelę GEMM jak przy starcie serwera. Model z przykładu wymaga CUDA z BF16.
 
-## Pierwszy pomiar
+## Pierwszy pomiar na otwartych danych
 
-Poniższy przykład dla `mini` tworzy nowy katalog, 120 żądań i mierzy dwa
-poziomy współbieżności. Służy do sprawdzenia procedury. Do decyzji wdrożeniowej
-użyj reprezentatywnego ruchu, zachowując długości, typy pytań, powtórzenia
-i kolejność stanów. Zamknij inne obciążenia GPU.
+[Zestaw MASSIVE PL](../examples/optimize-massive-pl/README.md) zawiera
+2526 różnych polskich poleceń z MASSIVE 1.1 (Amazon, na podstawie SLURP,
+[CC BY 4.0](../examples/optimize-massive-pl/LICENSE)). Pytanie jest stałe.
+Model rozpoznaje, czy polecenie dotyczy kalendarza. Każda konfiguracja czyta
+te same 1231 przykładów, dzięki czemu porównujesz ją z bazą na tym samym ruchu.
+
+Zacznij w katalogu głównym repozytorium z wolnym GPU i programem `basal`
+w `PATH`. Sprawdź `basal optimize --help`. Wydanie v0.1.19 jeszcze nie
+zawiera tego polecenia. Przykład kopiuje zestaw do nowego katalogu roboczego.
 
 ```sh
 mkdir -p .cache/measurement-artifacts
-run=$(mktemp -d ".cache/measurement-artifacts/optimize-$(date +%F)-XXXXXX")
-for i in $(seq 1 60); do
-  printf '{"id":"mail-%s","class":"mail","request":{"state":"My parcel is late.","questions":{"topic":{"type":"choice","criteria":{"delivery":"Delivery issue","payment":"Payment issue"}}}}}\n' "$i"
-  printf '{"id":"chat-%s","class":"chat","request":{"state":"I paid twice.","questions":{"refund":{"type":"noul","instructions":"Is this about payment?"}}}}\n' "$i"
-done > "$run/requests.jsonl"
+run=$(mktemp -d "$PWD/.cache/measurement-artifacts/optimize-$(date +%F)-XXXXXX")
+sample=examples/optimize-massive-pl
+cp "$sample/fit.jsonl" "$sample/warm.jsonl" "$sample/holdout.jsonl" "$sample/labels.json" "$sample/check.sh" "$run/"
+cd "$run"
+pwd
+workload=fit.jsonl
 
-basal optimize --model mini --workload "$run/requests.jsonl" \
-  --target-p99 100 --concurrency 1,4 --objective throughput \
+basal optimize --model 2.0-mini --dtype f16 --orders 1 --workload "$workload" \
+  --target-p99 250 --concurrency 4 --objective throughput \
   --out "$run/report.json" --config-out "$run/serve.yml"
 ```
+
+Pozostań w katalogu wypisanym przez `pwd`. W drugim terminalu przejdź
+do tego samego katalogu. Przy `status: confirmed` porównaj bazę
+i wygenerowany `serve.yml` na 1263 innych
+poleceniach według [instrukcji sprawdzenia](../examples/optimize-massive-pl/README.md#sprawdzenie-na-nowych-danych).
+Skrypt rozgrzewa serwer na 32 osobnych tekstach i sprawdza trafność przy użyciu
+lokalnych etykiet. Przy braku rekomendacji pozostaje raport i niezerowy kod
+wyjścia. [Sprawdź przyczynę](#odczyt-i-wdrożenie) przed kolejną próbą.
+
+## Własne żądania
+
+Do decyzji wdrożeniowej wybierz próbkę odpowiadającą długościom, typom pytań,
+kolejności i współbieżności Twojego ruchu. Powtórzenia tekstów są potrzebne tylko
+wtedy, gdy występują w aplikacji. Ustaw `workload` na ścieżkę do własnego pliku.
 
 Polecenie przyjmuje JSONL w UTF-8. Każdy niepusty wiersz zawiera jeden
 obiekt [TypeSafe System One](SYSTEM_ONE.md#v1systemone) lub rekord
@@ -67,11 +87,11 @@ odpowiedzi. Przy remisie zostaje wcześniejszy wariant, najpierw bazowy.
 | `energy` | Najmniej Wh GPU na 1000 pytań. Suma Wh podzielona przez sumę liczby pytań i pomnożona przez 1000. |
 
 ```sh
-basal optimize --model mini --workload "$run/requests.jsonl" \
+basal optimize --model 2.0-mini --workload "$workload" \
   --target-p99 100ms --objective latency --concurrency 1,4,8 \
   --batch-window-ms 2 --max-candidates 12 --out "$run/latency.json"
 
-basal optimize --model mini --workload "$run/requests.jsonl" \
+basal optimize --model 2.0-mini --workload "$workload" \
   --target-p99 100 --objective energy --concurrency 4 \
   --ram-reserve-gib 3 --gpu-reserve-gib 1.5 --out "$run/energy.json"
 ```

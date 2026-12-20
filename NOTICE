@@ -86,3 +86,7 @@ Copyright 2020-2026 The Apache Software Foundation
 This product includes software developed at
 The Apache Software Foundation (http://www.apache.org/).
 Basal uses a modified copy of object_store 0.14.2 with Jiff for time handling.
+
+The example workload in examples/optimize-massive-pl adapts Polish MASSIVE 1.1
+(Copyright Amazon.com Inc. or its affiliates) based on SLURP, under CC BY 4.0.
+See that directory's README.md, LICENSE, NOTICE.md and CITATION.md for changes and attribution.

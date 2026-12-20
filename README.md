@@ -972,7 +972,7 @@ Wydane binarki v0.1.19 ich nie zawierają. Narzędzia działają w Rust.
 
 | Zadanie | Jak zacząć |
 |---|---|
-| Zmierz konfiguracje na własnym ruchu | [`basal optimize`](docs/OPTIMIZE.md) zapisuje YAML, gdy wybrany wariant poprawia wynik względem bazy w obu parach pomiarów HTTP. |
+| Zmierz konfiguracje na własnym ruchu | [`basal optimize`](docs/OPTIMIZE.md) zapisuje YAML, gdy wybrany wariant poprawia wynik względem bazy w obu parach pomiarów HTTP. Zacznij od [2526 różnych polskich poleceń MASSIVE](examples/optimize-massive-pl/README.md). |
 | Ogranicz pracę w tle podczas wzrostu opóźnień | [`batches.online_p99_ms`](docs/ADAPTIVE_BATCH.md) wstrzymuje przyjmowanie kolejnych zadań GPU przez wykonawcę Batch. Wymaga skonfigurowanego profilu tła. |
 | Sprawdź zmianę wersji lub modelu | [`basal migration`](docs/MIGRATION.md) porównuje odpowiedzi oraz przejścia między automatyzacją a ręczną oceną. Raport otworzysz w panelu **Server → Migration**. |
 | Dobierz progi kaskady do kosztu pracy i ryzyka | [`basal optimize-policy`](docs/OPTIMIZE_POLICY.md) dobiera progi na oznaczonych pytaniach i sprawdza rekomendację na odłożonych grupach. Kaskady obsługuje też [router Basala](https://github.com/rkinas/basal/blob/v3.0.6/basal/router.py). |
