@@ -1266,8 +1266,10 @@ impl GemmaBackend {
         let key = by_head(&kv.k)?;
         let value = by_head(&kv.v)?;
         let mut tiles = Vec::new();
-        // Smaller sliding tiles avoid multiplying up to 511 masked keys per row.
-        let tile = if window == Some(512) { 128 } else { QUERY_TILE };
+        // Smaller sliding tiles avoid multiplying up to 511 masked keys
+        // per row. Bound each global score tile by 128 MiB at eight heads
+        // even in FP32, shrinking from 512 to 32 queries as the cache grows.
+        let tile = if window == Some(512) { 128 } else { QUERY_TILE.min((128 << 20) / ((past + n) * 8 * 4)).max(1) };
         for start in (0..n).step_by(tile) {
             let len = tile.min(n - start);
             let query = q
@@ -1922,9 +1924,7 @@ impl GemmaBackend {
                 x = x.narrow(1, first, 1)?.force_contiguous()?;
             }
             let position = if reduced && document { offset + readouts[0] } else { offset + first };
-            // 8 heads × 512 queries × 8192 keys × 4 bytes = 128 MiB.
-            // Longer global prefixes use the generic bounded attention.
-            let attended = if mini && !last_only && (c.sliding || end <= 8192) {
+            let attended = if mini && !last_only && (c.sliding || end <= Self::OMNI_DOCUMENT_LIMIT) {
                 let span = if c.sliding { Some(window) } else { (!prompt.two_way).then_some(end) };
                 Self::mini_attention(&query, &kv, offset, span)?
             } else if let Some(mask) = nano_mask.as_ref().filter(|_| !reduced && c.kv_heads == 1 && c.heads == 8) {

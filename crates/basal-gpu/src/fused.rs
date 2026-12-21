@@ -1928,12 +1928,13 @@ impl CustomOp1 for MiniSoftmax {
     #[cfg(target_os = "macos")]
     fn metal_fwd(&self, x: &MetalStorage, xl: &Layout) -> Result<(MetalStorage, Shape)> {
         let (groups, rows, keys) = xl.shape().dims3()?;
+        let limit = u32::MAX as usize;
         if !matches!(x.dtype(), DType::F32 | DType::F16)
             || groups != 2
             || !(4..=2048).contains(&rows)
             || !rows.is_multiple_of(4)
-            || !(rows / 4..=8192).contains(&keys)
-            || self.0.is_some_and(|w| !(1..=8192).contains(&w))
+            || !(rows / 4..=limit / (groups * rows)).contains(&keys)
+            || self.0.is_some_and(|w| !(1..=limit).contains(&w))
         {
             candle_core::bail!("Mini softmax: incompatible scores or window");
         }
