@@ -864,15 +864,19 @@ impl std::error::Error for PlanError {
     }
 }
 
+/// Dedicated catalog profile for the measured Omni 2.0 Mini checkpoint.
+pub const METAL_OMNI_MINI: &str = "omni-2.0-mini-metal.v1";
+
 /// Only these Metal paths change rounding relative to the original Candle graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MetalPath {
     NanoReadout,
+    MiniReadout,
     PicoRecurrence,
 }
 
 impl MetalPath {
-    fn select(arch: &Architecture, rule: &DispatchRule, o: &PlanOptions) -> Option<Self> {
+    fn select(profile: &str, arch: &Architecture, rule: &DispatchRule, o: &PlanOptions) -> Option<Self> {
         if !crate::METAL_BACKEND
             || !cfg!(target_arch = "aarch64")
             || o.kernels != Kernels::Fused
@@ -884,14 +888,17 @@ impl MetalPath {
         }
         match (arch, rule, o.precision) {
             (Architecture::Gemma4(c), DispatchRule::GemmaTwoWayV1, Precision::Bf16 | Precision::F16)
-                if !c.text_only
-                    && !c.unified
-                    && c.moe.is_none()
-                    && c.hidden == 1536
-                    && c.layers.len() == 35
-                    && c.sliding_window == 512 =>
+                if !c.text_only && !c.unified && c.moe.is_none() && c.sliding_window == 512 =>
             {
-                Some(Self::NanoReadout)
+                match (c.hidden, c.layers.len()) {
+                    (1536, 35) => Some(Self::NanoReadout),
+                    (2560, 42)
+                        if profile == METAL_OMNI_MINI && c.layers.iter().all(|l| l.heads == 8 && l.kv_heads == 2) =>
+                    {
+                        Some(Self::MiniReadout)
+                    }
+                    _ => None,
+                }
             }
             (Architecture::Qwen35(c), DispatchRule::Qwen35V4, Precision::F32)
                 if c.layers.len() == 24
@@ -908,6 +915,7 @@ impl MetalPath {
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::NanoReadout => "nano-last-token.v2",
+            Self::MiniReadout => "mini-last-token.v1",
             Self::PicoRecurrence => "pico-deltanet.v3",
         }
     }
@@ -1036,7 +1044,7 @@ impl ResolvedExecutionPlan {
             profile: profile.to_string(),
             kernel_set,
             rule: rule.id(),
-            metal_path: MetalPath::select(arch, rule, &options),
+            metal_path: MetalPath::select(profile, arch, rule, &options),
             options,
             policy,
             gemm: GemmPolicy { table, fallback },

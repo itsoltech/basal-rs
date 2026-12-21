@@ -425,6 +425,9 @@ static GEMMA_TWO_WAY: Profile = gemma(
     },
 );
 
+// Mini Preview has the same dimensions, but is a separate checkpoint.
+static METAL_OMNI_MINI: Profile = Profile { id: basal_gpu::plan::METAL_OMNI_MINI, ..GEMMA_TWO_WAY };
+
 // Separate the Expert Compact online attention plan from the shared two-way profile.
 static EXPERT_COMPACT: Profile =
     Profile { id: "cortex-expert-compact.v1", kernel_set: KernelSet::GemmaExpertCompactV1, ..GEMMA_TWO_WAY };
@@ -575,7 +578,7 @@ pub static CATALOG: [CatalogEntry; 26] = [
         "Remek/basal-omni-2.0-mini",
         "b536a8ad60f8dde12560378b4f36042197387012",
         15.91,
-        &GEMMA_TWO_WAY,
+        if basal_gpu::METAL_BACKEND && cfg!(target_arch = "aarch64") { &METAL_OMNI_MINI } else { &GEMMA_TWO_WAY },
     ),
     entry(
         ModelId::Omni20Max,

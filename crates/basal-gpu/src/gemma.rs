@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 #[cfg(feature = "cuda")]
 use crate::gemma_ops::{attention_pack, short_omni_shape, Pack};
-use crate::plan::GemmaOps;
+use crate::plan::{GemmaOps, MetalPath};
 use crate::{GateOwners, Lineage, OnStage, Precision, Readout, StageGates};
 
 #[cfg(feature = "cuda")]
@@ -140,7 +140,7 @@ pub struct GemmaBackend {
     precision: Precision,
     attention_dtype: DType,
     ops: GemmaOps,
-    metal_readout: bool,
+    metal_readout: Option<MetalPath>,
     readout: Readout,
     gate: Option<(Arc<Gate>, WorkClass)>,
     /// Stop token of background work (the controller's; following stages are driven by it).
@@ -579,7 +579,7 @@ impl GemmaBackend {
             precision,
             attention_dtype: DType::F32,
             ops: GemmaOps::Reference,
-            metal_readout: false,
+            metal_readout: None,
             readout,
             gate: None,
             stop: None,
@@ -729,7 +729,7 @@ impl GemmaBackend {
             return Err(crate::InferenceConfigError::PlanMismatch("stage count"));
         }
         self.apply_stage_policy(&stages[0]);
-        self.metal_readout = plan.metal_path == Some(crate::plan::MetalPath::NanoReadout);
+        self.metal_readout = plan.metal_path;
         for (stage, policy) in self.following.iter_mut().zip(&stages[1..]) {
             stage.apply_stage_policy(policy);
         }
@@ -1183,6 +1183,22 @@ impl GemmaBackend {
         Ok(probs.matmul(&value)?.to_dtype(q.dtype())?.reshape((1, n, heads * dim))?)
     }
 
+    // Mini has two KV heads, each shared by four consecutive query heads.
+    // Batch the two products instead of copying each K/V matrix four times.
+    fn mini_attention(q: &Tensor, kv: &Kv, sliding: bool, causal: &Tensor) -> Result<Tensor> {
+        let (_, n, _, dim) = q.dims4()?;
+        let by_head =
+            |x: &Tensor| -> candle_core::Result<Tensor> { x.squeeze(0)?.transpose(0, 1)?.to_dtype(DType::F32) };
+        let query = q.reshape((n, 2, 4, dim))?.transpose(0, 1)?.to_dtype(DType::F32)?.reshape((2, n * 4, dim))?;
+        let key = by_head(&kv.k)?;
+        let scores = query.matmul(&key.transpose(1, 2)?)?;
+        let scores =
+            if sliding { scores.reshape((2, n, 4, n))?.broadcast_add(causal)?.reshape((2, n * 4, n))? } else { scores };
+        let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+        let out = probs.matmul(&by_head(&kv.v)?)?;
+        Ok(out.reshape((2, n, 4, dim))?.transpose(0, 1)?.to_dtype(q.dtype())?.reshape((1, n, 8 * dim))?)
+    }
+
     fn grouped_readout(
         &self,
         q: &Tensor,
@@ -1417,7 +1433,7 @@ impl GemmaBackend {
             let window = if c.sliding { self.cfg.sliding_window } else { 0 };
             return Ok(crate::gemma_ops::expert_attention(q, &kv.k, &kv.v, window, mask.two_way)?);
         }
-        let group_readout = (self.metal_readout && mask.last_only)
+        let group_readout = (self.metal_readout.is_some() && mask.last_only)
             || self.packed_experts
             || (self.chunk_long && k_len > Self::LONG_PROMPT)
             || (self.ops.is_omni() && !mask.two_way);
@@ -1666,14 +1682,14 @@ impl GemmaBackend {
         // Once every K/V source has run, the remaining layers only update the
         // selected query. They still attend to the full prompt at its original positions.
         let collapse = ((self.ops.is_omni() && (prompt.two_way || document))
-            || (self.metal_readout && prompt.two_way && batch == 1 && tokens <= self.cfg.sliding_window))
+            || (self.metal_readout.is_some() && prompt.two_way && batch == 1 && tokens <= self.cfg.sliding_window))
             && media.is_none()
             && (2..=Self::OMNI_LONG_LIMIT).contains(&tokens)
             && self.range.len() == self.cfg.layers.len();
         let last_kv = if collapse { self.cfg.layers.iter().rposition(|c| !c.shared_kv) } else { None };
-        // A single unpadded Nano prompt fits the entire sliding window. Reuse its
+        // A single unpadded Nano or Mini prompt fits the entire sliding window. Reuse its
         // causal triangle until collapse. Global attention remains bidirectional.
-        let nano_mask = if self.metal_readout && collapse && offset == 0 && prompt.padding.is_none() {
+        let metal_mask = if self.metal_readout.is_some() && collapse && offset == 0 && prompt.padding.is_none() {
             let mut rows = vec![f32::NEG_INFINITY; tokens * tokens];
             for (i, row) in rows.chunks_exact_mut(tokens).enumerate() {
                 row[..=i].fill(0.0);
@@ -1792,8 +1808,11 @@ impl GemmaBackend {
                 x = x.narrow(1, first, 1)?.force_contiguous()?;
             }
             let position = if reduced && document { offset + readouts[0] } else { offset + first };
-            let attended = match &nano_mask {
-                Some(causal) if !reduced && c.kv_heads == 1 && c.heads == 8 => {
+            let attended = match (&metal_mask, self.metal_readout) {
+                (Some(causal), Some(MetalPath::MiniReadout)) if !reduced && c.kv_heads == 2 && c.heads == 8 => {
+                    Self::mini_attention(&query, &kv, c.sliding, causal)?
+                }
+                (Some(causal), Some(MetalPath::NanoReadout)) if !reduced && c.kv_heads == 1 && c.heads == 8 => {
                     Self::nano_attention(&query, &kv, c.sliding, causal)?
                 }
                 _ => self.attention(&query, &kv, c, position, &mask, &l.head_map)?,
@@ -2458,8 +2477,8 @@ impl Backend for GemmaBackend {
             "gemm":if metal {"Candle Metal"} else {"covered invariant table shapes share a GEMM; otherwise fixed per-prompt GEMMs"},
             "readout":"FP32 code rows, final logit softcap", "state_cache":false,
             "encoder_weights":if metal {"F32"} else {"BF16"}, "encoder_compute":format!("{:?}",self.encoder_dtype())});
-        if self.metal_readout {
-            description["metal_path"] = json!(crate::plan::MetalPath::NanoReadout.id());
+        if let Some(path) = self.metal_readout {
+            description["metal_path"] = json!(path.id());
         }
         if let Some(limits) = self.two_way {
             description["two_way"] = json!({"max_prompt":limits.max_prompt,"max_record":limits.max_record,
