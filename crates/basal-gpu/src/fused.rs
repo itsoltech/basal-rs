@@ -256,6 +256,59 @@ fn no_cpu() -> Result<(CpuStorage, Shape)> {
     candle_core::bail!("fused kernels run on Metal or CUDA only")
 }
 
+/// Pointwise and row-wise operations for single, short Omni Mini prompts.
+#[cfg(target_os = "macos")]
+pub(crate) enum MiniOp {
+    Norm(f32),
+    GeluMul,
+}
+
+#[cfg(target_os = "macos")]
+impl CustomOp2 for MiniOp {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Norm(_) => "mini_norm_bf16",
+            Self::GeluMul => "mini_gelu_mul_bf16",
+        }
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        no_cpu()
+    }
+
+    fn metal_fwd(&self, x: &MetalStorage, xl: &Layout, w: &MetalStorage, wl: &Layout) -> Result<(MetalStorage, Shape)> {
+        let dev = x.device();
+        let len = xl.shape().elem_count();
+        if !(1..=u32::MAX as usize).contains(&len)
+            || x.dtype() != DType::BF16
+            || w.dtype() != DType::BF16
+            || w.device().id() != dev.id()
+        {
+            candle_core::bail!("{}: incompatible size, dtype or device", self.name());
+        }
+        let inputs = [(x, contiguous(xl, "input")?), (w, contiguous(wl, "weight or up")?)];
+        let (threads, params) = match *self {
+            Self::Norm(eps) => {
+                let width = wl.shape().dims1()?;
+                if !matches!(width, 256 | 512 | 2560) || xl.dims().last() != Some(&width) {
+                    candle_core::bail!("Mini RMSNorm: incompatible width");
+                }
+                metal::check_simd(dev, self.name())?;
+                (len / width * 32, Some([width as u32, eps.to_bits()]))
+            }
+            Self::GeluMul => {
+                if xl.dims() != wl.dims() {
+                    candle_core::bail!("Mini GELU: gate and up shapes differ");
+                }
+                (len, None)
+            }
+        };
+        let out = dev.new_buffer_builder().with_size_for(len, DType::BF16).with_label(self.name()).build()?;
+        launch(dev, self.name(), &inputs, &out, params.as_ref().map_or(&[][..], |v| v.as_slice()), threads)?;
+        Ok((MetalStorage::new(out, dev.clone(), len, DType::BF16), xl.shape().clone()))
+    }
+}
+
 /// Four-tap depthwise convolution and SiLU on the current rows plus three history rows.
 #[cfg(target_os = "macos")]
 pub(crate) struct PicoConv;

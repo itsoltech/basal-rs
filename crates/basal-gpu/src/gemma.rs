@@ -752,6 +752,23 @@ impl GemmaBackend {
         self.packed_experts && self.optimized()
     }
 
+    fn block_norm(&self, x: &Tensor, weight: Option<&Tensor>, mini: bool) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if mini && x.dtype() == DType::BF16 && x.is_contiguous() && matches!(x.dim(D::Minus1)?, 256 | 512 | 2560) {
+            let unit = if weight.is_none() {
+                Some(self.weights.get().unit_norm.narrow(0, 0, x.dim(D::Minus1)?)?)
+            } else {
+                None
+            };
+            if let Some(w) = weight.or(unit.as_ref()).filter(|w| w.dtype() == x.dtype() && w.is_contiguous()) {
+                return Ok(x.apply_op2_no_bwd(w, &crate::fused::MiniOp::Norm(self.cfg.rms_eps as f32))?);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = mini;
+        self.decoder_norm(x, weight, self.cfg.rms_eps)
+    }
+
     fn decoder_norm(&self, x: &Tensor, weight: Option<&Tensor>, eps: f64) -> Result<Tensor> {
         if self.optimized() && matches!(x.dtype(), DType::F16 | DType::BF16) {
             let unit = if weight.is_none() {
@@ -819,14 +836,14 @@ impl GemmaBackend {
         Ok(x.gelu()?)
     }
 
-    fn mlp(&self, input: &Tensor, layer: &Layer, adapters: Option<&varloop::Adapters>) -> Result<Tensor> {
+    fn mlp(&self, input: &Tensor, layer: &Layer, adapters: Option<&varloop::Adapters>, mini: bool) -> Result<Tensor> {
         let (gate, up) = {
             let mut shared = packed::SharedInput::default();
             let gate = self.project(input, &layer.gate, adapters.map(|a| &a.gate), Some(&mut shared))?;
             let up = self.project(input, &layer.up, adapters.map(|a| &a.up), Some(&mut shared))?;
             (gate, up)
         };
-        let hidden = self.gelu_mul(&gate, &up)?;
+        let hidden = self.gelu_mul(&gate, &up, mini)?;
         drop((gate, up));
         self.project(&hidden, &layer.down, adapters.map(|a| &a.down), None)
     }
@@ -862,13 +879,14 @@ impl GemmaBackend {
         i: usize,
         feedback: Option<&varloop::Feedback<'_>>,
         ple: Option<&Tensor>,
+        mini: bool,
     ) -> Result<Tensor> {
         let l = &self.weights.get().layers[i];
         let run = |residual: &Tensor| -> Result<Tensor> {
             let mixed = feedback.map(|f| f.feedforward(residual)).transpose()?;
             let ff = mixed.as_ref().unwrap_or(residual);
-            let input = self.decoder_norm(ff, Some(&l.pre_mlp_norm), self.cfg.rms_eps)?;
-            let mut mlp = self.mlp(&input, l, feedback.map(|f| f.adapters()))?;
+            let input = self.block_norm(ff, Some(&l.pre_mlp_norm), mini)?;
+            let mut mlp = self.mlp(&input, l, feedback.map(|f| f.adapters()), mini)?;
             drop(input);
             if let Some(moe) = &l.moe {
                 mlp = moe.forward(ff, &mlp, self.cfg.rms_eps, |x, w| {
@@ -880,14 +898,14 @@ impl GemmaBackend {
                 })?;
             }
             drop(mixed);
-            let mut x = (residual + self.decoder_norm(&mlp, Some(&l.post_mlp_norm), self.cfg.rms_eps)?)?;
+            let mut x = (residual + self.block_norm(&mlp, Some(&l.post_mlp_norm), mini)?)?;
             drop(mlp);
             if let (Some(ple), Some(gate), Some(proj), Some(w)) = (ple, &l.ple_gate, &l.ple_projection, &l.ple_norm) {
                 let gate = self.linear(&x, gate)?;
                 let up = ple.narrow(2, i, 1)?.squeeze(2)?;
                 let signal =
-                    if self.two_way.is_some() { self.gelu_mul(&gate, &up)? } else { (self.gelu(&gate)? * up)? };
-                x = (x + self.decoder_norm(&self.linear(&signal, proj)?, Some(w), self.cfg.rms_eps)?)?;
+                    if self.two_way.is_some() { self.gelu_mul(&gate, &up, false)? } else { (self.gelu(&gate)? * up)? };
+                x = (x + self.block_norm(&self.linear(&signal, proj)?, Some(w), mini)?)?;
             }
             self.layer_scale(&x, &l.scalar)
         };
@@ -897,7 +915,18 @@ impl GemmaBackend {
         self.compact_blocks(x, 2048, |part, _| run(part))
     }
 
-    fn gelu_mul(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+    fn gelu_mul(&self, gate: &Tensor, up: &Tensor, mini: bool) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if mini
+            && gate.dtype() == DType::BF16
+            && up.dtype() == gate.dtype()
+            && gate.is_contiguous()
+            && up.is_contiguous()
+        {
+            return Ok(gate.apply_op2_no_bwd(up, &crate::fused::MiniOp::GeluMul)?);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = mini;
         #[cfg(feature = "cuda")]
         if self.optimized() {
             return Ok(crate::gemma_ops::gelu_mul(gate, up, self.two_way.is_some())?);
@@ -1053,8 +1082,8 @@ impl GemmaBackend {
         Ok(&cache[index])
     }
 
-    fn rotate(&self, raw: &Tensor, weight: Option<&Tensor>, r: &Rotary, start: usize) -> Result<Tensor> {
-        let x = self.decoder_norm(raw, weight, self.cfg.rms_eps)?;
+    fn rotate(&self, raw: &Tensor, weight: Option<&Tensor>, r: &Rotary, start: usize, mini: bool) -> Result<Tensor> {
+        let x = self.block_norm(raw, weight, mini)?;
         let n = x.dim(1)?;
         let cos = r.cos.narrow(1, start, n)?;
         let sin = r.sin.narrow(1, start, n)?;
@@ -1698,6 +1727,7 @@ impl GemmaBackend {
         } else {
             None
         };
+        let mini = metal_mask.is_some() && self.metal_readout == Some(MetalPath::MiniReadout);
         // Share one [batch, 1, 1, keys] mask across all reduced sliding layers.
         // When every live prefix fits the window, right padding alone suffices.
         let window = self.cfg.sliding_window;
@@ -1738,7 +1768,7 @@ impl GemmaBackend {
             // Keep K/V over the full prompt, including in the causal fallback.
             let readout = self.chunk_long && i + 1 == self.cfg.layers.len();
             let first = if readout { n - 1 } else { 0 };
-            let normalize = |v: &Tensor| self.decoder_norm(v, Some(&l.input_norm), self.cfg.rms_eps);
+            let normalize = |v: &Tensor| self.block_norm(v, Some(&l.input_norm), mini);
             let [q, k, v] = match feedback {
                 Some(f) => f.qkv(&x, normalize)?,
                 None => {
@@ -1756,11 +1786,11 @@ impl GemmaBackend {
             .reshape((batch, n - first, c.heads, c.head_dim))?;
             drop(q);
             let query = if reduced {
-                self.rotate(&query.reshape((1, batch, c.heads, c.head_dim))?, Some(&l.q_norm), rotary, 0)?
+                self.rotate(&query.reshape((1, batch, c.heads, c.head_dim))?, Some(&l.q_norm), rotary, 0, mini)?
                     .reshape(query.shape())?
             } else {
                 self.compact_blocks(query, 1024, |part, start| {
-                    self.rotate(part, Some(&l.q_norm), rotary, first + start)
+                    self.rotate(part, Some(&l.q_norm), rotary, first + start, mini)
                 })?
             };
             // From the third chunk onward concatenation would repeatedly copy past rows.
@@ -1779,8 +1809,8 @@ impl GemmaBackend {
                 };
                 #[cfg(feature = "cuda")]
                 drop(shared);
-                let key = self.rotate(&key, l.k_norm.as_ref(), rotary, 0)?;
-                let value = self.decoder_norm(&value, None, self.cfg.rms_eps)?;
+                let key = self.rotate(&key, l.k_norm.as_ref(), rotary, 0, mini)?;
+                let value = self.block_norm(&value, None, mini)?;
                 if global_cache {
                     Kv::append_document(&mut cache[i], &key, &value, offset, prompt.total_tokens)?
                 } else if let Some(past) = &cache[i] {
@@ -1859,9 +1889,9 @@ impl GemmaBackend {
             };
             let attn = self.project(&attended, &l.o, adapters.map(|a| &a.o), None)?;
             drop(attended);
-            x = (x + self.decoder_norm(&attn, Some(&l.post_attn_norm), self.cfg.rms_eps)?)?;
+            x = (x + self.block_norm(&attn, Some(&l.post_attn_norm), mini)?)?;
             drop(attn);
-            x = self.finish_layer(x, i, feedback, short_ple.as_ref().or(ple))?;
+            x = self.finish_layer(x, i, feedback, short_ple.as_ref().or(ple), mini)?;
             gates.checkpoint()?;
             Ok(x)
         };

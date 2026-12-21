@@ -2,6 +2,7 @@
 // a linear layer output is rounded to the storage type once its bias is added, activations are rounded per op.
 // Exponentials use precise:: so fast-math settings do not change the result.
 #include <metal_stdlib>
+#include <metal_math>
 using namespace metal;
 
 // out[m, i] = T(silu(T(g + bg)) ) * T(u + bu), with gu = [M, 2I] = [gate | up] (fused projection without bias)
@@ -315,4 +316,29 @@ kernel void bielik_residual_f16(device const half *x [[buffer(0)]], device const
     half scale = half(rsqrt(simd_sum(sum) / 2048.f + eps));
     for (uint j = id % 32; j < 2048; j += 32)
         out[plane + base + j] = (out[base + j] * scale) * alpha[j];
+}
+
+// Each SIMD group covers a complete row. Keep the scale and affine product
+// in FP32 through the final store, including the unit-weight value norm.
+kernel void mini_norm_bf16(device const bfloat *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],
+                           device bfloat *out [[buffer(2)]], constant uint &width [[buffer(3)]],
+                           constant float &eps [[buffer(4)]], uint id [[thread_position_in_grid]]) {
+    uint base = (id / 32) * width;
+    float sum = 0.f;
+    for (uint j = id % 32; j < width; j += 32) {
+        float v = float(x[base + j]);
+        sum += v * v;
+    }
+    float scale = rsqrt(simd_sum(sum) / float(width) + eps);
+    for (uint j = id % 32; j < width; j += 32)
+        out[base + j] = bfloat(float(x[base + j]) * scale * float(w[j]));
+}
+
+// Match Candle GELU-tanh and the model's BF16 rounding before multiplication.
+kernel void mini_gelu_mul_bf16(device const bfloat *gate [[buffer(0)]], device const bfloat *up [[buffer(1)]],
+                               device bfloat *out [[buffer(2)]], uint id [[thread_position_in_grid]]) {
+    float x = float(gate[id]);
+    float arg = (M_2_SQRTPI_F * M_SQRT1_2_F) * (x + 0.044715f * (x * x * x));
+    bfloat gelu = bfloat(x > 5.f ? x : 0.5f * x * (1.f + precise::tanh(arg)));
+    out[id] = bfloat(float(gelu) * float(up[id]));
 }
