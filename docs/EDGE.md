@@ -8,7 +8,7 @@ według formatu wag.
 | Masz | Użyj | Gdzie odbywają się obliczenia |
 |---|---|---|
 | Lokalny plik `*-edge-*.gguf` | [`--mode edge --gguf`](#uruchomienie-edge) | Biblioteka Edge oparta na ggml wykonuje model. Rust przygotowuje prompty, oblicza logity odpowiedzi i stosuje kalibrację. |
-| Bazowy checkpoint safetensors | [`--table-offload`](#tabele-na-hoście-w-trybie-cuda) | Backend CUDA basal-rs pobiera wiersze tabel z hosta. Dla Mini można też włączyć W8A16. |
+| Bazowy checkpoint safetensors | [`--table-offload`](#tabele-na-hoście-w-trybie-cuda) | CUDA i Metal pobierają wiersze tabel z hosta. Na CUDA dla Mini można też włączyć W8A16. |
 
 Obie ścieżki obsługują wyłącznie tekst w Omni 2.0 Nano (E2B) i Mini (E4B).
 Nie obejmują Mini Preview, Max ani Pico. [Cortex Edge](U1.md) to osobny model z wagami U1
@@ -171,6 +171,11 @@ pracy w tle przez Batch API. Wybieraj urządzenie przez `--edge-device`.
 Nie łącz `--mode edge` z `--table-offload` ani `--gemma-host-layers`.
 
 ## Tabele na hoście w trybie CUDA
+
+Na [Apple Silicon](UPSTREAM_3.0.md#apple-silicon) można użyć
+`basal serve --model omni-2.0-nano --table-offload on` lub odpowiednika
+dla Mini. Metal czyta wiersze z pliku safetensors. Poniższe ustawienia
+automatyczne profilu Omni i wariant W8A16 dotyczą CUDA.
 
 Te polecenia uruchamiają osobne serwery z kompilacji CUDA. Każdy ładuje
 bazowy checkpoint safetensors bez biblioteki Edge i GGUF.

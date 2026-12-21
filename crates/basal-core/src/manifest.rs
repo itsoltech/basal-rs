@@ -679,9 +679,10 @@ impl ModelManifest {
             return false;
         }
         if self.fused_u1_default {
-            return execution["backend"] == "cuda"
+            let projections = (execution["backend"] == "cuda" && execution["u1_gemm"] == "fused")
+                || (execution["backend"] == "metal" && CompactArithmetic::read(execution).is_some());
+            return projections
                 && execution["precision"] == "Bf16"
-                && execution["u1_gemm"] == "fused"
                 && execution["gemma_fp8"].is_null()
                 && self.varloop.as_ref().is_some_and(|point| point.matches_compact_runtime(execution));
         }
@@ -745,8 +746,11 @@ impl ModelManifest {
         }
         if !compatible && self.calibration_provenance.content_sha256.is_some() && self.calibration_unvalidated.is_none()
         {
-            ensure!(!self.calibration_provenance.strict, "native FP8/U1 is not certified by the supplied calibration");
-            self.invalidate_limits("native FP8/U1 execution is not certified, only temperatures retained");
+            ensure!(
+                !self.calibration_provenance.strict,
+                "the supplied calibration does not certify this backend and projection mode"
+            );
+            self.invalidate_limits("uncertified backend or projection mode, only temperatures retained");
         }
         Ok(())
     }

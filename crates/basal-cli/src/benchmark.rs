@@ -323,6 +323,17 @@ impl WeightBytes {
     pub(crate) fn gpu_only(gpu: u64) -> Self {
         Self { gpu, host: 0 }
     }
+
+    /// Allow FP32 for the BF16 towers. The residual also counts headers and small decoder tensors.
+    pub(crate) fn with_metal_encoders(mut self, checkpoint: u64) -> Result<Self> {
+        let residual = checkpoint.saturating_sub(self.gpu).saturating_sub(self.host);
+        self.gpu = self
+            .gpu
+            .checked_add(residual)
+            .and_then(|b| b.checked_add(residual))
+            .context("Metal encoder weight estimate overflow")?;
+        Ok(self)
+    }
 }
 
 /// Persistent decoder matrices only. Edge's dense originals and temporary GPU
@@ -356,12 +367,14 @@ fn decoder_bytes(
     // GemmaConfig::validate bounds dimensions (including all 128 layers) well within u64.
     let h = cfg.hidden as u64;
     let ple = cfg.per_layer_input as u64 * cfg.layers.len() as u64;
-    // Each group of 32 U1 weights has 16 bytes of codes and one FP16 scale.
-    let u1_bytes = |weights: u64| weights / 32 * 18;
     // Only materialized U1 weights use compute precision. Ordinary dense weights
     // are stored in 16 bits even when the decoder computes in FP32.
     let dense_bytes = |u1: bool| if u1 && precision == basal_gpu::Precision::F32 { 4u64 } else { 2 };
-    // Max and Expert Compact decode selected rows. Ultra Compact still materializes the tied table.
+    // Metal materializes all U1 matrices, including expert stacks and embeddings.
+    // CUDA keeps 16 bytes of codes and one FP16 scale per group of 32 weights.
+    let u1_bytes =
+        |weights: u64| if basal_gpu::METAL_BACKEND { weights * dense_bytes(true) } else { weights / 32 * 18 };
+    // On CUDA only Max and Expert Compact decode selected rows of the tied table.
     let embedding = h * cfg.vocab as u64;
     let embedding = if gauge.is_some_and(U1Gauge::chunk_long) {
         u1_bytes(embedding)
@@ -379,7 +392,8 @@ fn decoder_bytes(
             bytes.host += table;
         }
     }
-    let fp8 = crate::row_fp8()
+    let fp8 = !basal_gpu::METAL_BACKEND
+        && crate::row_fp8()
         && !gauge.is_some_and(U1Gauge::physical_compact)
         && cfg.text_only
         && cfg.moe.is_none()
@@ -528,14 +542,24 @@ fn execute(
              "Resident decoder matrices excluding file-backed tables, norms and temporary buffers")
         }
         basal_core::architecture::Architecture::Gemma4(cfg)
-            if cfg!(feature = "cuda") && manifest.two_way.is_some() && g.layer_split.is_none() => {
+            if g.layer_split.is_none()
+                && ((cfg!(feature = "cuda") && manifest.two_way.is_some()) || basal_gpu::METAL_BACKEND) => {
             let host_layers = g.model_options.gemma_host_layers.unwrap_or(0);
             report["model"]["gemma_host_layers"] = json!(host_layers);
             let gauge = U1Gauge::load(&dir, cfg)?;
-            let bytes = gemma_decoder_bytes(cfg, gauge.as_ref(), host_layers, precision)?;
-            (bytes, "Lower bounds for CUDA and host decoder matrices. Packed U1 projections, embeddings and experts \
+            let mut bytes = gemma_decoder_bytes(cfg, gauge.as_ref(), host_layers, precision)?;
+            let method = if basal_gpu::METAL_BACKEND && g.media {
+                bytes = bytes.with_metal_encoders(checkpoint_bytes)?;
+                "Metal decoder matrices plus twice the remaining checkpoint bytes for FP32 media encoders."
+            } else if basal_gpu::METAL_BACKEND {
+                "Lower bound for Metal decoder matrices in shared memory. U1 matrices use compute precision. \
+                Other matrices use 16 bits per weight. Excludes VarLoop, norms and temporary buffers."
+            } else {
+                "Lower bounds for CUDA and host decoder matrices. Packed U1 projections, embeddings and experts \
                 use 4.5 bits per weight on CUDA. Host matrices are dense. \
-                Excludes media, VarLoop, norms and temporary buffers.")
+                Excludes media, VarLoop, norms and temporary buffers."
+            };
+            (bytes, method)
         }
         basal_core::architecture::Architecture::Llama(c) => (
             WeightBytes::gpu_only(basal_gpu::estimated_weight_bytes(c, checkpoint_bytes, quantization)?),

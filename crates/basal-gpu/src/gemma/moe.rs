@@ -51,12 +51,16 @@ impl Moe {
                     gate_up: get("experts.gate_up_proj", &[e, gate_up, h])?,
                     down: get("experts.down_proj", &[e, h, i])?,
                 },
+                Some((packed, layer, device)) if device.is_metal() => Experts::Dense {
+                    gate_up: packed.metal_expert_stack(layer, "gate_up_proj", [e, gate_up, h], device)?,
+                    down: packed.metal_expert_stack(layer, "down_proj", [e, h, i], device)?,
+                },
                 #[cfg(feature = "cuda")]
                 Some((packed, layer, device)) => {
                     Experts::Compact(compact::PackedExperts::load(packed, layer, [e, h, i], device)?)
                 }
                 #[cfg(not(feature = "cuda"))]
-                Some(_) => anyhow::bail!("Gemma Expert Compact requires CUDA"),
+                Some(_) => anyhow::bail!("Gemma Expert Compact requires CUDA or Metal"),
             },
             pre_experts: get("pre_feedforward_layernorm_2.weight", &[h])?,
             post_dense: get("post_feedforward_layernorm_1.weight", &[h])?,

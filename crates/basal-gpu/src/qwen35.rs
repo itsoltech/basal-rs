@@ -214,7 +214,7 @@ impl Backend for Qwen35Backend {
     fn describe(&self) -> Value {
         json!({"backend":if self.dev.is_cuda() {"cuda"} else {"metal"},"device":self.device,
             "architecture":"qwen3_5_text","precision":format!("{:?}",self.precision),
-            "implementation":"fused CUDA operations and immutable prefix forks; Candle fallback","recurrent_state":"F32",
+            "implementation":if self.dev.is_metal() {"Candle Metal and immutable prefix forks"} else {"fused CUDA operations and immutable prefix forks; Candle fallback"},"recurrent_state":"F32",
             "attention_products":if self.tensor_attention { "half_input_f32_accumulation_long_context" } else { "F32" },"prefill_chunk":self.chunk,"qualified_short_prefix_forks":self.arbitrary_prefix,"prefix_cache":false,"state_cache":false})
     }
     fn letter_logits(&mut self, rows: &[&Packed], letters: &[&[Vec<u32>]]) -> Result<Vec<Vec<Vec<f32>>>> {

@@ -222,7 +222,7 @@ fn fused_u1() -> bool {
 struct GpuArgs {
     #[command(flatten)]
     model_options: model_options::ModelOptions,
-    /// Enable image/audio processors and native encoders (omni CUDA; BF16/F32 encoders)
+    /// Enable image/audio processors and native encoders (Omni on CUDA or Metal)
     #[arg(long)]
     media: bool,
     /// Option orders: 1, 2, auto or `2le<N>`; default 2 for format 1, 1 for format 2
@@ -312,9 +312,10 @@ impl GpuArgs {
             return Ok(false);
         }
         anyhow::ensure!(
-            cfg!(feature = "cuda") && self.layer_split.is_none() && !self.media,
-            "table offload requires text input on one CUDA GPU"
+            (cfg!(feature = "cuda") || basal_gpu::METAL_BACKEND) && self.layer_split.is_none() && !self.media,
+            "table offload requires text input on one CUDA or Metal GPU"
         );
+        anyhow::ensure!(!self.model_options.is_w8a16() || cfg!(feature = "cuda"), "int8 requires CUDA");
         let enabled = self.model_options.table_offload.as_deref() != Some("auto")
             || omni::auto_table_offload(basal_gpu::gpu_memory(self.device())?.budget_bytes);
         anyhow::ensure!(

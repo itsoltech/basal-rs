@@ -41,9 +41,11 @@ Próby [budżetów CPU, CUDA Graphs i rezydentnych wag FP32](../reports/pico-cpu
 mają osobny raport. Limity 1/2/4/8 wątków nie dały wyraźnej poprawy C1/5080;
 prototypy grafów MLP i globalnego fragmentu FP32 512 nie są częścią profilu.
 Zgodność decyzji nie oznacza identycznych prawdopodobieństw; v2 zwiększa część
-różnic BF16 względem FP32. Metal i pozostałe GPU
-nie mają potwierdzenia runtime'u. Limit pozycji z konfiguracji nie jest
-potwierdzeniem jakości ani pojemności takiego kontekstu.
+różnic BF16 względem FP32. Na [M1 Pro z Metal](../reports/metal-m1-pr44-2026-12-21/README.md)
+domyślny FP32 zachował decyzje w 44 pytaniach i 12 odczytach System One
+przy jednej kolejności opcji. Najdłuższe wejście miało 357 tokenów.
+Silnik oznaczył kalibrację jako `unvalidated`. Zgodność wyborów nie
+potwierdza gwarancji progów ani jakości przy dłuższych wejściach.
 
 Stan konwolucji i rekurencji DeltaNet oraz K/V attention istnieją tylko podczas
 bieżącego wywołania backendu. Wspólny prefiks może być policzony raz;

@@ -474,12 +474,13 @@ pub const EXPERT_ATTENTION_KERNEL: &str = "expert_compact_online_bf16_v1";
 /// also binds its BF16 operand rounding to a versioned kernel for native fits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CompactArithmetic {
+    metal: bool,
     rounded: bool,
     fused_rope: bool,
 }
 
 impl CompactArithmetic {
-    pub(crate) const PUBLISHED: Self = Self { rounded: false, fused_rope: true };
+    pub(crate) const PUBLISHED: Self = Self { metal: false, rounded: false, fused_rope: true };
 
     pub(crate) fn read(fields: &Value) -> Option<Self> {
         if fields["attention_products"] != "F32" {
@@ -489,7 +490,23 @@ impl CompactArithmetic {
             None => false, // The backend only reports an enabled override.
             Some(value) => value.as_bool()?,
         };
-        Some(Self { rounded, fused_rope: fields["fused_rope"].as_bool()? })
+        let fused_rope = fields["fused_rope"].as_bool()?;
+        let metal = match fields.get("backend") {
+            // Fits predating Metal described CUDA arithmetic only.
+            None => false,
+            Some(backend) if backend == "cuda" => false,
+            Some(backend)
+                if backend == "metal"
+                    && fields["u1_gemm"] == "dense"
+                    && !fused_rope
+                    && fields.get("fused_u1").is_none_or(|v| v == false)
+                    && fields.get("row_fp8").is_none_or(|v| v == false) =>
+            {
+                true
+            }
+            _ => return None,
+        };
+        Some(Self { metal, rounded, fused_rope })
     }
 
     /// Build the exact signature from trusted projection settings, including any host MLP layers.
@@ -504,7 +521,11 @@ impl CompactArithmetic {
         if self == Self::PUBLISHED && host.is_none() {
             return Ok(());
         }
-        let mut mode = serde_json::json!({"fused_u1":true, "row_fp8":false});
+        let mut mode = serde_json::json!({"fused_u1":!self.metal, "row_fp8":false});
+        if self.metal {
+            mode["backend"] = "metal".into();
+            mode["u1_gemm"] = "dense".into();
+        }
         if let Some(layers) = host {
             mode["u1_host_mlp_layers"] = layers;
         }

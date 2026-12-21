@@ -700,7 +700,7 @@ pub(crate) fn by_name(name: &str) -> Option<&'static CatalogEntry> {
     CATALOG.iter().find(|m| m.name() == name)
 }
 
-/// These checkpoints require fused CUDA BF16 projections. Ultra Compact retains its optional fused mode.
+/// These checkpoints require BF16 projections (fused on CUDA, dense on Metal). Ultra Compact retains its optional fused mode.
 pub(crate) fn fused_compact(name: &str) -> Option<ModelId> {
     by_name(name).map(|m| m.id).filter(|id| matches!(id, ModelId::Cortex10MaxCompact | ModelId::Cortex10ExpertCompact))
 }
