@@ -600,6 +600,7 @@ pub struct GpuBackend {
     kernels: Kernels,
     numerics: LlamaNumerics,
     /// Fixed before prefix warmup and copied to every execution lane.
+    bielik_attention: bool,
     attention_override: Option<&'static str>,
     /// CUDA: the attention kernel the device rule fixed for the GPU of each stage (by stage): set by the public
     /// loaders ([`DeviceDefaultRule::V1`]) or by the applied plan, before any K/V or lane exists, and copied with
@@ -1699,6 +1700,8 @@ fn check(st: &MmapedSafetensors, name: &str, shape: &[usize]) -> Result<()> {
     Ok(())
 }
 
+const BIELIK_SDPA_MAX: usize = 4096;
+
 impl GpuBackend {
     /// Only called by the validated planned loader, before prefixes, gates or execution lanes exist.
     fn enable_early_exit(&mut self, artifacts: &basal_core::early_exit::ExitArtifacts) -> Result<()> {
@@ -2202,6 +2205,7 @@ impl GpuBackend {
             precision,
             readout,
             kernels,
+            bielik_attention: false,
             attention_override: None,
             attention_defaults: Vec::new(),
             numerics: LlamaNumerics::Ordinary,
@@ -2655,6 +2659,19 @@ impl GpuBackend {
         let ragged_cuda = cfg!(feature = "cuda") && dev.is_cuda();
         // Metal: the same tree units through attn_tree_f32 of kernels.metal (one dispatch per prefix)
         let ragged_metal = cfg!(target_os = "macos") && dev.is_metal() && self.tree_attention();
+        // A two-way unit is one complete, unpadded prompt. Never use Candle
+        // 0.11 causal SDPA: its last partial query tile can overrun K/V.
+        #[cfg(target_os = "macos")]
+        let full = ragged_metal
+            && self.bielik_attention
+            && !capture
+            && !f.metal_units.is_empty()
+            && f.metal_units.iter().all(|u| {
+                u.two_way
+                    && u.past.is_none()
+                    && (2..=BIELIK_SDPA_MAX).contains(&u.q_len)
+                    && u.ranges == [(u.q_off, u.q_len)]
+            });
         let masks: Vec<Tensor> = if ragged_cuda || ragged_metal {
             Vec::new()
         } else {
@@ -2771,7 +2788,7 @@ impl GpuBackend {
             #[cfg(not(feature = "cuda"))]
             let ragged_o: Option<Tensor> = None;
             #[cfg(target_os = "macos")]
-            let ragged_o = if ragged_metal {
+            let ragged_o = if ragged_metal && !full {
                 let pasts: Vec<(&Tensor, &Tensor)> = f
                     .metal_pasts
                     .iter()
@@ -2804,6 +2821,11 @@ impl GpuBackend {
                     }
                 }
                 if ragged_o.is_none() {
+                    #[cfg(target_os = "macos")]
+                    if full {
+                        outs.push(sdpa(&qs, &ks, &vs, None, false, scale, 1.0)?);
+                        continue;
+                    }
                     outs.push(self.attention(&qs, &ks, &vs, &masks[si], scale)?);
                 }
             }
@@ -4076,6 +4098,7 @@ impl Backend for GpuBackend {
             precision: self.precision,
             readout: self.readout,
             kernels: self.kernels,
+            bielik_attention: self.bielik_attention,
             attention_override: self.attention_override,
             attention_defaults: self.attention_defaults.clone(),
             numerics: self.numerics,
@@ -4302,6 +4325,14 @@ impl Backend for GpuBackend {
                     .into();
             d["kernels"] = "basal-llama-think-bf16-pointwise.1: bias epilogue before final BF16 store, BF16 q/k stores, f32 SiLU through up multiply, unrounded interior residual; no parity guarantee".into();
         }
+        if self.bielik_attention {
+            d["metal_path"] = crate::plan::MetalPath::BielikAttention.id().into();
+            d["attention_kernel"] = "sdpa_or_attn_tree_f32".into();
+            d["attention"] = format!(
+                "F32 SDPA per complete two-way sequence (2..={BIELIK_SDPA_MAX} tokens), tree attention otherwise"
+            )
+            .into();
+        }
         // `none` keeps the description above unchanged
         if let Some(heads) = self.head().ok().and_then(|h| h.exits.as_ref()) {
             d["early_exit"] = basal_core::early_exit::profile(&heads.caps);
@@ -4358,7 +4389,21 @@ impl Backend for GpuBackend {
         ensure!(!self.lineage.health.is_lost(), LOST);
         let owners = self.gate_owners();
         let mut gates = StageGates::new(&owners);
-        let result = self.letter_logits_gated(&mut gates, rows, letters);
+        // Keep attention independent of neighbours in a mixed batch. The
+        // projection and readout stay batched across adjacent rows of one kind.
+        let full = |r: &Packed| r.two_way && (2..=BIELIK_SDPA_MAX).contains(&r.ids.len());
+        let result = if self.bielik_attention
+            && rows.len() == letters.len()
+            && rows.windows(2).any(|w| full(w[0]) != full(w[1]))
+        {
+            rows.chunk_by(|a, b| full(a) == full(b)).try_fold(Vec::with_capacity(rows.len()), |mut out, group| {
+                let codes = &letters[out.len()..out.len() + group.len()];
+                out.extend(self.letter_logits_gated(&mut gates, group, codes)?);
+                Ok(out)
+            })
+        } else {
+            self.letter_logits_gated(&mut gates, rows, letters)
+        };
         gates.end(result)
     }
 }

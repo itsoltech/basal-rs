@@ -425,6 +425,8 @@ static GEMMA_TWO_WAY: Profile = gemma(
     },
 );
 
+static METAL_BIELIK_MINI: Profile = Profile { id: basal_gpu::plan::METAL_BIELIK_MINI, ..LLAMA_GENERIC };
+
 // Mini Preview has the same dimensions, but is a separate checkpoint.
 static METAL_OMNI_MINI: Profile = Profile { id: basal_gpu::plan::METAL_OMNI_MINI, ..GEMMA_TWO_WAY };
 
@@ -546,7 +548,7 @@ pub static CATALOG: [CatalogEntry; 26] = [
         "Remek/basal-3.0-mini",
         "a05d0ba2b6da4ba370a0f95c9a51c2dcb8db3a5d",
         9.52,
-        &LLAMA_GENERIC,
+        if basal_gpu::METAL_BACKEND && cfg!(target_arch = "aarch64") { &METAL_BIELIK_MINI } else { &LLAMA_GENERIC },
     ),
     entry(
         ModelId::Basal30Max,

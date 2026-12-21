@@ -867,11 +867,15 @@ impl std::error::Error for PlanError {
 /// Dedicated catalog profile for the measured Omni 2.0 Mini checkpoint.
 pub const METAL_OMNI_MINI: &str = "omni-2.0-mini-metal.v1";
 
+/// Catalog profile for the two-way Bielik 3.0 Mini checkpoint.
+pub const METAL_BIELIK_MINI: &str = "bielik-3.0-mini-metal.v1";
+
 /// Only these Metal paths change rounding relative to the original Candle graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MetalPath {
     NanoReadout,
     MiniReadout,
+    BielikAttention,
     PicoRecurrence,
 }
 
@@ -887,6 +891,17 @@ impl MetalPath {
             return None;
         }
         match (arch, rule, o.precision) {
+            #[cfg(target_os = "macos")]
+            (Architecture::Llama(c), DispatchRule::LlamaV1 { .. }, Precision::F16)
+                if profile == METAL_BIELIK_MINI
+                    && (c.num_layers, c.hidden, c.intermediate) == (60, 2048, 11008)
+                    && (c.heads, c.kv_heads, c.head_dim) == (16, 2, 128)
+                    && !DiagnosticOverrides::process().att_present()
+                    && DiagnosticOverrides::process().att_sg().is_none()
+                    && crate::metal_info().is_some_and(|(name, _)| name == "Apple M1 Pro") =>
+            {
+                Some(Self::BielikAttention)
+            }
             (Architecture::Gemma4(c), DispatchRule::GemmaTwoWayV1, Precision::Bf16 | Precision::F16)
                 if !c.text_only && !c.unified && c.moe.is_none() && c.sliding_window == 512 =>
             {
@@ -916,6 +931,7 @@ impl MetalPath {
         match self {
             Self::NanoReadout => "nano-last-token.v2",
             Self::MiniReadout => "mini-last-token.v3",
+            Self::BielikAttention => "bielik-sdpa.v1",
             Self::PicoRecurrence => "pico-deltanet.v3",
         }
     }
