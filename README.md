@@ -138,7 +138,7 @@ wejścia JSONL. [Batch API](docs/BATCHES.md#zmiana-wersji-planera) nadal używa 
 | Basal Omni 2.0 Nano, Mini Preview, Mini i Max | Gemma 4 i Unified z odczytem dwukierunkowym. [Konfiguracja](docs/UPSTREAM_3.0.md) |
 | Basal Cortex 1.0 Max, Edge, Expert, Expert Edge, Ultra, Ultra Edge i Ultra Compact | Adaptacyjny VarLoop, eksperci MoE i wagi U1. [Wymagania i ograniczenia](docs/UPSTREAM_3.0.md) |
 | Basal Cortex 1.0 Max Compact i Expert Compact | [Uruchomienie](docs/UPSTREAM_3.0.md#max-compact-i-expert-compact) na jednym GPU z BF16 (CUDA lub Metal). Tylko tekst. Porównania z upstream BF16 dla [Max](reports/upstream-306-2026-12-14/README.md) i [Expert](reports/compact-numerics-2026-12-14/README.md). |
-| `Remek/basal-omni-pico` (0.8B), alias `pico` | tekstowy Qwen3.5; CUDA RTX 4060: decyzje zgodne z upstream FP32 w zbadanych zestawach; Metal niepotwierdzony; [użycie i ograniczenia](docs/PICO.md), [zgodność](reports/pico-rtx4060-2026-10-26/README.md), [wydajność v2 i różnice BF16](reports/pico-speed-rtx4060-2026-10-26/README.md), [C1 5k w v3](reports/pico-long-c1-rtx4060-2026-10-26/README.md) |
+| `Remek/basal-omni-pico` (0.8B), alias `pico` | tekstowy Qwen3.5; CUDA RTX 4060: decyzje zgodne z upstream FP32 w zbadanych zestawach; [Metal M1 Pro, 56/56 zgodnych decyzji w FP32](reports/metal-m1-pr44-2026-12-21/README.md); [użycie i ograniczenia](docs/PICO.md), [zgodność](reports/pico-rtx4060-2026-10-26/README.md), [wydajność v2 i różnice BF16](reports/pico-speed-rtx4060-2026-10-26/README.md), [C1 5k w v3](reports/pico-long-c1-rtx4060-2026-10-26/README.md) |
 | `Remek/basal-1.5-max` (11B), rewizja `be1b5ee7` | CUDA, Metal ([M2 Max](reports/metal-m2-max-1.5/README.md), [M1 Pro](reports/metal-m1-pro-1.5/README.md)) |
 | `Remek/basal-1.5-4.5B`, rewizja `784a683b` | CUDA ([zgodność](reports/compat-1.5-small/README.md), [wydajność](reports/perf-1.5-small/README.md)), Metal ([M2 Max](reports/metal-m2-max-1.5/README.md), [M1 Pro](reports/metal-m1-pro-1.5/README.md)) |
 | `Remek/basal-1.5-mini` (1.5B), rewizja `1978d070` | CUDA ([zgodność](reports/compat-1.5-small/README.md), [wydajność](reports/perf-1.5-small/README.md)), Metal ([M2 Max](reports/metal-m2-max-1.5/README.md), [M1 Pro](reports/metal-m1-pro-1.5/README.md)) |
@@ -309,6 +309,7 @@ pojedynczo, w partii i pod obciążeniem HTTP).
 
 [Uruchamianie nowych modeli na Metal](docs/UPSTREAM_3.0.md#apple-silicon)
 obejmuje Bielika 3.0, Omni i Cortex. Obsługa Gemmy na Macu jest eksperymentalna.
+Na M1 Pro sprawdziliśmy [krótkie wejścia tekstowe w Omni 2.0 Nano i Pico](reports/metal-m1-pr44-2026-12-21/README.md).
 Poniższe pomiary dotyczą starszych modeli.
 
 Apple Silicon (Metal), pojedyncza decyzja (mediana, metodyka basal-bench)

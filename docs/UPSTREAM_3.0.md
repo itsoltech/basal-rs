@@ -32,8 +32,11 @@ safetensors z tabelami na hoście, konfigurację YAML oraz dobór kalibracji.
 
 W [kompilacji z bieżących źródeł](../README.md#budowanie) macOS wybiera Metal
 i urządzenie 0. Poniższe polecenia uruchamiają osobne serwery. Obsługa nowych
-modeli na Macu jest eksperymentalna. Nie potwierdziliśmy jeszcze wyników,
-wydajności ani wymaganej pamięci na sprzęcie Apple.
+modeli na Macu jest eksperymentalna. Na [M1 Pro z 32 GiB RAM](../reports/metal-m1-pr44-2026-12-21/README.md)
+potwierdziliśmy zgodność decyzji z upstream FP32 dla krótkich tekstów w Nano
+z tabelami na hoście (48/48) i w Pico (56/56). Próba nie obejmowała mediów,
+Cortex, Bielika 3.0 ani pozostałych wariantów Omni. Nie mierzyliśmy wydajności
+ani minimalnej ilości pamięci potrzebnej do uruchomienia modeli na Macu.
 
 ```sh
 basal serve --model 3.0-mini
