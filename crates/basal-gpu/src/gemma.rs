@@ -140,6 +140,7 @@ pub struct GemmaBackend {
     precision: Precision,
     attention_dtype: DType,
     ops: GemmaOps,
+    metal_readout: bool,
     readout: Readout,
     gate: Option<(Arc<Gate>, WorkClass)>,
     /// Stop token of background work (the controller's; following stages are driven by it).
@@ -578,6 +579,7 @@ impl GemmaBackend {
             precision,
             attention_dtype: DType::F32,
             ops: GemmaOps::Reference,
+            metal_readout: false,
             readout,
             gate: None,
             stop: None,
@@ -727,6 +729,7 @@ impl GemmaBackend {
             return Err(crate::InferenceConfigError::PlanMismatch("stage count"));
         }
         self.apply_stage_policy(&stages[0]);
+        self.metal_readout = plan.metal_path == Some(crate::plan::MetalPath::NanoReadout);
         for (stage, policy) in self.following.iter_mut().zip(&stages[1..]) {
             stage.apply_stage_policy(policy);
         }
@@ -1397,7 +1400,8 @@ impl GemmaBackend {
             let window = if c.sliding { self.cfg.sliding_window } else { 0 };
             return Ok(crate::gemma_ops::expert_attention(q, &kv.k, &kv.v, window, mask.two_way)?);
         }
-        let group_readout = self.packed_experts
+        let group_readout = (self.metal_readout && mask.last_only)
+            || self.packed_experts
             || (self.chunk_long && k_len > Self::LONG_PROMPT)
             || (self.ops.is_omni() && !mask.two_way);
         if group_readout && batch == 1 && n == 1 && c.heads > c.kv_heads {
@@ -1642,8 +1646,10 @@ impl GemmaBackend {
             && media.is_none()
             && prompt.total_tokens > 2 * self.ops.prefill_chunk()
             && prompt.total_tokens <= Self::OMNI_DOCUMENT_LIMIT;
-        let collapse = self.ops.is_omni()
-            && (prompt.two_way || document)
+        // Once every K/V source has run, the remaining layers only update the
+        // selected query. They still attend to the full prompt at its original positions.
+        let collapse = ((self.ops.is_omni() && (prompt.two_way || document))
+            || (self.metal_readout && prompt.two_way && batch == 1 && tokens <= self.cfg.sliding_window))
             && media.is_none()
             && (2..=Self::OMNI_LONG_LIMIT).contains(&tokens)
             && self.range.len() == self.cfg.layers.len();
@@ -2419,6 +2425,9 @@ impl Backend for GemmaBackend {
             "gemm":if metal {"Candle Metal"} else {"covered invariant table shapes share a GEMM; otherwise fixed per-prompt GEMMs"},
             "readout":"FP32 code rows, final logit softcap", "state_cache":false,
             "encoder_weights":if metal {"F32"} else {"BF16"}, "encoder_compute":format!("{:?}",self.encoder_dtype())});
+        if self.metal_readout {
+            description["metal_path"] = json!(crate::plan::MetalPath::NanoReadout.id());
+        }
         if let Some(limits) = self.two_way {
             description["two_way"] = json!({"max_prompt":limits.max_prompt,"max_record":limits.max_record,
                 "global_attention":"whole prompt excluding padding", "sliding_attention":"causal text",
@@ -2514,6 +2523,7 @@ impl Backend for GemmaBackend {
             precision: self.precision,
             attention_dtype: self.attention_dtype,
             ops: self.ops,
+            metal_readout: self.metal_readout,
             readout: self.readout,
             gate: None,
             stop: None,

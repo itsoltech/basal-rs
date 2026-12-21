@@ -864,6 +864,55 @@ impl std::error::Error for PlanError {
     }
 }
 
+/// Only these Metal paths change rounding relative to the original Candle graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MetalPath {
+    NanoReadout,
+    PicoRecurrence,
+}
+
+impl MetalPath {
+    fn select(arch: &Architecture, rule: &DispatchRule, o: &PlanOptions) -> Option<Self> {
+        if !crate::METAL_BACKEND
+            || !cfg!(target_arch = "aarch64")
+            || o.kernels != Kernels::Fused
+            || o.mode != InferenceMode::Auto
+            || o.reproducibility == Reproducibility::Pinned
+            || o.quantization != Quantization::None
+        {
+            return None;
+        }
+        match (arch, rule, o.precision) {
+            (Architecture::Gemma4(c), DispatchRule::GemmaTwoWayV1, Precision::Bf16 | Precision::F16)
+                if !c.text_only
+                    && !c.unified
+                    && c.moe.is_none()
+                    && c.hidden == 1536
+                    && c.layers.len() == 35
+                    && c.sliding_window == 512 =>
+            {
+                Some(Self::NanoReadout)
+            }
+            (Architecture::Qwen35(c), DispatchRule::Qwen35V4, Precision::F32)
+                if c.layers.len() == 24
+                    && c.linear_value_heads == 16
+                    && c.linear_key_dim == 128
+                    && c.linear_value_dim == 128 =>
+            {
+                Some(Self::PicoRecurrence)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::NanoReadout => "nano-last-token.v1",
+            Self::PicoRecurrence => "pico-deltanet.v1",
+        }
+    }
+}
+
 /// The frozen plan of one model instance. Invariants: the policy matches the family and stage count of the
 /// instance it was frozen for; with [`Reproducibility::Pinned`] the GEMM table is bundled or pinned by digest and
 /// a Llama GEMM fallback is [`GemmFallback::Refused`].
@@ -874,6 +923,7 @@ pub struct ResolvedExecutionPlan {
     rule: &'static str,
     options: PlanOptions,
     policy: ExecutionPolicy,
+    pub(crate) metal_path: Option<MetalPath>,
     gemm: GemmPolicy,
     overrides: DiagnosticOverrides,
     gpus: Value,
@@ -986,6 +1036,7 @@ impl ResolvedExecutionPlan {
             profile: profile.to_string(),
             kernel_set,
             rule: rule.id(),
+            metal_path: MetalPath::select(arch, rule, &options),
             options,
             policy,
             gemm: GemmPolicy { table, fallback },
@@ -1040,6 +1091,10 @@ impl ResolvedExecutionPlan {
     /// Canonical JSON of every input of the plan's decisions (no paths: the GEMM table is named by digest).
     pub fn identity(&self) -> Value {
         let o = &self.options;
+        let mut policy = self.policy.identity();
+        if let Some(path) = self.metal_path {
+            policy["metal_path"] = json!(path.id());
+        }
         json!({
             "schema": PLAN_SCHEMA,
             "profile": self.profile,
@@ -1052,7 +1107,7 @@ impl ResolvedExecutionPlan {
             "quantization": o.quantization.as_str(),
             "reproducibility": match o.reproducibility { Reproducibility::Adaptive => "adaptive", Reproducibility::Pinned => "pinned" },
             "gpus": self.gpus,
-            "policy": self.policy.identity(),
+            "policy": policy,
             "gemm": {
                 "table": self.gemm.table.as_ref().map(|t| json!({"sha256": t.digest, "provenance": t.provenance.as_str()})),
                 "fallback": match self.gemm.fallback { GemmFallback::RuntimeTiming => "runtime_timing", GemmFallback::FixedPerPrompt => "fixed_per_prompt", GemmFallback::Batched => "batched", GemmFallback::Refused => "refused", GemmFallback::NotApplicable => "not_applicable" },

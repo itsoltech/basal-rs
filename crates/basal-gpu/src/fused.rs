@@ -246,6 +246,67 @@ fn no_cpu() -> Result<(CpuStorage, Shape)> {
     candle_core::bail!("fused kernels run on Metal or CUDA only")
 }
 
+/// The stored state is [head, value, key]. Only the zero initial state
+/// and outputs of this operation are used as recurrent inputs.
+#[cfg(target_os = "macos")]
+pub(crate) struct PicoDelta;
+
+#[cfg(target_os = "macos")]
+impl CustomOp3 for PicoDelta {
+    fn name(&self) -> &'static str {
+        "pico_delta_f32"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        no_cpu()
+    }
+
+    fn metal_fwd(
+        &self,
+        qkv: &MetalStorage,
+        ql: &Layout,
+        gates: &MetalStorage,
+        gl: &Layout,
+        state: &MetalStorage,
+        sl: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        use objc2_metal::MTLComputePipelineState;
+        let dev = qkv.device();
+        let (planes, n, heads, dim) = ql.shape().dims4()?;
+        if (planes, heads, dim) != (3, 16, 128)
+            || !(1..=crate::qwen35::CHUNK).contains(&n)
+            || gl.shape().dims() != [2, n, heads]
+            || sl.shape().dims() != [heads, dim, dim]
+            || [qkv, gates, state].iter().any(|s| s.dtype() != DType::F32 || s.device().id() != dev.id())
+        {
+            candle_core::bail!("Pico DeltaNet: incompatible shapes, dtype or device");
+        }
+        let pipeline = metal::pipeline(dev, self.name())?;
+        if pipeline.as_ref().threadExecutionWidth() != 32 || pipeline.max_total_threads_per_threadgroup() < 256 {
+            candle_core::bail!("Pico DeltaNet requires 32-lane SIMD groups and 256 threads per threadgroup");
+        }
+        let total = (n + dim) * heads * dim;
+        let out = dev.new_buffer_builder().with_size_for(total, DType::F32).with_label(self.name()).build()?;
+        launch(
+            dev,
+            self.name(),
+            &[(qkv, contiguous(ql, "qkv")?), (gates, contiguous(gl, "gates")?), (state, contiguous(sl, "state")?)],
+            &out,
+            &[n as u32],
+            heads * dim * 32,
+        )?;
+        Ok((MetalStorage::new(out, dev.clone(), total, DType::F32), Shape::from((n + dim, heads, dim))))
+    }
+}
+
 // Declared after `by_dtype!` and `view!`, which the Qwen3.5 operations use through textual macro scope.
 #[cfg(feature = "cuda")]
 mod qwen35;

@@ -161,6 +161,16 @@ impl Qwen35Backend {
     /// tensor per token) and the final state.
     fn recur(&self, p: &Prepared, mut recurrent: Tensor, gates: &mut StageGates<'_>) -> Result<(Vec<Tensor>, Tensor)> {
         let c = &self.cfg;
+        #[cfg(target_os = "macos")]
+        if self.metal_recurrence {
+            gates.checkpoint()?;
+            let n = p.q.dim(0)?;
+            let qkv = Tensor::stack(&[&p.q, &p.k, &p.v], 0)?;
+            let params = Tensor::stack(&[&p.decay, &p.beta], 0)?;
+            let out = qkv.apply_op3_no_bwd(&params, &recurrent, &crate::fused::PicoDelta)?;
+            let next = out.narrow(0, n, 128)?.reshape(recurrent.shape())?;
+            return Ok((vec![out.narrow(0, 0, n)?], next));
+        }
         #[cfg(feature = "cuda")]
         if self.dev.is_cuda() && c.linear_key_dim == 128 && c.linear_value_dim == 128 {
             gates.checkpoint()?;

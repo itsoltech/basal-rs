@@ -249,3 +249,38 @@ kernel void attn_tree_f32(device const float *qkv [[buffer(0)]], device const fl
             *(device float2 *)(dst + c * 8) = float2(of[c].thread_elements()[0] * inv, of[c].thread_elements()[1] * inv);
     }
 }
+
+// Pico DeltaNet. Each 32-lane SIMD group owns one value column and
+// keeps its 128 key coefficients in registers through the whole chunk.
+// State is [head, value, key] between calls, including immutable prefix forks.
+kernel void pico_delta_f32(device const float *qkv [[buffer(0)]],
+                           device const float *gates [[buffer(1)]],
+                           device const float *initial [[buffer(2)]],
+                           device float *out [[buffer(3)]],
+                           constant uint &tokens [[buffer(4)]],
+                           uint id [[thread_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    const uint column = id / 32;
+    const uint head = column / 128, value = column % 128;
+    const uint plane = tokens * 16 * 128;
+    const uint row = column * 128 + lane;
+    float4 state(initial[row], initial[row + 32], initial[row + 64], initial[row + 96]);
+    for (uint t = 0; t < tokens; ++t) {
+        const uint g = t * 16 + head;
+        const uint pos = g * 128 + value;
+        device const float *q = qkv + g * 128 + lane;
+        device const float *k = q + plane;
+        float4 key(k[0], k[32], k[64], k[96]);
+        float4 query(q[0], q[32], q[64], q[96]);
+        state *= gates[g];
+        float memory = simd_sum(dot(state, key));
+        float delta = (qkv[2 * plane + pos] - memory) * gates[tokens * 16 + g];
+        state += key * delta;
+        float result = simd_sum(dot(state, query));
+        if (lane == 0) out[pos] = result;
+    }
+    out[plane + row] = state.x;
+    out[plane + row + 32] = state.y;
+    out[plane + row + 64] = state.z;
+    out[plane + row + 96] = state.w;
+}
