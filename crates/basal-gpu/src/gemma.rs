@@ -907,8 +907,13 @@ impl GemmaBackend {
             if let (Some(ple), Some(gate), Some(proj), Some(w)) = (ple, &l.ple_gate, &l.ple_projection, &l.ple_norm) {
                 let gate = self.linear(&x, gate)?;
                 let up = ple.narrow(2, i, 1)?.squeeze(2)?;
-                let signal =
-                    if self.two_way.is_some() { self.gelu_mul(&gate, &up, false)? } else { (self.gelu(&gate)? * up)? };
+                let signal = if mini && gate.dtype() == DType::F16 {
+                    self.gelu_mul(&gate, &up.contiguous()?, true)?
+                } else if self.two_way.is_some() {
+                    self.gelu_mul(&gate, &up, false)?
+                } else {
+                    (self.gelu(&gate)? * up)?
+                };
                 x = (x + self.block_norm(&self.linear(&signal, proj)?, Some(w), mini)?)?;
             }
             self.layer_scale(&x, &l.scalar)
@@ -950,6 +955,24 @@ impl GemmaBackend {
                 let w = w.to_dtype(x.dtype())?;
                 return Ok(crate::cublaslt::matmul_nt(lt, &x.contiguous()?.reshape((batch * n, k))?, &w)?
                     .reshape((batch, n, out))?);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if self.metal_readout == Some(MetalPath::MiniReadout)
+            && batch == 1
+            && x.dtype() == DType::F16
+            && w.dtype() == DType::F16
+            && x.is_contiguous()
+            && w.is_contiguous()
+        {
+            let (_, rows, k) = x.dims3()?;
+            let n = w.dim(0)?;
+            // Keep Candle's GEMV for the single readout. A 32-row tile
+            // avoids half-empty 64-row groups on a short final tile.
+            if (32..=Self::OMNI_LONG_LIMIT).contains(&rows) && k >= 512 && n >= 512 {
+                let tile = if (1..=32).contains(&(rows % 64)) { (32, 64, 16, 1, 2) } else { (64, 32, 32, 2, 2) };
+                let cfg = crate::gemm::GemmConfig::new(tile, i32::from(rows >= 256));
+                return Ok(crate::gemm::gemm_nt(&x.reshape((rows, k))?, w, cfg)?.reshape((1, rows, n))?);
             }
         }
         if self.optimized() && self.two_way.is_some() {
@@ -1547,6 +1570,17 @@ impl GemmaBackend {
             .reshape((batch, n, c.heads * c.head_dim))?)
     }
 
+    fn mini_prompt(&self, prompt: Prompt<'_>, batch: usize, tokens: usize, readouts: &[usize]) -> bool {
+        self.metal_readout == Some(MetalPath::MiniReadout)
+            && tokens <= Self::OMNI_LONG_LIMIT
+            && !self.chunk_long
+            && self.weights.get().varloop.is_none()
+            && batch == 1
+            && prompt.media.is_none()
+            && prompt.padding.is_none()
+            && readouts == [tokens - 1]
+    }
+
     #[expect(clippy::too_many_arguments, reason = "validated prompt dimensions, continuation and stage execution")]
     fn step(
         &self,
@@ -1646,7 +1680,8 @@ impl GemmaBackend {
                 };
                 let context = scaled(self.linear(&x, proj)?, (self.cfg.hidden as f64).sqrt().recip())?
                     .reshape(identity.shape())?;
-                let sum = (self.decoder_norm(&context, Some(w), self.cfg.rms_eps)? + identity)?;
+                let mini = dt == DType::F16 && self.mini_prompt(prompt, batch, n, readouts);
+                let sum = (self.block_norm(&context, Some(w), mini)? + identity)?;
                 Some(scaled(sum, std::f64::consts::FRAC_1_SQRT_2)?)
             } else {
                 None
@@ -1741,14 +1776,7 @@ impl GemmaBackend {
         let (batch, tokens, _) = x.dims3()?;
         // Two-way prompts use at most 4096 keys. Causal chunks also have a
         // prefix, so bound their global score tiles separately below.
-        let mini = self.metal_readout == Some(MetalPath::MiniReadout)
-            && tokens <= Self::OMNI_LONG_LIMIT
-            && !self.chunk_long
-            && self.weights.get().varloop.is_none()
-            && batch == 1
-            && media.is_none()
-            && prompt.padding.is_none()
-            && readouts == [tokens - 1];
+        let mini = self.mini_prompt(prompt, batch, tokens, readouts);
         // One causal sequence per chunk. Only producers populate the cache.
         let omni = self.ops.is_omni() || mini;
         let document = omni && !prompt.two_way && batch == 1 && readouts == [tokens - 1] && (offset > 0 || cache_next);
@@ -2573,6 +2601,7 @@ impl Backend for GemmaBackend {
             if path == MetalPath::MiniReadout {
                 description["softmax"] = json!("F32 with positional masks on Mini tiles, dense masks on fallback");
                 if self.precision == Precision::F16 {
+                    description["gemm"] = json!("Candle Metal with Mini Steel projection tiles");
                     description["attention_products"] = json!("F16 on Mini tiles, F32 on readout and fallback");
                 }
             }

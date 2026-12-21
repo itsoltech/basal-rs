@@ -930,7 +930,7 @@ impl MetalPath {
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::NanoReadout => "nano-last-token.v2",
-            Self::MiniReadout => "mini-last-token.v7",
+            Self::MiniReadout => "mini-last-token.v8",
             Self::BielikAttention => "bielik-sdpa.v2",
             Self::PicoRecurrence => "pico-deltanet.v3",
         }
@@ -1118,6 +1118,9 @@ impl ResolvedExecutionPlan {
         let mut policy = self.policy.identity();
         if let Some(path) = self.metal_path {
             policy["metal_path"] = json!(path.id());
+            if path == MetalPath::MiniReadout && o.precision == Precision::F16 {
+                policy["mini_tile_products"] = json!("f16_with_f32_accumulation");
+            }
         }
         json!({
             "schema": PLAN_SCHEMA,
