@@ -64,6 +64,16 @@ mod metal {
         }
     }
 
+    // A row spans exactly one SIMD group. launch uses groups of 256 threads.
+    pub(super) fn check_simd(dev: &candle_core::MetalDevice, name: &str) -> Result<()> {
+        use objc2_metal::MTLComputePipelineState;
+        let p = pipeline(dev, name)?;
+        if p.as_ref().threadExecutionWidth() != 32 || p.max_total_threads_per_threadgroup() < 256 {
+            candle_core::bail!("{name} requires 32-lane SIMD groups and 256 threads per threadgroup");
+        }
+        Ok(())
+    }
+
     /// One thread per element of `total`.
     pub fn launch(
         dev: &candle_core::MetalDevice,
@@ -318,7 +328,6 @@ impl CustomOp3 for PicoDelta {
         state: &MetalStorage,
         sl: &Layout,
     ) -> Result<(MetalStorage, Shape)> {
-        use objc2_metal::MTLComputePipelineState;
         let dev = qkv.device();
         let (planes, n, heads, dim) = ql.shape().dims4()?;
         if (planes, heads, dim) != (3, 16, 128)
@@ -329,10 +338,7 @@ impl CustomOp3 for PicoDelta {
         {
             candle_core::bail!("Pico DeltaNet: incompatible shapes, dtype or device");
         }
-        let pipeline = metal::pipeline(dev, self.name())?;
-        if pipeline.as_ref().threadExecutionWidth() != 32 || pipeline.max_total_threads_per_threadgroup() < 256 {
-            candle_core::bail!("Pico DeltaNet requires 32-lane SIMD groups and 256 threads per threadgroup");
-        }
+        metal::check_simd(dev, self.name())?;
         let total = (n + dim) * heads * dim;
         let out = dev.new_buffer_builder().with_size_for(total, DType::F32).with_label(self.name()).build()?;
         launch(
@@ -500,20 +506,20 @@ pub(crate) fn residual_rmsnorm(
     Ok((out.get(0)?, out.get(1)?))
 }
 
-/// [`residual_rmsnorm`] as its one `[2, M, H]` buffer (x in row 0, normed in row 1), contiguous from offset 0: the
+/// Residual and RMSNorm in one `[2, M, H]` buffer (x in row 0, normed in row 1), contiguous from offset 0: the
 /// activations a layer split moves to the next GPU in one copy.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", target_os = "macos"))]
 pub fn residual_rmsnorm_buf(x: &Tensor, y: &Tensor, b: &Tensor, alpha: &Tensor, eps: f32) -> Result<Tensor> {
     x.apply_op3_no_bwd(y, b, &ResidualRmsNorm { alpha: alpha.clone(), eps })
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", target_os = "macos"))]
 struct ResidualRmsNorm {
     alpha: Tensor,
     eps: f32,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", target_os = "macos"))]
 impl CustomOp3 for ResidualRmsNorm {
     fn name(&self) -> &'static str {
         "residual-rmsnorm"
@@ -529,6 +535,52 @@ impl CustomOp3 for ResidualRmsNorm {
     ) -> Result<(CpuStorage, Shape)> {
         no_cpu()
     }
+    #[cfg(target_os = "macos")]
+    fn metal_fwd(
+        &self,
+        x: &MetalStorage,
+        xl: &Layout,
+        y: &MetalStorage,
+        yl: &Layout,
+        bias: &MetalStorage,
+        bl: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        let (m, h) = xl.shape().dims2()?;
+        let dev = x.device();
+        let (weights, al) = self.alpha.storage_and_layout();
+        let candle_core::Storage::Metal(alpha) = &*weights else {
+            candle_core::bail!("Bielik RMSNorm weights must be on Metal");
+        };
+        if h != 2048
+            || !(1..=u32::MAX as usize / 4096).contains(&m)
+            || yl.dims() != [m, h]
+            || bl.dims() != [h]
+            || al.dims() != [h]
+            || [x, y, bias, alpha].iter().any(|s| s.dtype() != DType::F16 || s.device().id() != dev.id())
+        {
+            candle_core::bail!("Bielik residual RMSNorm: incompatible shapes, dtype or device");
+        }
+        let name = "bielik_residual_f16";
+        metal::check_simd(dev, name)?;
+        let len = 2 * m * h;
+        let out = dev.new_buffer_builder().with_size_for(len, DType::F16).with_label(name).build()?;
+        launch(
+            dev,
+            name,
+            &[
+                (x, contiguous(xl, "x")?),
+                (y, contiguous(yl, "y")?),
+                (bias, contiguous(bl, "bias")?),
+                (alpha, contiguous(al, "alpha")?),
+            ],
+            &out,
+            &[(m * h) as u32, self.eps.to_bits()],
+            m * 32,
+        )?;
+        Ok((MetalStorage::new(out, dev.clone(), len, DType::F16), Shape::from((2, m, h))))
+    }
+
+    #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
         x: &CudaStorage,

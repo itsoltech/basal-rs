@@ -297,3 +297,22 @@ kernel void pico_delta_f32(device const float *qkv [[buffer(0)]],
     out[plane + row + 64] = state.z;
     out[plane + row + 96] = state.w;
 }
+
+// One SIMD group per 2048-wide row. Keep the two FP16 rounding points of
+// bias_residual, then the FP16 scale and affine products of Candle Metal.
+kernel void bielik_residual_f16(device const half *x [[buffer(0)]], device const half *y [[buffer(1)]],
+                                device const half *bias [[buffer(2)]], device const half *alpha [[buffer(3)]],
+                                device half *out [[buffer(4)]], constant uint &plane [[buffer(5)]],
+                                constant float &eps [[buffer(6)]], uint id [[thread_position_in_grid]]) {
+    uint base = (id / 32) * 2048;
+    float sum = 0.f;
+    for (uint j = id % 32; j < 2048; j += 32) {
+        half projected = half(float(y[base + j]) + float(bias[j]));
+        half v = half(float(x[base + j]) + float(projected));
+        out[base + j] = v;
+        sum += float(v) * float(v);
+    }
+    half scale = half(rsqrt(simd_sum(sum) / 2048.f + eps));
+    for (uint j = id % 32; j < 2048; j += 32)
+        out[plane + base + j] = (out[base + j] * scale) * alpha[j];
+}
