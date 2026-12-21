@@ -933,7 +933,7 @@ impl MetalPath {
 
     pub(crate) fn id(self) -> &'static str {
         match self {
-            Self::BielikMini => "bielik-residual.v1",
+            Self::BielikMini => "bielik-residual.v2",
             Self::NanoReadout => "nano-last-token.v2",
             Self::MiniReadout => "mini-last-token.v2",
             Self::PicoRecurrence => "pico-deltanet.v3",

@@ -64,7 +64,7 @@ mod metal {
         }
     }
 
-    // A row spans exactly one SIMD group. launch uses groups of 256 threads.
+    // These kernels rely on 32-lane SIMD groups and a launch width of 256 threads.
     pub(super) fn check_simd(dev: &candle_core::MetalDevice, name: &str) -> Result<()> {
         use objc2_metal::MTLComputePipelineState;
         let p = pipeline(dev, name)?;
@@ -628,7 +628,7 @@ impl CustomOp3 for ResidualRmsNorm {
             ],
             &out,
             &[(m * h) as u32, self.eps.to_bits()],
-            m * 32,
+            m * 256,
         )?;
         Ok((MetalStorage::new(out, dev.clone(), len, DType::F16), Shape::from((2, m, h))))
     }

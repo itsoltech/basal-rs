@@ -2919,7 +2919,7 @@ impl GpuBackend {
     }
 
     /// `x + (y + b)` and its RMSNorm with `ln`. Fused on CUDA and in the Metal Bielik Mini
-    /// path, where the SIMD reduction changes summation order relative to Candle.
+    /// path, which reduces each row in one threadgroup.
     fn residual_norm(
         &self,
         dev: &Device,
