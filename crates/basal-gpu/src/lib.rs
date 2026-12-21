@@ -2632,6 +2632,19 @@ impl GpuBackend {
         Ok(out)
     }
 
+    #[cfg(target_os = "macos")]
+    fn bielik_sdpa(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool, scale: f32) -> Result<Tensor> {
+        // Candle 0.11 causal attention rounds K/V reads up to the end of
+        // the Q tile (32 rows for D=128; K/V tiles have 16). Pad Q/K/V
+        // equally to preserve positions and keep all loads in bounds.
+        let n = q.dim(2)?;
+        let pad = if causal { (32 - n % 32) % 32 } else { 0 };
+        let prepare = |x: &Tensor| x.to_dtype(DType::F16)?.pad_with_zeros(2, 0, pad);
+        let out = sdpa(&prepare(q)?, &prepare(k)?, &prepare(v)?, None, causal, scale, 1.0)?;
+        // MergeHeads consumes a contiguous F32 buffer.
+        Ok(out.narrow(2, 0, n)?.to_dtype(DType::F32)?)
+    }
+
     /// Uploads and layers of stage `s` ([`GpuBackend::run_stage`]); in capture mode also the stage's raw K/V.
     fn stage_layers(
         &self,
@@ -2792,21 +2805,7 @@ impl GpuBackend {
             let ragged_o: Option<Tensor> = None;
             #[cfg(target_os = "macos")]
             let ragged_o = if causal {
-                // Candle 0.11 rounds causal K/V reads up to the end of the Q
-                // tile (32 rows for F32, D=128; K/V tiles have 16). Pad all
-                // three equally to preserve positions. Real queries cannot
-                // attend to the future zero rows. MergeHeads needs dense heads.
-                let pad = (32 - total % 32) % 32;
-                let output = sdpa(
-                    &q.pad_with_zeros(2, 0, pad)?,
-                    &k.pad_with_zeros(2, 0, pad)?,
-                    &v.pad_with_zeros(2, 0, pad)?,
-                    None,
-                    true,
-                    scale,
-                    1.0,
-                )?;
-                Some(output.narrow(2, 0, total)?.contiguous()?)
+                Some(Self::bielik_sdpa(&q, &k, &v, true, scale)?)
             } else if ragged_metal && !full {
                 let pasts: Vec<(&Tensor, &Tensor)> = f
                     .metal_pasts
@@ -2842,7 +2841,7 @@ impl GpuBackend {
                 if ragged_o.is_none() {
                     #[cfg(target_os = "macos")]
                     if full {
-                        outs.push(sdpa(&qs, &ks, &vs, None, false, scale, 1.0)?);
+                        outs.push(Self::bielik_sdpa(&qs, &ks, &vs, false, scale)?);
                         continue;
                     }
                     outs.push(self.attention(&qs, &ks, &vs, &masks[si], scale)?);
@@ -4346,9 +4345,9 @@ impl Backend for GpuBackend {
         }
         if self.bielik_attention {
             d["metal_path"] = crate::plan::MetalPath::BielikAttention.id().into();
-            d["attention_kernel"] = "sdpa_or_attn_tree_f32".into();
+            d["attention_kernel"] = "sdpa_f16_or_attn_tree_f32".into();
             d["attention"] = format!(
-                "F32 SDPA per complete two-way sequence (2..={BIELIK_TWO_WAY_MAX} tokens) or single longer causal sequence, tree attention otherwise"
+                "F16 SDPA per complete two-way sequence (2..={BIELIK_TWO_WAY_MAX} tokens) or single longer causal sequence, tree attention otherwise"
             )
             .into();
         }
