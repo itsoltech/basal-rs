@@ -1700,7 +1700,7 @@ fn check(st: &MmapedSafetensors, name: &str, shape: &[usize]) -> Result<()> {
     Ok(())
 }
 
-const BIELIK_SDPA_MAX: usize = 4096;
+const BIELIK_TWO_WAY_MAX: usize = 4096;
 
 impl GpuBackend {
     /// Only called by the validated planned loader, before prefixes, gates or execution lanes exist.
@@ -2659,19 +2659,22 @@ impl GpuBackend {
         let ragged_cuda = cfg!(feature = "cuda") && dev.is_cuda();
         // Metal: the same tree units through attn_tree_f32 of kernels.metal (one dispatch per prefix)
         let ragged_metal = cfg!(target_os = "macos") && dev.is_metal() && self.tree_attention();
-        // A two-way unit is one complete, unpadded prompt. Never use Candle
-        // 0.11 causal SDPA: its last partial query tile can overrun K/V.
         #[cfg(target_os = "macos")]
-        let full = ragged_metal
-            && self.bielik_attention
-            && !capture
+        let bielik = ragged_metal && self.bielik_attention && !capture && hd == 128;
+        #[cfg(target_os = "macos")]
+        let full = bielik
             && !f.metal_units.is_empty()
             && f.metal_units.iter().all(|u| {
                 u.two_way
                     && u.past.is_none()
-                    && (2..=BIELIK_SDPA_MAX).contains(&u.q_len)
+                    && (2..=BIELIK_TWO_WAY_MAX).contains(&u.q_len)
                     && u.ranges == [(u.q_off, u.q_len)]
             });
+        // Long causal prompts run individually, without a tree or cached prefix.
+        #[cfg(target_os = "macos")]
+        let causal = bielik
+            && total > BIELIK_TWO_WAY_MAX
+            && matches!(f.metal_units.as_slice(), [u] if !u.two_way && u.past.is_none() && u.ranges == [(0, total)]);
         let masks: Vec<Tensor> = if ragged_cuda || ragged_metal {
             Vec::new()
         } else {
@@ -2788,7 +2791,23 @@ impl GpuBackend {
             #[cfg(not(feature = "cuda"))]
             let ragged_o: Option<Tensor> = None;
             #[cfg(target_os = "macos")]
-            let ragged_o = if ragged_metal && !full {
+            let ragged_o = if causal {
+                // Candle 0.11 rounds causal K/V reads up to the end of the Q
+                // tile (32 rows for F32, D=128; K/V tiles have 16). Pad all
+                // three equally to preserve positions. Real queries cannot
+                // attend to the future zero rows. MergeHeads needs dense heads.
+                let pad = (32 - total % 32) % 32;
+                let output = sdpa(
+                    &q.pad_with_zeros(2, 0, pad)?,
+                    &k.pad_with_zeros(2, 0, pad)?,
+                    &v.pad_with_zeros(2, 0, pad)?,
+                    None,
+                    true,
+                    scale,
+                    1.0,
+                )?;
+                Some(output.narrow(2, 0, total)?.contiguous()?)
+            } else if ragged_metal && !full {
                 let pasts: Vec<(&Tensor, &Tensor)> = f
                     .metal_pasts
                     .iter()
@@ -4329,7 +4348,7 @@ impl Backend for GpuBackend {
             d["metal_path"] = crate::plan::MetalPath::BielikAttention.id().into();
             d["attention_kernel"] = "sdpa_or_attn_tree_f32".into();
             d["attention"] = format!(
-                "F32 SDPA per complete two-way sequence (2..={BIELIK_SDPA_MAX} tokens), tree attention otherwise"
+                "F32 SDPA per complete two-way sequence (2..={BIELIK_TWO_WAY_MAX} tokens) or single longer causal sequence, tree attention otherwise"
             )
             .into();
         }
@@ -4390,20 +4409,23 @@ impl Backend for GpuBackend {
         let owners = self.gate_owners();
         let mut gates = StageGates::new(&owners);
         // Keep attention independent of neighbours in a mixed batch. The
-        // projection and readout stay batched across adjacent rows of one kind.
-        let full = |r: &Packed| r.two_way && (2..=BIELIK_SDPA_MAX).contains(&r.ids.len());
-        let result = if self.bielik_attention
-            && rows.len() == letters.len()
-            && rows.windows(2).any(|w| full(w[0]) != full(w[1]))
-        {
-            rows.chunk_by(|a, b| full(a) == full(b)).try_fold(Vec::with_capacity(rows.len()), |mut out, group| {
-                let codes = &letters[out.len()..out.len() + group.len()];
-                out.extend(self.letter_logits_gated(&mut gates, group, codes)?);
-                Ok(out)
-            })
-        } else {
-            self.letter_logits_gated(&mut gates, rows, letters)
+        // packer already isolates long rows, but direct backend callers need
+        // the same guarantee. Batch adjacent shorter rows of one kind.
+        let together = |a: &&Packed, b: &&Packed| {
+            let full = |r: &Packed| r.two_way && r.ids.len() > 1;
+            a.ids.len().max(b.ids.len()) <= BIELIK_TWO_WAY_MAX && full(a) == full(b)
         };
+        let result =
+            if self.bielik_attention && rows.len() == letters.len() && rows.windows(2).any(|w| !together(&w[0], &w[1]))
+            {
+                rows.chunk_by(together).try_fold(Vec::with_capacity(rows.len()), |mut out, group| {
+                    let codes = &letters[out.len()..out.len() + group.len()];
+                    out.extend(self.letter_logits_gated(&mut gates, group, codes)?);
+                    Ok(out)
+                })
+            } else {
+                self.letter_logits_gated(&mut gates, rows, letters)
+            };
         gates.end(result)
     }
 }
