@@ -1052,6 +1052,7 @@ impl GemmaBackend {
         offset: usize,
         positions: Option<&[u32]>,
         cache: &'a mut Vec<Rotary>,
+        mini: bool,
     ) -> Result<&'a Rotary> {
         let d = cfg.head_dim;
         let half = d / 2;
@@ -1068,12 +1069,16 @@ impl GemmaBackend {
                 let inv: Vec<f32> = (0..half)
                     .map(|j| if j < rotary { 1.0 / theta.powf((2 * j) as f32 / d as f32) } else { 0.0 })
                     .collect();
-                let mut cos = Vec::with_capacity(n * d);
-                let mut sin = Vec::with_capacity(n * d);
+                // Metal rope_thd reads one angle per pair. Broadcast RoPE
+                // on the other paths needs both copies in the head dimension.
+                let copies = if mini { 1 } else { 2 };
+                let width = copies * half;
+                let mut cos = Vec::with_capacity(n * width);
+                let mut sin = Vec::with_capacity(n * width);
                 for i in 0..n {
                     let pos = positions.map_or(offset + i, |p| p[i] as usize);
                     let angles: Vec<f32> = inv.iter().map(|f| *f * pos as f32).collect();
-                    for _ in 0..2 {
+                    for _ in 0..copies {
                         cos.extend(angles.iter().map(|a| a.cos()));
                         sin.extend(angles.iter().map(|a| a.sin()));
                     }
@@ -1083,8 +1088,8 @@ impl GemmaBackend {
                     head_dim: d,
                     theta: cfg.rope_theta,
                     fraction: cfg.rotary_fraction,
-                    cos: Tensor::from_vec(cos, (1, n, 1, d), &self.dev)?.to_dtype(self.precision.compute())?,
-                    sin: Tensor::from_vec(sin, (1, n, 1, d), &self.dev)?.to_dtype(self.precision.compute())?,
+                    cos: Tensor::from_vec(cos, (1, n, 1, width), &self.dev)?.to_dtype(self.precision.compute())?,
+                    sin: Tensor::from_vec(sin, (1, n, 1, width), &self.dev)?.to_dtype(self.precision.compute())?,
                 });
                 index
             }
@@ -1097,6 +1102,13 @@ impl GemmaBackend {
         let n = x.dim(1)?;
         let cos = r.cos.narrow(1, start, n)?;
         let sin = r.sin.narrow(1, start, n)?;
+        if mini {
+            return Ok(candle_nn::rotary_emb::rope_thd(
+                &x,
+                &cos.reshape((n, r.head_dim / 2))?,
+                &sin.reshape((n, r.head_dim / 2))?,
+            )?);
+        }
         #[cfg(feature = "cuda")]
         if self.optimized() && matches!(x.dtype(), DType::F16 | DType::BF16) {
             return Ok(crate::gemma_ops::rope(&x, &cos, &sin)?);
@@ -1829,13 +1841,14 @@ impl GemmaBackend {
             let positions = feedback.and_then(|f| f.positions());
             let reduced = !positions_ro.is_empty();
             let rotary = if reduced {
-                self.rotary(batch, c, 0, Some(&positions_ro), &mut rotations)?
+                self.rotary(batch, c, 0, Some(&positions_ro), &mut rotations, mini)?
             } else {
-                self.rotary(n, c, offset, positions, &mut rotations)?
+                self.rotary(n, c, offset, positions, &mut rotations, mini)?
             };
-            // VarLoop's final coda layer feeds only the decision at the last unpadded token.
-            // Keep K/V over the full prompt, including in the causal fallback.
-            let readout = self.chunk_long && i + 1 == self.cfg.layers.len();
+            // Mini's last KV producer and VarLoop's final coda need just
+            // the last query. Both must still project every key and value.
+            let last_query = mini && Some(i) == last_kv;
+            let readout = last_query || (self.chunk_long && i + 1 == self.cfg.layers.len());
             let first = if readout { n - 1 } else { 0 };
             let normalize = |v: &Tensor| self.block_norm(v, Some(&l.input_norm), mini);
             let [q, k, v] = match feedback {
@@ -1900,15 +1913,16 @@ impl GemmaBackend {
                 Some(f) => f.update_kv(kv)?,
                 None => kv,
             };
-            let padding = if reduced && c.sliding { last_window.as_ref().or(mask.padding) } else { mask.padding };
-            let mask = AttentionMask { positions, padding, last_only: reduced, ..mask };
+            let last_only = reduced || last_query;
+            let padding = if last_only && c.sliding { last_window.as_ref().or(mask.padding) } else { mask.padding };
+            let mask = AttentionMask { positions, padding, last_only, ..mask };
             if readout && n > 1 {
                 // A narrow view alone would keep the whole residual live through attention.
                 x = x.narrow(1, first, 1)?.force_contiguous()?;
             }
             let position = if reduced && document { offset + readouts[0] } else { offset + first };
             let tiles = if c.sliding { Some(windows.as_slice()) } else { causal.as_deref() };
-            let attended = if mini && !reduced && (prompt.two_way || tiles.is_some()) {
+            let attended = if mini && !last_only && (prompt.two_way || tiles.is_some()) {
                 Self::mini_attention(&query, &kv, tiles)?
             } else if nano && !reduced && c.kv_heads == 1 && c.heads == 8 {
                 Self::nano_attention(&query, &kv, c.sliding, &windows[0].mask)?
@@ -1947,11 +1961,15 @@ impl GemmaBackend {
                     shape[1] = 1;
                     Ok(t.flatten(0, 1)?.index_select(&indices, 0)?.reshape(shape)?)
                 };
-                x = select(&x)?;
-                short_ple = ple.map(select).transpose()?;
                 positions_ro.extend(readouts.iter().map(|&p| (offset + p) as u32));
                 rotations.clear();
-                select(&attended)?
+                short_ple = ple.map(select).transpose()?;
+                if last_query {
+                    attended
+                } else {
+                    x = select(&x)?;
+                    select(&attended)?
+                }
             } else {
                 attended
             };
