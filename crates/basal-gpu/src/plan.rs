@@ -893,7 +893,9 @@ impl MetalPath {
                 match (c.hidden, c.layers.len()) {
                     (1536, 35) => Some(Self::NanoReadout),
                     (2560, 42)
-                        if profile == METAL_OMNI_MINI && c.layers.iter().all(|l| l.heads == 8 && l.kv_heads == 2) =>
+                        if profile == METAL_OMNI_MINI
+                            && o.precision == Precision::Bf16
+                            && c.layers.iter().all(|l| l.heads == 8 && l.kv_heads == 2) =>
                     {
                         Some(Self::MiniReadout)
                     }
