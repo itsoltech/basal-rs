@@ -579,7 +579,6 @@ pub struct GpuBackend {
     prefixes: Vec<PrefixKv>,
     /// Two-way models never share prompt K/V, including on rows that fall back to causal attention.
     two_way_model: bool,
-    metal_mini: bool,
     /// One causal generation only; never searched by ordinary forwards or copied to a fork.
     generation: Option<PrefixKv>,
     /// Byte budget of non-pinned prefixes (0 = no state cache).
@@ -2190,7 +2189,6 @@ impl GpuBackend {
             transfers,
             prefixes: Vec::new(),
             two_way_model,
-            metal_mini: false,
             generation: None,
             state_cache_bytes: 0,
             state_store: None,
@@ -2309,25 +2307,8 @@ impl GpuBackend {
         #[cfg(target_os = "macos")]
         {
             let m = x.dim(0)?;
-            if self.stages[0].dev.is_metal() && m <= 600 && x.is_contiguous() {
-                let half_tile = (1..=32).contains(&(m % 64));
-                // Bielik Mini on M1 Pro: narrower N tiles for more independent work.
-                // Keep 32-row tiles for a short tail and the existing wide gate/up and QKV tiles there.
-                let mini = self.metal_mini && (64..=512).contains(&m);
-                let config = match (mini, half_tile) {
-                    (true, false) => {
-                        let swizzle = match m {
-                            64 => 0,
-                            512 => 3,
-                            _ => 1,
-                        };
-                        gemm::GemmConfig::new((64, 32, 32, 2, 2), swizzle)
-                    }
-                    (true, true) if w.dim(0)? == self.cfg.hidden => gemm::GemmConfig::new((32, 32, 16, 2, 2), 0),
-                    (_, true) => gemm::GemmConfig::new((32, 64, 16, 1, 2), 0),
-                    _ => return Ok(x.matmul(&w.t()?)?),
-                };
-                return Ok(gemm::gemm_nt(x, &w, config)?);
+            if self.stages[0].dev.is_metal() && m <= 600 && (1..=32).contains(&(m % 64)) && x.is_contiguous() {
+                return Ok(gemm::gemm_nt(x, &w, gemm::GemmConfig::new((32, 64, 16, 1, 2), 0))?);
             }
         }
         Ok(x.matmul(&w.t()?)?)
@@ -4082,7 +4063,6 @@ impl Backend for GpuBackend {
             transfers: self.transfers.clone(),
             prefixes: self.prefixes.iter().filter(|p| p.pinned).cloned().collect(),
             two_way_model: self.two_way_model,
-            metal_mini: self.metal_mini,
             generation: None,
             state_cache_bytes: self.state_cache_bytes,
             state_store: None,
@@ -4314,10 +4294,6 @@ impl Backend for GpuBackend {
                 Kernels::Candle => "full",
             },
         });
-        if self.metal_mini {
-            d["metal_path"] = json!(plan::MetalPath::BielikMini.id());
-            d["gemm"] = "MLX steel GEMM, M1 Pro tiles for 64..=512 rows, standard Metal policy otherwise".into();
-        }
         if self.numerics == LlamaNumerics::ThinkBf16 {
             d["think_numerics"] = "upstream-bf16-pointwise".into();
             d["activations"] = "BF16 layer boundaries and norm/MLP outputs; f32 interior residual through MLP".into();
