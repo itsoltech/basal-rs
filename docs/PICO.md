@@ -47,6 +47,15 @@ przy jednej kolejności opcji. Najdłuższe wejście miało 357 tokenów.
 Silnik oznaczył kalibrację jako `unvalidated`. Zgodność wyborów nie
 potwierdza gwarancji progów ani jakości przy dłuższych wejściach.
 
+Na Apple Silicon profil Pico v4 z domyślnymi ustawieniami FP32 używa
+`pico-deltanet.v1`. Jeden kernel Metal liczy rekurencję dla całego fragmentu
+do 64 tokenów. Stan FP32 ma układ `[głowa, wartość, klucz]`. Każda gałąź
+zapisuje nowy stan i pozostawia wspólny prefiks bez zmian. Zmienia się
+kolejność sumowania. Opcja `--kernels candle` zachowuje poprzednią ścieżkę.
+W [porównaniu na M1 Pro](../reports/metal-fast-2026-12-21/README.md)
+decyzje w 56 odczytach zgadzały się z upstream FP32. Przy 64–512 tokenach
+mediany czasu odpowiedzi po rozgrzewce były 14,00–14,68 razy krótsze.
+
 Stan konwolucji i rekurencji DeltaNet oraz K/V attention istnieją tylko podczas
 bieżącego wywołania backendu. Wspólny prefiks może być policzony raz;
 każda gałąź kontynuuje jego niemutowalny snapshot i zapisuje własny nowy stan.

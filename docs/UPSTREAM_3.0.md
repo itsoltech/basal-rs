@@ -35,8 +35,18 @@ i urządzenie 0. Poniższe polecenia uruchamiają osobne serwery. Obsługa nowyc
 modeli na Macu jest eksperymentalna. Na [M1 Pro z 32 GiB RAM](../reports/metal-m1-pr44-2026-12-21/README.md)
 potwierdziliśmy zgodność decyzji z upstream FP32 dla krótkich tekstów w Nano
 z tabelami na hoście (48/48) i w Pico (56/56). Próba nie obejmowała mediów,
-Cortex, Bielika 3.0 ani pozostałych wariantów Omni. Nie mierzyliśmy wydajności
-ani minimalnej ilości pamięci potrzebnej do uruchomienia modeli na Macu.
+Cortex, Bielika 3.0 ani pozostałych wariantów Omni. Nie ustaliliśmy minimalnej
+ilości pamięci potrzebnej do uruchomienia modeli na Macu.
+
+W [pomiarze czasu odpowiedzi na M1 Pro](../reports/metal-fast-2026-12-21/README.md)
+sprawdziliśmy dwie ścieżki dla Apple Silicon. Nano w BF16 i FP16 przetwarza
+tylko pozycję odpowiedzi w ostatnich 20 warstwach dla pojedynczego tekstu
+dwukierunkowego od 2 do 512 tokenów (`nano-last-token.v1`). Pico w FP32
+wykonuje rekurencję DeltaNet całego fragmentu w jednym wywołaniu GPU
+(`pico-deltanet.v1`). Obie ścieżki wymagają domyślnych ustawień `--kernels fused`
+i `--inference-mode auto` oraz adaptacyjnego planu. Zmieniają kolejność
+obliczeń i sygnaturę planu. Do porównań z poprzednią wersją użyj
+`--kernels candle`.
 
 ```sh
 basal serve --model 3.0-mini
