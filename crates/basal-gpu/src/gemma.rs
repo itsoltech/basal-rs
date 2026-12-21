@@ -1166,6 +1166,23 @@ impl GemmaBackend {
         Ok(query.matmul(&key.transpose(1, 2)?)?)
     }
 
+    // One K/V head serves every query head. Keep Q and the output in token-major
+    // order and multiply by the original K/V matrices, without expanding either.
+    fn nano_attention(q: &Tensor, kv: &Kv, sliding: bool, causal: &Tensor) -> Result<Tensor> {
+        let (_, n, heads, dim) = q.dims4()?;
+        let query = q.reshape((n * heads, dim))?.to_dtype(DType::F32)?;
+        let key = kv.k.reshape((n, dim))?.to_dtype(DType::F32)?;
+        let scores = query.matmul(&key.t()?)?;
+        let scores = if sliding {
+            scores.reshape((n, heads, n))?.broadcast_add(causal)?.reshape((n * heads, n))?
+        } else {
+            scores
+        };
+        let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+        let value = kv.v.reshape((n, dim))?.to_dtype(DType::F32)?;
+        Ok(probs.matmul(&value)?.to_dtype(q.dtype())?.reshape((1, n, heads * dim))?)
+    }
+
     fn grouped_readout(
         &self,
         q: &Tensor,
@@ -1654,6 +1671,17 @@ impl GemmaBackend {
             && (2..=Self::OMNI_LONG_LIMIT).contains(&tokens)
             && self.range.len() == self.cfg.layers.len();
         let last_kv = if collapse { self.cfg.layers.iter().rposition(|c| !c.shared_kv) } else { None };
+        // A single unpadded Nano prompt fits the entire sliding window. Reuse its
+        // causal triangle until collapse. Global attention remains bidirectional.
+        let nano_mask = if self.metal_readout && collapse && offset == 0 && prompt.padding.is_none() {
+            let mut rows = vec![f32::NEG_INFINITY; tokens * tokens];
+            for (i, row) in rows.chunks_exact_mut(tokens).enumerate() {
+                row[..=i].fill(0.0);
+            }
+            Some(Tensor::from_vec(rows, (tokens, 1, tokens), &self.dev)?)
+        } else {
+            None
+        };
         // Share one [batch, 1, 1, keys] mask across all reduced sliding layers.
         // When every live prefix fits the window, right padding alone suffices.
         let window = self.cfg.sliding_window;
@@ -1764,7 +1792,12 @@ impl GemmaBackend {
                 x = x.narrow(1, first, 1)?.force_contiguous()?;
             }
             let position = if reduced && document { offset + readouts[0] } else { offset + first };
-            let attended = self.attention(&query, &kv, c, position, &mask, &l.head_map)?;
+            let attended = match &nano_mask {
+                Some(causal) if !reduced && c.kv_heads == 1 && c.heads == 8 => {
+                    Self::nano_attention(&query, &kv, c.sliding, causal)?
+                }
+                _ => self.attention(&query, &kv, c, position, &mask, &l.head_map)?,
+            };
             drop(query);
             if c.shared_kv || !cache_next {
                 cache[i] = None;

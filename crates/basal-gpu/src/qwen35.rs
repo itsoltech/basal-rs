@@ -94,7 +94,6 @@ struct PrefillRow {
     cos: Tensor,
     sin: Tensor,
     mask: Tensor,
-    #[cfg_attr(not(feature = "cuda"), expect(dead_code, reason = "selects the CUDA short-context attention"))]
     short_context: bool,
 }
 
@@ -116,15 +115,14 @@ pub struct Qwen35Backend {
 }
 
 // Fixed chunking bounds convolution/projection temporaries independently of the request batch.
-pub(super) const CHUNK: usize = 64;
+const CHUNK: usize = 64;
+// Amortize projection weight casts on Metal without enlarging long-context score tiles.
+pub(super) const METAL_CHUNK: usize = 256;
+const METAL_SHORT: usize = 512;
 /// Prompts up to this length keep the short-context prefill stride and attention path.
 const SHORT_CONTEXT: usize = 2048;
 /// Prompts prefilled together in one group.
 const MAX_GROUP: usize = 8;
-
-fn is_short(len: usize) -> bool {
-    len <= SHORT_CONTEXT
-}
 
 /// Kernel sets with merged CUDA projections, cuBLASLt GEMMs and longer prefill chunks.
 fn optimized_kernels(kernel_set: crate::KernelSet) -> bool {
@@ -147,6 +145,18 @@ fn norm(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor> {
 }
 
 impl Qwen35Backend {
+    fn is_short(&self, len: usize) -> bool {
+        len <= if self.metal_recurrence { METAL_SHORT } else { SHORT_CONTEXT }
+    }
+
+    fn prompt_chunk(&self, short: bool) -> usize {
+        if self.metal_recurrence && short {
+            METAL_CHUNK
+        } else {
+            self.chunk
+        }
+    }
+
     fn linear(&self, x: &Tensor, w: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
         if let Some(lt) = &self.weights.get().lt {
@@ -219,6 +229,8 @@ impl Backend for Qwen35Backend {
             "implementation":if self.dev.is_metal() {"Candle Metal and immutable prefix forks"} else {"fused CUDA operations and immutable prefix forks; Candle fallback"},"recurrent_state":"F32",
             "attention_products":if self.tensor_attention { "half_input_f32_accumulation_long_context" } else { "F32" },"prefill_chunk":self.chunk,"qualified_short_prefix_forks":self.arbitrary_prefix,"prefix_cache":false,"state_cache":false});
         if self.metal_recurrence {
+            description["short_prefill_chunk"] = json!(METAL_CHUNK);
+            description["short_context_limit"] = json!(METAL_SHORT);
             description["metal_path"] = json!(crate::plan::MetalPath::PicoRecurrence.id());
         }
         description

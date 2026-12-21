@@ -107,7 +107,10 @@ impl Qwen35Backend {
         let all = Tensor::cat(&[history, raw], 0)?;
         let conv_w = w.conv.to_dtype(DType::F32)?.reshape((channels, c.conv_kernel))?;
         let mixed = self.depthwise_conv(&all, &conv_w, n, dtype)?;
-        state.conv = Some(all.narrow(0, n, c.conv_kernel - 1)?.contiguous()?);
+        // Do not retain the entire projection behind a few rows of history.
+        let tail = all.narrow(0, n, c.conv_kernel - 1)?;
+        state.conv =
+            Some(if self.metal_recurrence && n > super::CHUNK { tail.force_contiguous()? } else { tail.contiguous()? });
         Ok(mixed)
     }
 
@@ -169,6 +172,8 @@ impl Qwen35Backend {
             let params = Tensor::stack(&[&p.decay, &p.beta], 0)?;
             let out = qkv.apply_op3_no_bwd(&params, &recurrent, &crate::fused::PicoDelta)?;
             let next = out.narrow(0, n, 128)?.reshape(recurrent.shape())?;
+            // Keep at most one reference chunk of extra storage per layer and live fork.
+            let next = if n > super::CHUNK { next.force_contiguous()? } else { next };
             return Ok((vec![out.narrow(0, 0, n)?], next));
         }
         #[cfg(feature = "cuda")]

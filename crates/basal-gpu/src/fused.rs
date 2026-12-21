@@ -282,7 +282,7 @@ impl CustomOp3 for PicoDelta {
         let dev = qkv.device();
         let (planes, n, heads, dim) = ql.shape().dims4()?;
         if (planes, heads, dim) != (3, 16, 128)
-            || !(1..=crate::qwen35::CHUNK).contains(&n)
+            || !(1..=crate::qwen35::METAL_CHUNK).contains(&n)
             || gl.shape().dims() != [2, n, heads]
             || sl.shape().dims() != [heads, dim, dim]
             || [qkv, gates, state].iter().any(|s| s.dtype() != DType::F32 || s.device().id() != dev.id())
