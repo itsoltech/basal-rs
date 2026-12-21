@@ -301,9 +301,10 @@ kernel void pico_delta_f32(device const float *qkv [[buffer(0)]],
 
 // Each SIMD group covers a complete row. Keep the scale and affine product
 // in FP32 through the final store, including the unit-weight value norm.
-kernel void mini_norm_bf16(device const bfloat *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],
-                           device bfloat *out [[buffer(2)]], constant uint &width [[buffer(3)]],
-                           constant float &eps [[buffer(4)]], uint id [[thread_position_in_grid]]) {
+template <typename T>
+kernel void mini_norm(device const T *x [[buffer(0)]], device const T *w [[buffer(1)]],
+                      device T *out [[buffer(2)]], constant uint &width [[buffer(3)]],
+                      constant float &eps [[buffer(4)]], uint id [[thread_position_in_grid]]) {
     uint base = (id / 32) * width;
     float sum = 0.f;
     for (uint j = id % 32; j < width; j += 32) {
@@ -312,14 +313,25 @@ kernel void mini_norm_bf16(device const bfloat *x [[buffer(0)]], device const bf
     }
     float scale = rsqrt(simd_sum(sum) / float(width) + eps);
     for (uint j = id % 32; j < width; j += 32)
-        out[base + j] = bfloat(float(x[base + j]) * scale * float(w[j]));
+        out[base + j] = T(float(x[base + j]) * scale * float(w[j]));
 }
 
-// Match Candle GELU-tanh and the model's BF16 rounding before multiplication.
-kernel void mini_gelu_mul_bf16(device const bfloat *gate [[buffer(0)]], device const bfloat *up [[buffer(1)]],
-                               device bfloat *out [[buffer(2)]], uint id [[thread_position_in_grid]]) {
+// Match Candle GELU-tanh and the model's rounding before multiplication.
+template <typename T>
+kernel void mini_gelu_mul(device const T *gate [[buffer(0)]], device const T *up [[buffer(1)]],
+                          device T *out [[buffer(2)]], uint id [[thread_position_in_grid]]) {
     float x = float(gate[id]);
     float arg = (M_2_SQRTPI_F * M_SQRT1_2_F) * (x + 0.044715f * (x * x * x));
-    bfloat gelu = bfloat(x > 5.f ? x : 0.5f * x * (1.f + precise::tanh(arg)));
-    out[id] = bfloat(float(gelu) * float(up[id]));
+    T gelu = T(x > 5.f ? x : 0.5f * x * (1.f + precise::tanh(arg)));
+    out[id] = T(float(gelu) * float(up[id]));
 }
+
+template [[host_name("mini_norm_f16")]] kernel void mini_norm<half>(
+    device const half *, device const half *, device half *, constant uint &, constant float &, uint);
+template [[host_name("mini_gelu_mul_f16")]] kernel void mini_gelu_mul<half>(
+    device const half *, device const half *, device half *, uint);
+
+template [[host_name("mini_norm_bf16")]] kernel void mini_norm<bfloat>(
+    device const bfloat *, device const bfloat *, device bfloat *, constant uint &, constant float &, uint);
+template [[host_name("mini_gelu_mul_bf16")]] kernel void mini_gelu_mul<bfloat>(
+    device const bfloat *, device const bfloat *, device bfloat *, uint);
