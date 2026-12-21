@@ -1222,10 +1222,9 @@ impl GemmaBackend {
         Ok(probs.matmul(&value)?.to_dtype(q.dtype())?.reshape((1, n, heads * dim))?)
     }
 
-    // A sliding layer caches at most window - 1 rows from the previous chunk.
-    // Tile coordinates are relative to that cache, just like K and V in attention.
-    fn metal_windows(&self, tokens: usize, offset: usize) -> Result<Vec<MetalWindow>> {
-        let window = self.cfg.sliding_window;
+    // Tile coordinates are relative to the retained K/V. For causal global
+    // attention the window covers the entire prefix and the current chunk.
+    fn metal_windows(&self, tokens: usize, offset: usize, window: usize) -> Result<Vec<MetalWindow>> {
         let past = offset.min(window - 1);
         let mut tiles: Vec<MetalWindow> = Vec::new();
         for start in (0..tokens).step_by(QUERY_TILE) {
@@ -1255,8 +1254,8 @@ impl GemmaBackend {
     fn mini_attention(q: &Tensor, kv: &Kv, windows: Option<&[MetalWindow]>) -> Result<Tensor> {
         let (_, n, _, dim) = q.dims4()?;
         if let Some(tiles) = windows {
-            let last = tiles.last().context("missing Mini sliding window")?;
-            ensure!(kv.k.dim(1)? == last.first + last.keys, "Mini sliding cache length");
+            let last = tiles.last().context("missing Mini attention tile")?;
+            ensure!(kv.k.dim(1)? == last.first + last.keys, "Mini attention cache length");
         }
         let by_head =
             |x: &Tensor| -> candle_core::Result<Tensor> { x.squeeze(0)?.transpose(0, 1)?.to_dtype(DType::F32) };
@@ -1273,7 +1272,8 @@ impl GemmaBackend {
                 .reshape((2, len * 4, dim))?;
             let window = windows.map(|tiles| &tiles[start / QUERY_TILE]);
             let (first, keys) = window.map_or((0, n), |w| (w.first, w.keys));
-            let k = key.narrow(1, first, keys)?.contiguous()?;
+            // Metal GEMM takes the stride between KV heads from the view.
+            let k = key.narrow(1, first, keys)?;
             let scores = query.matmul(&k.transpose(1, 2)?)?;
             let scores = if let Some(w) = window {
                 scores.reshape((2, len, 4, keys))?.broadcast_add(&w.mask)?.reshape((2, len * 4, keys))?
@@ -1281,7 +1281,7 @@ impl GemmaBackend {
                 scores
             };
             let probs = candle_nn::ops::softmax_last_dim(&scores)?;
-            let v = value.narrow(1, first, keys)?.contiguous()?;
+            let v = value.narrow(1, first, keys)?;
             let out = probs.matmul(&v)?;
             let merged = out.reshape((2, len, 4, dim))?.transpose(0, 1)?.to_dtype(q.dtype())?;
             tiles.push(merged.reshape((1, len, 8 * dim))?);
@@ -1758,7 +1758,8 @@ impl GemmaBackend {
         let mut rotations = Vec::new();
         // After the last KV producer, shared layers cannot change other tokens' keys or values.
         let (batch, tokens, _) = x.dims3()?;
-        // At most 512 queries × 4096 keys × 8 heads per FP32 score tile.
+        // Two-way prompts use at most 4096 keys. Causal chunks also have a
+        // prefix, so bound their global score tiles separately below.
         let mini = self.metal_readout == Some(MetalPath::MiniReadout)
             && tokens <= Self::OMNI_LONG_LIMIT
             && !self.chunk_long
@@ -1790,10 +1791,15 @@ impl GemmaBackend {
         // across all sliding layers, including chunks with a cached prefix.
         let nano =
             self.metal_readout == Some(MetalPath::NanoReadout) && collapse && offset == 0 && prompt.padding.is_none();
-        let windows = if mini || nano { self.metal_windows(tokens, offset)? } else { Vec::new() };
+        let window = self.cfg.sliding_window;
+        let windows = if mini || nano { self.metal_windows(tokens, offset, window)? } else { Vec::new() };
+        // 8 heads × 512 queries × 8192 keys × 4 bytes = 128 MiB per score tile.
+        // Keep the entire global KV cache for later chunks on the generic path.
+        let end = offset + tokens;
+        let causal =
+            if mini && !prompt.two_way && end <= 8192 { Some(self.metal_windows(tokens, offset, end)?) } else { None };
         // Share one [batch, 1, 1, keys] mask across all reduced sliding layers.
         // When every live prefix fits the window, right padding alone suffices.
-        let window = self.cfg.sliding_window;
         let last_window = if prompt.two_way && last_kv.is_some() && readouts.iter().any(|&last| last >= window) {
             let mut rows = vec![f32::NEG_INFINITY; batch * tokens];
             for (row, &last) in rows.chunks_exact_mut(tokens).zip(readouts) {
@@ -1901,8 +1907,9 @@ impl GemmaBackend {
                 x = x.narrow(1, first, 1)?.force_contiguous()?;
             }
             let position = if reduced && document { offset + readouts[0] } else { offset + first };
-            let attended = if mini && !reduced && (c.sliding || prompt.two_way) {
-                Self::mini_attention(&query, &kv, c.sliding.then_some(windows.as_slice()))?
+            let tiles = if c.sliding { Some(windows.as_slice()) } else { causal.as_deref() };
+            let attended = if mini && !reduced && (prompt.two_way || tiles.is_some()) {
+                Self::mini_attention(&query, &kv, tiles)?
             } else if nano && !reduced && c.kv_heads == 1 && c.heads == 8 {
                 Self::nano_attention(&query, &kv, c.sliding, &windows[0].mask)?
             } else {
