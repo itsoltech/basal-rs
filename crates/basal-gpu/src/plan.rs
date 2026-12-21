@@ -270,7 +270,7 @@ impl BackendKind {
 /// device rule ([`DeviceDefaultRule`]) reads them, so plans of different GPU types have different identities.
 pub struct InstanceGpus {
     devices: Vec<usize>,
-    /// None outside CUDA builds (Metal, Intel): no rule reads a GPU there.
+    /// None outside CUDA. Metal tile selection separately checks the system GPU.
     identities: Vec<Option<crate::GpuIdentity>>,
 }
 
@@ -867,9 +867,13 @@ impl std::error::Error for PlanError {
 /// Dedicated catalog profile for the measured Omni 2.0 Mini checkpoint.
 pub const METAL_OMNI_MINI: &str = "omni-2.0-mini-metal.v1";
 
-/// Only these Metal paths change rounding relative to the original Candle graph.
+/// Dedicated catalog profile for Bielik 3.0 Mini on Apple Silicon.
+pub const METAL_BIELIK_MINI: &str = "bielik-3.0-mini-metal.v1";
+
+/// Versioned Metal execution paths, included in the frozen plan identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MetalPath {
+    BielikMini,
     NanoReadout,
     MiniReadout,
     PicoRecurrence,
@@ -887,6 +891,19 @@ impl MetalPath {
             return None;
         }
         match (arch, rule, o.precision) {
+            #[cfg(target_os = "macos")]
+            (Architecture::Llama(c), DispatchRule::LlamaV1 { .. }, Precision::F16)
+                if profile == METAL_BIELIK_MINI
+                    && c.num_layers == 60
+                    && c.hidden == 2048
+                    && c.intermediate == 11008
+                    && c.heads == 16
+                    && c.kv_heads == 2
+                    && c.head_dim == 128 =>
+            {
+                // These tile choices are specific to the measured system GPU.
+                crate::metal_info().filter(|(name, _)| name == "Apple M1 Pro").map(|_| Self::BielikMini)
+            }
             (Architecture::Gemma4(c), DispatchRule::GemmaTwoWayV1, Precision::Bf16 | Precision::F16)
                 if !c.text_only && !c.unified && c.moe.is_none() && c.sliding_window == 512 =>
             {
@@ -914,6 +931,7 @@ impl MetalPath {
 
     pub(crate) fn id(self) -> &'static str {
         match self {
+            Self::BielikMini => "bielik-mini.v1",
             Self::NanoReadout => "nano-last-token.v2",
             Self::MiniReadout => "mini-last-token.v1",
             Self::PicoRecurrence => "pico-deltanet.v3",

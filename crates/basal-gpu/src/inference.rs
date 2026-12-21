@@ -100,6 +100,7 @@ impl GpuBackend {
             self.rope = rope.into();
         }
         self.numerics = numerics;
+        self.metal_mini = plan.metal_path == Some(crate::plan::MetalPath::BielikMini);
         self.attention_override = attention.kernel_override();
         self.attention_defaults.clone_from(default_kernels);
         Ok(())
