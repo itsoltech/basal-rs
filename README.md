@@ -319,6 +319,9 @@ W [kolejnej serii bez kwantyzacji](reports/metal-mini-norm-2026-12-21/README.md)
 Omni Mini skrócił medianę czasu odpowiedzi o 15–21% dla sprawdzonych
 tekstów o długości 64–512 tokenów. W Bieliku pozostawiliśmy dotychczasowe
 obliczenia.
+Na [pełnych wagach obu modeli](reports/metal-mini-full-2026-12-21/README.md)
+sprawdziliśmy też FP16 i BF16 w Omni po przekroczeniu 512 tokenów
+oraz wpływ SDPA na czas odpowiedzi Bielika.
 Poniższe pomiary dotyczą starszych modeli.
 
 Apple Silicon (Metal), pojedyncza decyzja (mediana, metodyka basal-bench)

@@ -71,6 +71,16 @@ Do pracy używaj pełnych wag wydawcy. Dla Bielika oba warianty łączące
 normalizację z dodawaniem dały niestabilne wyniki lub wydłużyły czas,
 więc zachowaliśmy dotychczasową ścieżkę.
 
+Na [pełnych wagach na M1 Pro](../reports/metal-mini-full-2026-12-21/README.md)
+Omni Mini w BF16 z `--table-offload on` skrócił medianę czasu o 14,68–20,05%
+względem v1 na czterech tekstach od 64 do 512 tokenów. W osobnej serii
+przy przejściu z 512 na 513 tokenów mediana v2 wzrosła z 1,08 do 2,56 s.
+Przy 513, 640, 768 i 1024 tokenach `--dtype f16` skróciło czas względem
+BF16 o 12,76–13,54%. Dla tych wejść porównaliśmy decyzje obu precyzji
+bez osobnej referencji FP32. W Bieliku SDPA dało 1,85–2,79% krótsze czasy
+i większe maksymalne odchylenie prawdopodobieństwa po kalibracji
+od FP32 na zestawie bench.
+
 ```sh
 basal serve --model 3.0-mini
 basal serve --model omni-2.0-mini --table-offload on
