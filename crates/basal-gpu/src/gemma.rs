@@ -150,12 +150,6 @@ pub struct GemmaBackend {
     media_slot: Option<OnStage<Vec<(basal_core::media::Kind, Tensor)>>>,
 }
 
-struct MetalWindow {
-    first: usize,
-    keys: usize,
-    mask: Tensor,
-}
-
 struct MediaSpan {
     start: usize,
     features: Tensor,
@@ -1234,66 +1228,37 @@ impl GemmaBackend {
         Ok(probs.matmul(&value)?.to_dtype(q.dtype())?.reshape((1, n, heads * dim))?)
     }
 
-    // Tile coordinates are relative to the retained K/V. For causal global
-    // attention the window covers the entire prefix and the current chunk.
-    fn metal_windows(&self, tokens: usize, offset: usize, window: usize) -> Result<Vec<MetalWindow>> {
-        let past = offset.min(window - 1);
-        let mut tiles: Vec<MetalWindow> = Vec::new();
-        for start in (0..tokens).step_by(QUERY_TILE) {
-            let len = QUERY_TILE.min(tokens - start);
-            let first = (past + start + 1).saturating_sub(window);
-            let keys = past + start + len - first;
-            // Equal tile shapes have the same number of preceding keys. All
-            // complete interior tiles can reuse the previous device mask.
-            let mask = if let Some(prev) = tiles.last().filter(|w| w.mask.dims() == [len, 1, keys]) {
-                prev.mask.clone()
-            } else {
-                let mut rows = vec![f32::NEG_INFINITY; len * keys];
-                for (i, row) in rows.chunks_exact_mut(keys).enumerate() {
-                    let stop = keys - len + i + 1;
-                    row[stop.saturating_sub(window)..stop].fill(0.0);
-                }
-                Tensor::from_vec(rows, (len, 1, keys), &self.dev)?
-            };
-            tiles.push(MetalWindow { first, keys, mask });
-        }
-        Ok(tiles)
-    }
-
-    // Mini has two KV heads, each shared by four consecutive query heads.
-    // Tile queries only. Each softmax sees every visible key, including past
-    // chunks for sliding attention or the whole prompt for two-way global layers.
-    fn mini_attention(q: &Tensor, kv: &Kv, windows: Option<&[MetalWindow]>) -> Result<Tensor> {
+    // Each KV head serves four consecutive query heads. A tile ends
+    // at its last visible key, so the kernel can infer each row's position.
+    // Unmasked global layers attend to the whole two-way prompt.
+    fn mini_attention(q: &Tensor, kv: &Kv, offset: usize, window: Option<usize>) -> Result<Tensor> {
         let (_, n, _, dim) = q.dims4()?;
-        if let Some(tiles) = windows {
-            let last = tiles.last().context("missing Mini attention tile")?;
-            ensure!(kv.k.dim(1)? == last.first + last.keys, "Mini attention cache length");
-        }
+        let past = window.map_or(0, |w| offset.min(w - 1));
+        ensure!(kv.k.dim(1)? == past + n && kv.k.dims() == kv.v.dims(), "Mini attention cache length");
         let by_head =
             |x: &Tensor| -> candle_core::Result<Tensor> { x.squeeze(0)?.transpose(0, 1)?.to_dtype(DType::F32) };
         let key = by_head(&kv.k)?;
         let value = by_head(&kv.v)?;
         let mut tiles = Vec::new();
-        for start in (0..n).step_by(QUERY_TILE) {
-            let len = QUERY_TILE.min(n - start);
+        // Smaller sliding tiles avoid multiplying up to 511 masked keys per row.
+        let tile = if window == Some(512) { 128 } else { QUERY_TILE };
+        for start in (0..n).step_by(tile) {
+            let len = tile.min(n - start);
             let query = q
                 .narrow(1, start, len)?
                 .reshape((len, 2, 4, dim))?
                 .transpose(0, 1)?
                 .to_dtype(DType::F32)?
                 .reshape((2, len * 4, dim))?;
-            let window = windows.map(|tiles| &tiles[start / QUERY_TILE]);
-            let (first, keys) = window.map_or((0, n), |w| (w.first, w.keys));
+            let (first, end) = window.map_or((0, n), |w| ((past + start + 1).saturating_sub(w), past + start + len));
             // Metal GEMM takes the stride between KV heads from the view.
-            let k = key.narrow(1, first, keys)?;
+            let k = key.narrow(1, first, end - first)?;
             let scores = query.matmul(&k.transpose(1, 2)?)?;
-            let scores = if let Some(w) = window {
-                scores.reshape((2, len, 4, keys))?.broadcast_add(&w.mask)?.reshape((2, len * 4, keys))?
-            } else {
-                scores
+            let probs = match window {
+                Some(w) => scores.apply_op1_no_bwd(&crate::fused::MiniSoftmax(w))?,
+                None => candle_nn::ops::softmax_last_dim(&scores)?,
             };
-            let probs = candle_nn::ops::softmax_last_dim(&scores)?;
-            let v = value.narrow(1, first, keys)?;
+            let v = value.narrow(1, first, end - first)?;
             let out = probs.matmul(&v)?;
             let merged = out.reshape((2, len, 4, dim))?.transpose(0, 1)?.to_dtype(q.dtype())?;
             tiles.push(merged.reshape((1, len, 8 * dim))?);
@@ -1799,17 +1764,21 @@ impl GemmaBackend {
             && (2..=Self::OMNI_LONG_LIMIT).contains(&tokens)
             && self.range.len() == self.cfg.layers.len();
         let last_kv = if collapse { self.cfg.layers.iter().rposition(|c| !c.shared_kv) } else { None };
-        // A Nano prompt fits in a single tile. Mini shares one mask per tile
-        // across all sliding layers, including chunks with a cached prefix.
-        let nano =
-            self.metal_readout == Some(MetalPath::NanoReadout) && collapse && offset == 0 && prompt.padding.is_none();
+        let nano_mask = if self.metal_readout == Some(MetalPath::NanoReadout)
+            && collapse
+            && offset == 0
+            && prompt.padding.is_none()
+        {
+            let mut rows = vec![f32::NEG_INFINITY; tokens * tokens];
+            for (i, row) in rows.chunks_exact_mut(tokens).enumerate() {
+                row[..=i].fill(0.0);
+            }
+            Some(Tensor::from_vec(rows, (tokens, 1, tokens), &self.dev)?)
+        } else {
+            None
+        };
         let window = self.cfg.sliding_window;
-        let windows = if mini || nano { self.metal_windows(tokens, offset, window)? } else { Vec::new() };
-        // 8 heads × 512 queries × 8192 keys × 4 bytes = 128 MiB per score tile.
-        // Keep the entire global KV cache for later chunks on the generic path.
         let end = offset + tokens;
-        let causal =
-            if mini && !prompt.two_way && end <= 8192 { Some(self.metal_windows(tokens, offset, end)?) } else { None };
         // Share one [batch, 1, 1, keys] mask across all reduced sliding layers.
         // When every live prefix fits the window, right padding alone suffices.
         let last_window = if prompt.two_way && last_kv.is_some() && readouts.iter().any(|&last| last >= window) {
@@ -1921,11 +1890,13 @@ impl GemmaBackend {
                 x = x.narrow(1, first, 1)?.force_contiguous()?;
             }
             let position = if reduced && document { offset + readouts[0] } else { offset + first };
-            let tiles = if c.sliding { Some(windows.as_slice()) } else { causal.as_deref() };
-            let attended = if mini && !last_only && (prompt.two_way || tiles.is_some()) {
-                Self::mini_attention(&query, &kv, tiles)?
-            } else if nano && !reduced && c.kv_heads == 1 && c.heads == 8 {
-                Self::nano_attention(&query, &kv, c.sliding, &windows[0].mask)?
+            // 8 heads × 512 queries × 8192 keys × 4 bytes = 128 MiB.
+            // Longer global prefixes use the generic bounded attention.
+            let attended = if mini && !last_only && (c.sliding || end <= 8192) {
+                let span = if c.sliding { Some(window) } else { (!prompt.two_way).then_some(end) };
+                Self::mini_attention(&query, &kv, offset, span)?
+            } else if let Some(mask) = nano_mask.as_ref().filter(|_| !reduced && c.kv_heads == 1 && c.heads == 8) {
+                Self::nano_attention(&query, &kv, c.sliding, mask)?
             } else {
                 self.attention(&query, &kv, c, position, &mask, &l.head_map)?
             };
@@ -2595,6 +2566,9 @@ impl Backend for GemmaBackend {
             "encoder_weights":if metal {"F32"} else {"BF16"}, "encoder_compute":format!("{:?}",self.encoder_dtype())});
         if let Some(path) = self.metal_readout {
             description["metal_path"] = json!(path.id());
+            if path == MetalPath::MiniReadout {
+                description["softmax"] = json!("F32 with positional masks on Mini tiles, dense masks on fallback");
+            }
         }
         if let Some(limits) = self.two_way {
             description["two_way"] = json!({"max_prompt":limits.max_prompt,"max_record":limits.max_record,

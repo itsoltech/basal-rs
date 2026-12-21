@@ -335,3 +335,23 @@ template [[host_name("mini_norm_bf16")]] kernel void mini_norm<bfloat>(
     device const bfloat *, device const bfloat *, device bfloat *, constant uint &, constant float &, uint);
 template [[host_name("mini_gelu_mul_bf16")]] kernel void mini_gelu_mul<bfloat>(
     device const bfloat *, device const bfloat *, device bfloat *, uint);
+
+// The final query sees the final key. Within each KV head, four
+// consecutive score rows belong to one token and share its key range.
+kernel void mini_softmax_f32(device const float *scores [[buffer(0)]], device float *out [[buffer(1)]],
+                             constant uint &queries [[buffer(2)]], constant uint &keys [[buffer(3)]],
+                             constant uint &window [[buffer(4)]], uint id [[thread_position_in_grid]]) {
+    uint row = id / 32, lane = id % 32, base = row * keys;
+    uint end = keys - queries + (row / 4) % queries + 1;
+    uint first = end - min(window, end);
+    float peak = ATT_NEG;
+    for (uint j = first + lane; j < end; j += 32)
+        peak = max(peak, scores[base + j]);
+    peak = simd_max(peak);
+    float sum = 0.f;
+    for (uint j = first + lane; j < end; j += 32)
+        sum += precise::exp(scores[base + j] - peak);
+    float inv = 1.f / simd_sum(sum);
+    for (uint j = lane; j < keys; j += 32)
+        out[base + j] = j >= first && j < end ? precise::exp(scores[base + j] - peak) * inv : 0.f;
+}
