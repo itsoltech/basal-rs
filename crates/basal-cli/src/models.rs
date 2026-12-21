@@ -411,7 +411,6 @@ static OMNI_10_ULTRA: Profile =
 
 /// Profile of a Llama model without a dedicated profile: no measured model/GPU rules.
 static LLAMA_GENERIC: Profile = llama("llama-generic.v1", LLAMA_V1, GEMM_ANY_V1);
-static METAL_BIELIK_MINI: Profile = Profile { id: basal_gpu::plan::METAL_BIELIK_MINI, ..LLAMA_GENERIC };
 /// Profile of a Gemma model without a dedicated profile: BF16 `auto`, FP32 attention products.
 static GEMMA_GENERIC: Profile = gemma("gemma-generic.v1", GEMMA_V1, GEMM_ANY_V1, SchedulingPolicy::Immediate);
 
@@ -547,7 +546,7 @@ pub static CATALOG: [CatalogEntry; 26] = [
         "Remek/basal-3.0-mini",
         "a05d0ba2b6da4ba370a0f95c9a51c2dcb8db3a5d",
         9.52,
-        if basal_gpu::METAL_BACKEND && cfg!(target_arch = "aarch64") { &METAL_BIELIK_MINI } else { &LLAMA_GENERIC },
+        &LLAMA_GENERIC,
     ),
     entry(
         ModelId::Basal30Max,

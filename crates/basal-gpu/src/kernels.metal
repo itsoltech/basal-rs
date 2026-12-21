@@ -299,45 +299,6 @@ kernel void pico_delta_f32(device const float *qkv [[buffer(0)]],
     out[plane + row + 96] = state.w;
 }
 
-// One 256-thread group per 2048-wide row. Keep Candle's two FP16 bias
-// and residual rounding points. Fold the upper levels of the sum of
-// squares in registers, pairing columns 1024, 512 and 256 apart.
-kernel void bielik_residual_f16(device const half *x [[buffer(0)]], device const half *y [[buffer(1)]],
-                                device const half *bias [[buffer(2)]], device const half *alpha [[buffer(3)]],
-                                device half *out [[buffer(4)]], constant uint &plane [[buffer(5)]],
-                                constant float &eps [[buffer(6)]], uint id [[thread_position_in_grid]]) {
-    uint tid = id % 256, base = (id / 256) * 2048;
-    half values[8];
-    float sq[8];
-    for (uint i = 0; i < 8; ++i) {
-        uint j = tid + 256 * i;
-        half projected = half(float(y[base + j]) + float(bias[j]));
-        half v = half(float(x[base + j]) + float(projected));
-        out[base + j] = v;
-        values[i] = v;
-        sq[i] = float(v) * float(v);
-    }
-    threadgroup float partial[256];
-    partial[tid] = ((sq[0] + sq[4]) + (sq[2] + sq[6])) + ((sq[1] + sq[5]) + (sq[3] + sq[7]));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint step = 128; step >= 32; step >>= 1) {
-        if (tid < step) partial[tid] += partial[tid + step];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tid < 32) {
-        float sum = partial[tid];
-        for (ushort step = 16; step > 0; step >>= 1)
-            sum += simd_shuffle_down(sum, step);
-        if (tid == 0) partial[0] = rsqrt(sum / 2048.f + eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    half scale = half(partial[0]);
-    for (uint i = 0; i < 8; ++i) {
-        uint j = tid + 256 * i;
-        out[plane + base + j] = (values[i] * scale) * alpha[j];
-    }
-}
-
 // Each SIMD group covers a complete row. Keep the scale and affine product
 // in FP32 through the final store, including the unit-weight value norm.
 kernel void mini_norm_bf16(device const bfloat *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],

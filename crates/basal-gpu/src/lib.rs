@@ -579,7 +579,6 @@ pub struct GpuBackend {
     prefixes: Vec<PrefixKv>,
     /// Two-way models never share prompt K/V, including on rows that fall back to causal attention.
     two_way_model: bool,
-    metal_mini: bool,
     /// One causal generation only; never searched by ordinary forwards or copied to a fork.
     generation: Option<PrefixKv>,
     /// Byte budget of non-pinned prefixes (0 = no state cache).
@@ -2190,7 +2189,6 @@ impl GpuBackend {
             transfers,
             prefixes: Vec::new(),
             two_way_model,
-            metal_mini: false,
             generation: None,
             state_cache_bytes: 0,
             state_store: None,
@@ -2676,8 +2674,8 @@ impl GpuBackend {
         };
         let scale = (1.0 / (hd as f64).sqrt()) as f32;
         let mut captured = Vec::with_capacity(if capture { sw.layers.len() } else { 0 });
-        // CUDA and Metal Bielik Mini compute the next RMSNorm with the residual add.
-        // On a CUDA stage boundary it arrives with the residual stream.
+        // CUDA: the RMSNorm of the next block (after the last block: the final norm) comes out of the residual add of
+        // the previous one (one kernel); after a boundary it arrives with the residual stream
         let (mut x, mut normed) = match input {
             None => {
                 *t = Instant::now();
@@ -2843,7 +2841,7 @@ impl GpuBackend {
             };
             self.mark(dev, t, "bias+silu*up")?;
             let (y, bias) = self.project(sw, &act, &ly.wdown, &ly.bdown)?;
-            if dev.is_cuda() || self.metal_mini {
+            if dev.is_cuda() {
                 // the next block's RMSNorm (at a boundary: of the next stage's first block, through its copy
                 // `next_ln1`, the same values), after the last block the final norm
                 let ln = if li + 1 == n_layers {
@@ -2918,8 +2916,8 @@ impl GpuBackend {
         )
     }
 
-    /// `x + (y + b)` and its RMSNorm with `ln`. Fused on CUDA and in the Metal Bielik Mini
-    /// path, which reduces each row in one threadgroup.
+    /// `x + (y + b)` and its RMSNorm with `ln`: one fused kernel on CUDA, the two separate ops elsewhere (bitwise the
+    /// same results).
     fn residual_norm(
         &self,
         dev: &Device,
@@ -2937,12 +2935,6 @@ impl GpuBackend {
         #[cfg(not(feature = "cuda"))]
         let _ = dev;
         ensure!(self.numerics == LlamaNumerics::Ordinary, "thinking residual requires CUDA");
-        #[cfg(target_os = "macos")]
-        if self.metal_mini {
-            let b = b.context("Bielik Mini residual bias")?;
-            let out = fused::residual_rmsnorm_buf(x, y, b, ln, eps)?;
-            return Ok((out.get(0)?, out.get(1)?));
-        }
         let x = fused::bias_residual(x, y, &self.w(b.context("ordinary residual bias")?)?)?;
         let a = rms_norm(&x, &self.w(ln)?, eps)?;
         Ok((x, a))
@@ -4071,7 +4063,6 @@ impl Backend for GpuBackend {
             transfers: self.transfers.clone(),
             prefixes: self.prefixes.iter().filter(|p| p.pinned).cloned().collect(),
             two_way_model: self.two_way_model,
-            metal_mini: self.metal_mini,
             generation: None,
             state_cache_bytes: self.state_cache_bytes,
             state_store: None,
@@ -4303,10 +4294,6 @@ impl Backend for GpuBackend {
                 Kernels::Candle => "full",
             },
         });
-        if self.metal_mini {
-            d["metal_path"] = json!(plan::MetalPath::BielikMini.id());
-            d["residual_norm"] = "Metal fused FP16 bias + residual + RMSNorm, FP32 reduction".into();
-        }
         if self.numerics == LlamaNumerics::ThinkBf16 {
             d["think_numerics"] = "upstream-bf16-pointwise".into();
             d["activations"] = "BF16 layer boundaries and norm/MLP outputs; f32 interior residual through MLP".into();
