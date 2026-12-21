@@ -34,8 +34,11 @@ W [kompilacji z bieżących źródeł](../README.md#budowanie) macOS wybiera Met
 i urządzenie 0. Poniższe polecenia uruchamiają osobne serwery. Obsługa nowych
 modeli na Macu jest eksperymentalna. Na [M1 Pro z 32 GiB RAM](../reports/metal-m1-pr44-2026-12-21/README.md)
 potwierdziliśmy zgodność decyzji z upstream FP32 dla krótkich tekstów w Nano
-z tabelami na hoście (48/48) i w Pico (56/56). Próba nie obejmowała mediów,
-Cortex, Bielika 3.0 ani pozostałych wariantów Omni. Nie ustaliliśmy minimalnej
+z tabelami na hoście (48/48) i w Pico (56/56). W [osobnym pomiarze](../reports/metal-mini-2026-12-21/README.md)
+Bielik 3.0 Mini FP16 uzyskał 48/48 zgodnych decyzji, a Omni 2.0 Mini BF16
+z tabelami na hoście 46/46. Dla Omni Mini użyliśmy wszystkich tensorów
+tekstowych bez koderów mediów. Zmieniony skrót wyłączył certyfikowane
+progi. Próby nie obejmowały mediów ani Cortex. Nie ustaliliśmy minimalnej
 ilości pamięci potrzebnej do uruchomienia modeli na Macu.
 
 Na Apple Silicon Nano w BF16 i FP16 (`nano-last-token.v2`) przetwarza tylko
@@ -52,8 +55,17 @@ obliczeń i sygnaturę planu. Opcja `--kernels candle` wyłącza zmiany opisane
 w [pierwszym](../reports/metal-fast-2026-12-21/README.md)
 i [drugim pomiarze czasu na M1 Pro](../reports/metal-second-2026-12-21/README.md).
 
+Omni 2.0 Mini w BF16 przy tych samych ustawieniach korzysta z
+`mini-last-token.v1` dla pojedynczego tekstu dwukierunkowego od 2 do 512
+tokenów. Cztery głowy zapytania współdzielą jedną głowę kluczy i wartości.
+Ostatnie 18 warstw aktualizuje tylko pozycję odpowiedzi. Mini Preview
+i FP16 zachowują ogólną ścieżkę Gemmy. Pomiar pojedynczego eksportu BF16
+nie określa czasu pojedynczej odpowiedzi. W Bieliku pozostawiliśmy domyślne
+ustawienia po dwóch seriach pomiarów na M1 Pro.
+
 ```sh
 basal serve --model 3.0-mini
+basal serve --model omni-2.0-mini --table-offload on
 basal serve --model omni-2.0-nano --table-offload on
 basal serve --model omni-2.0-mini --media
 basal serve --model cortex-1.0-max-compact

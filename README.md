@@ -313,6 +313,8 @@ Na M1 Pro sprawdziliśmy [krótkie wejścia tekstowe w Omni 2.0 Nano i Pico](rep
 i czas odpowiedzi przy 64–512 tokenach. [Pierwszy pomiar](reports/metal-fast-2026-12-21/README.md)
 obejmuje odczyt Nano i rekurencję Pico. [Drugi pomiar](reports/metal-second-2026-12-21/README.md)
 obejmuje też współdzielenie prefiksu przez cztery pytania w Pico.
+[Porównanie obu Mini](reports/metal-mini-2026-12-21/README.md)
+obejmuje eksport Omni 2.0 Mini BF16 i czasy odpowiedzi Bielika 3.0 Mini FP16.
 Poniższe pomiary dotyczą starszych modeli.
 
 Apple Silicon (Metal), pojedyncza decyzja (mediana, metodyka basal-bench)
