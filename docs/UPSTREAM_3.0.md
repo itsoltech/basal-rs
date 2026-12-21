@@ -38,15 +38,19 @@ z tabelami na hoście (48/48) i w Pico (56/56). Próba nie obejmowała mediów,
 Cortex, Bielika 3.0 ani pozostałych wariantów Omni. Nie ustaliliśmy minimalnej
 ilości pamięci potrzebnej do uruchomienia modeli na Macu.
 
-W [pomiarze czasu odpowiedzi na M1 Pro](../reports/metal-fast-2026-12-21/README.md)
-sprawdziliśmy dwie ścieżki dla Apple Silicon. Nano w BF16 i FP16 przetwarza
-tylko pozycję odpowiedzi w ostatnich 20 warstwach dla pojedynczego tekstu
-dwukierunkowego od 2 do 512 tokenów (`nano-last-token.v1`). Pico w FP32
-wykonuje rekurencję DeltaNet całego fragmentu w jednym wywołaniu GPU
-(`pico-deltanet.v1`). Obie ścieżki wymagają domyślnych ustawień `--kernels fused`
+Na Apple Silicon Nano w BF16 i FP16 (`nano-last-token.v2`) przetwarza tylko
+pozycję odpowiedzi w ostatnich 20 warstwach dla pojedynczego tekstu
+dwukierunkowego od 2 do 512 tokenów. Wcześniejsze warstwy korzystają ze
+wspólnych macierzy kluczy i wartości dla ośmiu głów przy wejściu bez
+dopełnienia. Pico w FP32 (`pico-deltanet.v3`) wykonuje rekurencję DeltaNet
+całego fragmentu w jednym wywołaniu GPU. Dla wejść do 512 tokenów łączy
+też konwolucję z SiLU i liczy wspólnie głowy uwagi.
+
+Obie ścieżki wymagają domyślnych ustawień `--kernels fused`
 i `--inference-mode auto` oraz adaptacyjnego planu. Zmieniają kolejność
-obliczeń i sygnaturę planu. Do porównań z poprzednią wersją użyj
-`--kernels candle`.
+obliczeń i sygnaturę planu. Opcja `--kernels candle` wyłącza zmiany opisane
+w [pierwszym](../reports/metal-fast-2026-12-21/README.md)
+i [drugim pomiarze czasu na M1 Pro](../reports/metal-second-2026-12-21/README.md).
 
 ```sh
 basal serve --model 3.0-mini

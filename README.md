@@ -310,7 +310,9 @@ pojedynczo, w partii i pod obciążeniem HTTP).
 [Uruchamianie nowych modeli na Metal](docs/UPSTREAM_3.0.md#apple-silicon)
 obejmuje Bielika 3.0, Omni i Cortex. Obsługa Gemmy na Macu jest eksperymentalna.
 Na M1 Pro sprawdziliśmy [krótkie wejścia tekstowe w Omni 2.0 Nano i Pico](reports/metal-m1-pr44-2026-12-21/README.md)
-oraz [czas odpowiedzi obu modeli przy 64–512 tokenach](reports/metal-fast-2026-12-21/README.md).
+i czas odpowiedzi przy 64–512 tokenach. [Pierwszy pomiar](reports/metal-fast-2026-12-21/README.md)
+obejmuje odczyt Nano i rekurencję Pico. [Drugi pomiar](reports/metal-second-2026-12-21/README.md)
+obejmuje też współdzielenie prefiksu przez cztery pytania w Pico.
 Poniższe pomiary dotyczą starszych modeli.
 
 Apple Silicon (Metal), pojedyncza decyzja (mediana, metodyka basal-bench)

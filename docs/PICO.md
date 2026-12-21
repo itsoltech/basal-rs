@@ -48,13 +48,20 @@ Silnik oznaczył kalibrację jako `unvalidated`. Zgodność wyborów nie
 potwierdza gwarancji progów ani jakości przy dłuższych wejściach.
 
 Na Apple Silicon profil Pico v4 z domyślnymi ustawieniami FP32 używa
-`pico-deltanet.v1`. Jeden kernel Metal liczy rekurencję dla całego fragmentu
-do 64 tokenów. Stan FP32 ma układ `[głowa, wartość, klucz]`. Każda gałąź
-zapisuje nowy stan i pozostawia wspólny prefiks bez zmian. Zmienia się
-kolejność sumowania. Opcja `--kernels candle` zachowuje poprzednią ścieżkę.
-W [porównaniu na M1 Pro](../reports/metal-fast-2026-12-21/README.md)
-decyzje w 56 odczytach zgadzały się z upstream FP32. Przy 64–512 tokenach
-mediany czasu odpowiedzi po rozgrzewce były 14,00–14,68 razy krótsze.
+`pico-deltanet.v3`. Jeden kernel Metal liczy rekurencję dla całego fragmentu
+do 64 tokenów. Stan FP32 ma układ `[głowa, wartość, klucz]`. Dla promptów
+do 512 tokenów osobny kernel łączy konwolucję i SiLU, bramka korzysta
+z RMSNorm Candle, a głowy uwagi liczą się razem. O wyborze ścieżki decyduje
+długość całego promptu. Jeśli w jednym drzewie są prompty do 512 tokenów
+i dłuższe, silnik liczy każdą gałąź od początku. Dzięki temu prefiks
+i reszta promptu zawsze korzystają z tej samej kolejności obliczeń.
+
+[Pierwszy pomiar na M1 Pro](../reports/metal-fast-2026-12-21/README.md)
+opisuje rekurencję, a [drugi](../reports/metal-second-2026-12-21/README.md)
+porównuje dwie kolejne wersje na pojedynczych pytaniach i drzewach.
+Wersję z fragmentami po 256 tokenów wycofaliśmy po pomiarze regresji
+przy czterech pytaniach o ten sam tekst. Opcja `--kernels candle` wyłącza
+obie rundy zmian.
 
 Stan konwolucji i rekurencji DeltaNet oraz K/V attention istnieją tylko podczas
 bieżącego wywołania backendu. Wspólny prefiks może być policzony raz;
