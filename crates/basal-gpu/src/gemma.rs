@@ -1235,8 +1235,11 @@ impl GemmaBackend {
         let (_, n, _, dim) = q.dims4()?;
         let past = window.map_or(0, |w| offset.min(w - 1));
         ensure!(kv.k.dim(1)? == past + n && kv.k.dims() == kv.v.dims(), "Mini attention cache length");
+        // FP16 inputs use the half GEMM with float accumulators. The
+        // softmax reduction stays in float; only its output rounds to half.
+        let dt = if q.dtype() == DType::F16 { DType::F16 } else { DType::F32 };
         let by_head =
-            |x: &Tensor| -> candle_core::Result<Tensor> { x.squeeze(0)?.transpose(0, 1)?.to_dtype(DType::F32) };
+            |x: &Tensor| -> candle_core::Result<Tensor> { x.squeeze(0)?.transpose(0, 1)?.to_dtype(dt)?.contiguous() };
         let key = by_head(&kv.k)?;
         let value = by_head(&kv.v)?;
         let mut tiles = Vec::new();
@@ -1248,15 +1251,16 @@ impl GemmaBackend {
                 .narrow(1, start, len)?
                 .reshape((len, 2, 4, dim))?
                 .transpose(0, 1)?
-                .to_dtype(DType::F32)?
+                .to_dtype(dt)?
                 .reshape((2, len * 4, dim))?;
             let (first, end) = window.map_or((0, n), |w| ((past + start + 1).saturating_sub(w), past + start + len));
             // Metal GEMM takes the stride between KV heads from the view.
             let k = key.narrow(1, first, end - first)?;
             let scores = query.matmul(&k.transpose(1, 2)?)?;
-            let probs = match window {
-                Some(w) => scores.apply_op1_no_bwd(&crate::fused::MiniSoftmax(w))?,
-                None => candle_nn::ops::softmax_last_dim(&scores)?,
+            let probs = if window.is_none() && dt == DType::F32 {
+                candle_nn::ops::softmax_last_dim(&scores)?
+            } else {
+                scores.apply_op1_no_bwd(&crate::fused::MiniSoftmax(window))?
             };
             let v = value.narrow(1, first, end - first)?;
             let out = probs.matmul(&v)?;
@@ -2568,6 +2572,9 @@ impl Backend for GemmaBackend {
             description["metal_path"] = json!(path.id());
             if path == MetalPath::MiniReadout {
                 description["softmax"] = json!("F32 with positional masks on Mini tiles, dense masks on fallback");
+                if self.precision == Precision::F16 {
+                    description["attention_products"] = json!("F16 on Mini tiles, F32 on readout and fallback");
+                }
             }
         }
         if let Some(limits) = self.two_way {
