@@ -250,6 +250,19 @@ kernel void attn_tree_f32(device const float *qkv [[buffer(0)]], device const fl
     }
 }
 
+// Input starts with the three cached rows. Output row t sees [t, t+3].
+kernel void pico_conv_f32(device const float *x [[buffer(0)]],
+                          device const float *w [[buffer(1)]],
+                          device float *out [[buffer(2)]],
+                          constant uint &channels [[buffer(3)]],
+                          uint id [[thread_position_in_grid]]) {
+    const uint base = (id % channels) * 4;
+    float sum = 0.0f;
+    for (uint tap = 0; tap < 4; ++tap)
+        sum += x[id + tap * channels] * w[base + tap];
+    out[id] = sum / (1.0f + precise::exp(-sum));
+}
+
 // Pico DeltaNet. Each 32-lane SIMD group owns one value column and
 // keeps its 128 key coefficients in registers through the whole chunk.
 // State is [head, value, key] between calls, including immutable prefix forks.

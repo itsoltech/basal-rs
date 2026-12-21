@@ -29,12 +29,10 @@ impl Qwen35Backend {
             "invalid Qwen3.5 prefill group"
         );
         let weights = self.weights.get();
-        // Metal visits one prompt at a time. CUDA groups keep a common stride.
-        let stride = self.prompt_chunk(short_contexts == [true]).min(512);
         if crate::plan::DiagnosticOverrides::process().host_timing() {
             eprintln!(
                 "{}",
-                json!({"qwen35_group":prompts.len(),"chunk":stride,"start":start,"lengths":prompts.iter().map(|p|p.len()).collect::<Vec<_>>()})
+                json!({"qwen35_group":prompts.len(),"chunk":self.chunk,"start":start,"lengths":prompts.iter().map(|p|p.len()).collect::<Vec<_>>()})
             );
         }
         let mut last = vec![None; prompts.len()];
@@ -42,6 +40,7 @@ impl Qwen35Backend {
         let longest = prompts.iter().map(|p| p.len()).max().unwrap_or(0);
         // A prompt keeps its own chunk boundaries and attention path when another prompt joins the group.
         // Visit short boundaries too; long rows are active only at their fixed larger boundaries.
+        let stride = self.chunk.min(512);
         for chunk_start in (0..longest).step_by(stride) {
             let offset = start + chunk_start;
             let mut rows = prompts
@@ -149,9 +148,14 @@ impl Qwen35Backend {
             let active = mixed_rows.len();
             let mixed = match &layer.mixer {
                 Mixer::Attention(w) => self.attention(w, input, &mut states[i], row)?,
-                Mixer::DeltaNet(w) => {
-                    self.delta(w, input, &mut states[i], projected.as_ref().map(|p| &p[active]), gates)?
-                }
+                Mixer::DeltaNet(w) => self.delta(
+                    w,
+                    input,
+                    &mut states[i],
+                    projected.as_ref().map(|p| &p[active]),
+                    self.metal_recurrence && row.short_context,
+                    gates,
+                )?,
             };
             mixed_rows.push(mixed);
         }

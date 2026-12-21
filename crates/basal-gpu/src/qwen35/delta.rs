@@ -55,6 +55,7 @@ impl Qwen35Backend {
         x: &Tensor,
         state: &mut State,
         projected: Option<&Tensor>,
+        metal_short: bool,
         gates: &mut StageGates<'_>,
     ) -> Result<Tensor> {
         let c = &self.cfg;
@@ -76,7 +77,7 @@ impl Qwen35Backend {
         let a = project(&w.a, channels + vh * vd, vh)?;
         let b = project(&w.b, channels + vh * vd + vh, vh)?;
         trace = self.trace_mark(trace, "delta-projection", n)?;
-        let mixed = self.convolve(w, raw, x.dtype(), state)?;
+        let mixed = self.convolve(w, raw, x.dtype(), state, metal_short)?;
         trace = self.trace_mark(trace, "delta-convolution", n)?;
         let prepared = self.prepare(w, &mixed, &a, &b)?;
         let recurrent = match state.recurrent.take() {
@@ -90,14 +91,21 @@ impl Qwen35Backend {
         let out = if outputs.len() == 1 { outputs[0].clone() } else { Tensor::cat(&outputs, 0)? };
         let out = out.to_dtype(x.dtype())?;
         let z = project(&w.z, channels, vh * vd)?.reshape((n, vh, vd))?;
-        let out = self.gated_norm(&out, &z, &w.norm, x.dtype())?;
+        let out = self.gated_norm(&out, &z, &w.norm, x.dtype(), metal_short)?;
         self.trace_mark(trace, "delta-gated-norm", n)?;
         Ok(out.reshape((n, vh * vd))?)
     }
 
     /// Causal depthwise convolution of `raw` after the cached history, followed by SiLU. The last
     /// `conv_kernel - 1` input rows become the next history.
-    fn convolve(&self, w: &DeltaNet, raw: Tensor, dtype: DType, state: &mut State) -> Result<Tensor> {
+    fn convolve(
+        &self,
+        w: &DeltaNet,
+        raw: Tensor,
+        dtype: DType,
+        state: &mut State,
+        metal_short: bool,
+    ) -> Result<Tensor> {
         let c = &self.cfg;
         let (n, channels) = raw.dims2()?;
         let history = match state.conv.take() {
@@ -106,12 +114,13 @@ impl Qwen35Backend {
         };
         let all = Tensor::cat(&[history, raw], 0)?;
         let conv_w = w.conv.to_dtype(DType::F32)?.reshape((channels, c.conv_kernel))?;
-        let mixed = self.depthwise_conv(&all, &conv_w, n, dtype)?;
-        // Do not retain the entire projection behind a few rows of history.
-        let tail = all.narrow(0, n, c.conv_kernel - 1)?;
-        state.conv =
-            Some(if self.metal_recurrence && n > super::CHUNK { tail.force_contiguous()? } else { tail.contiguous()? });
-        Ok(mixed)
+        state.conv = Some(all.narrow(0, n, c.conv_kernel - 1)?.contiguous()?);
+        #[cfg(target_os = "macos")]
+        if metal_short && c.conv_kernel == 4 {
+            return Ok(all.apply_op2_no_bwd(&conv_w, &crate::fused::PicoConv)?);
+        }
+        let _ = metal_short;
+        self.depthwise_conv(&all, &conv_w, n, dtype)
     }
 
     fn depthwise_conv(&self, all: &Tensor, weight: &Tensor, n: usize, dtype: DType) -> Result<Tensor> {
@@ -172,8 +181,6 @@ impl Qwen35Backend {
             let params = Tensor::stack(&[&p.decay, &p.beta], 0)?;
             let out = qkv.apply_op3_no_bwd(&params, &recurrent, &crate::fused::PicoDelta)?;
             let next = out.narrow(0, n, 128)?.reshape(recurrent.shape())?;
-            // Keep at most one reference chunk of extra storage per layer and live fork.
-            let next = if n > super::CHUNK { next.force_contiguous()? } else { next };
             return Ok((vec![out.narrow(0, 0, n)?], next));
         }
         #[cfg(feature = "cuda")]
@@ -205,7 +212,11 @@ impl Qwen35Backend {
     }
 
     /// Gated RMS uses direct FP32 weights, unlike zero-centered decoder RMSNorm.
-    fn gated_norm(&self, x: &Tensor, z: &Tensor, weight: &Tensor, dtype: DType) -> Result<Tensor> {
+    fn gated_norm(&self, x: &Tensor, z: &Tensor, weight: &Tensor, dtype: DType, metal_short: bool) -> Result<Tensor> {
+        if metal_short {
+            let norm = candle_nn::ops::rms_norm(x, weight, self.cfg.rms_eps as f32)?;
+            return Ok(norm.mul(&candle_nn::ops::silu(z)?)?);
+        }
         #[cfg(feature = "cuda")]
         if self.dev.is_cuda() && self.cfg.linear_value_dim <= 256 {
             return Ok(crate::fused::qwen35_gated_norm(x, z, weight, self.cfg.rms_eps)?);

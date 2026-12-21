@@ -82,9 +82,9 @@ impl Qwen35Backend {
             return 0;
         }
         let first = &prompts[0];
-        let short = self.is_short(first.len());
-        // Prefix snapshots must have the same GEMM shapes as each independent prompt.
-        if self.metal_recurrence && prompts.iter().any(|p| self.is_short(p.len()) != short) {
+        // Metal uses different reductions for short and long prompts. Never
+        // continue a branch from a prefix computed with a different policy.
+        if self.metal_recurrence && prompts.iter().any(|p| self.is_short(p.len()) != self.is_short(first.len())) {
             return 0;
         }
         let common =
@@ -92,8 +92,7 @@ impl Qwen35Backend {
         if self.arbitrary_prefix && prompts.iter().all(|p| self.is_short(p.len())) {
             common
         } else {
-            let chunk = self.prompt_chunk(short);
-            common / chunk * chunk
+            common / self.chunk * self.chunk
         }
     }
 
@@ -145,10 +144,7 @@ impl Qwen35Backend {
             Some((len, states)) => (len, states.to_vec()),
             None => (0, self.fresh_states()),
         };
-        ensure!(
-            start < ids.len() && start % self.prompt_chunk(self.is_short(ids.len())) == 0,
-            "invalid Qwen3.5 prefix boundary"
-        );
+        ensure!(start < ids.len() && start % self.chunk == 0, "invalid Qwen3.5 prefix boundary");
         let last = self.prefill(&ids[start..], self.is_short(ids.len()), start, &mut states, gates)?;
         self.readout(&last, codes)
     }

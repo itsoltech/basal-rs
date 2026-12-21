@@ -246,6 +246,46 @@ fn no_cpu() -> Result<(CpuStorage, Shape)> {
     candle_core::bail!("fused kernels run on Metal or CUDA only")
 }
 
+/// Four-tap depthwise convolution and SiLU on the current rows plus three history rows.
+#[cfg(target_os = "macos")]
+pub(crate) struct PicoConv;
+
+#[cfg(target_os = "macos")]
+impl CustomOp2 for PicoConv {
+    fn name(&self) -> &'static str {
+        "pico_conv_f32"
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        no_cpu()
+    }
+
+    fn metal_fwd(&self, x: &MetalStorage, xl: &Layout, w: &MetalStorage, wl: &Layout) -> Result<(MetalStorage, Shape)> {
+        let dev = x.device();
+        let (rows, channels) = xl.shape().dims2()?;
+        if !(4..=crate::qwen35::CHUNK + 3).contains(&rows)
+            || !(1..=3 * 16 * 128).contains(&channels)
+            || wl.shape().dims() != [channels, 4]
+            || x.dtype() != DType::F32
+            || w.dtype() != DType::F32
+            || w.device().id() != dev.id()
+        {
+            candle_core::bail!("Pico convolution: incompatible shapes, dtype or device");
+        }
+        let total = (rows - 3) * channels;
+        let out = dev.new_buffer_builder().with_size_for(total, DType::F32).with_label(self.name()).build()?;
+        launch(
+            dev,
+            self.name(),
+            &[(x, contiguous(xl, "history and input")?), (w, contiguous(wl, "conv weights")?)],
+            &out,
+            &[channels as u32],
+            total,
+        )?;
+        Ok((MetalStorage::new(out, dev.clone(), total, DType::F32), Shape::from((rows - 3, channels))))
+    }
+}
+
 /// The stored state is [head, value, key]. Only the zero initial state
 /// and outputs of this operation are used as recurrent inputs.
 #[cfg(target_os = "macos")]
@@ -282,7 +322,7 @@ impl CustomOp3 for PicoDelta {
         let dev = qkv.device();
         let (planes, n, heads, dim) = ql.shape().dims4()?;
         if (planes, heads, dim) != (3, 16, 128)
-            || !(1..=crate::qwen35::METAL_CHUNK).contains(&n)
+            || !(1..=crate::qwen35::CHUNK).contains(&n)
             || gl.shape().dims() != [2, n, heads]
             || sl.shape().dims() != [heads, dim, dim]
             || [qkv, gates, state].iter().any(|s| s.dtype() != DType::F32 || s.device().id() != dev.id())

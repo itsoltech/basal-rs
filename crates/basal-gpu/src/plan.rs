@@ -908,7 +908,7 @@ impl MetalPath {
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::NanoReadout => "nano-last-token.v2",
-            Self::PicoRecurrence => "pico-deltanet.v2",
+            Self::PicoRecurrence => "pico-deltanet.v3",
         }
     }
 }
