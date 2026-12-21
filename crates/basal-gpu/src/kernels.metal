@@ -316,6 +316,29 @@ kernel void mini_norm(device const T *x [[buffer(0)]], device const T *w [[buffe
         out[base + j] = T(float(x[base + j]) * scale * float(w[j]));
 }
 
+// The PLE projection and the learned embedding both round to half before
+// their sum. Each group handles one 256-wide layer of one token.
+kernel void mini_ple_f16(device const half *context [[buffer(0)]], device const half *identity [[buffer(1)]],
+                         device const half *w [[buffer(2)]], device half *out [[buffer(3)]],
+                         constant float &factor [[buffer(4)]], constant float &eps [[buffer(5)]],
+                         uint id [[thread_position_in_grid]]) {
+    uint base = (id / 32) * 256;
+    float x[8], sum = 0.f;
+    for (uint i = 0; i < 8; ++i) {
+        uint j = base + id % 32 + 32 * i;
+        x[i] = float(half(float(context[j]) * factor));
+        sum += x[i] * x[i];
+    }
+    float scale = rsqrt(simd_sum(sum) / 256.f + eps);
+    for (uint i = 0; i < 8; ++i) {
+        uint col = id % 32 + 32 * i;
+        uint j = base + col;
+        half norm = half(x[i] * scale * float(w[col]));
+        half combined = norm + identity[j] * half(16);
+        out[j] = half(float(combined) * M_SQRT1_2_F);
+    }
+}
+
 // Match Candle GELU-tanh and the model's rounding before multiplication.
 template <typename T>
 kernel void mini_gelu_mul(device const T *gate [[buffer(0)]], device const T *up [[buffer(1)]],

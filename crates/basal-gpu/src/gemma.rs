@@ -1572,6 +1572,26 @@ impl GemmaBackend {
             .reshape((batch, n, c.heads * c.head_dim))?)
     }
 
+    fn layer_inputs(&self, context: Tensor, identity: Tensor, w: &Tensor, factor: f64, mini: bool) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if mini && self.cfg.per_layer_input == 256 && w.dtype() == DType::F16 {
+            let op = crate::fused::MiniPle { factor: factor as f32, eps: self.cfg.rms_eps as f32 };
+            return Ok(context.apply_op3_no_bwd(&identity, w, &op)?);
+        }
+        // Omni 2 uses Python scalars, with only the result rounded to the model dtype.
+        let dt = context.dtype();
+        let scaled = |x: Tensor, factor: f64| -> Result<Tensor> {
+            if self.two_way.is_some() {
+                return Ok((x.to_dtype(DType::F32)? * factor)?.to_dtype(dt)?);
+            }
+            Ok((x * factor)?)
+        };
+        let identity = (identity * rounded((self.cfg.per_layer_input as f64).sqrt(), dt))?;
+        let context = scaled(context, factor)?;
+        let sum = (self.block_norm(&context, Some(w), mini)? + identity)?;
+        scaled(sum, std::f64::consts::FRAC_1_SQRT_2)
+    }
+
     fn mini_prompt(&self, prompt: Prompt<'_>, batch: usize, tokens: usize, readouts: &[usize]) -> bool {
         self.metal_readout == Some(MetalPath::MiniReadout)
             && tokens <= Self::OMNI_LONG_LIMIT
@@ -1670,21 +1690,12 @@ impl GemmaBackend {
                 if matches!(ple_ids, Cow::Owned(_)) {
                     indices = packed::Indices::new(&ple_ids);
                 }
-                let identity = (embed.rows(&mut indices, &self.dev)?.to_dtype(dt)?
-                    * rounded((self.cfg.per_layer_input as f64).sqrt(), dt))?
-                .reshape((batch, n, self.cfg.layers.len(), self.cfg.per_layer_input))?;
-                // Omni 2 uses Python scalars, with only the result rounded to the model dtype.
-                let scaled = |x: Tensor, factor: f64| -> Result<Tensor> {
-                    if self.two_way.is_some() {
-                        return Ok((x.to_dtype(DType::F32)? * factor)?.to_dtype(dt)?);
-                    }
-                    Ok((x * factor)?)
-                };
-                let context = scaled(self.linear(&x, proj)?, (self.cfg.hidden as f64).sqrt().recip())?
-                    .reshape(identity.shape())?;
+                let shape = (batch, n, self.cfg.layers.len(), self.cfg.per_layer_input);
+                let identity = embed.rows(&mut indices, &self.dev)?.to_dtype(dt)?.reshape(shape)?;
+                let context = self.linear(&x, proj)?.reshape(shape)?;
+                let factor = (self.cfg.hidden as f64).sqrt().recip();
                 let mini = dt == DType::F16 && self.mini_prompt(prompt, batch, n, readouts);
-                let sum = (self.block_norm(&context, Some(w), mini)? + identity)?;
-                Some(scaled(sum, std::f64::consts::FRAC_1_SQRT_2)?)
+                Some(self.layer_inputs(context, identity, w, factor, mini)?)
             } else {
                 None
             };

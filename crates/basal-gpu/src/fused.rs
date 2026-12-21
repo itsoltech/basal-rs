@@ -310,6 +310,63 @@ impl CustomOp2 for MiniOp {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) struct MiniPle {
+    pub factor: f32,
+    pub eps: f32,
+}
+
+#[cfg(target_os = "macos")]
+impl CustomOp3 for MiniPle {
+    fn name(&self) -> &'static str {
+        "mini_ple_f16"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        no_cpu()
+    }
+
+    fn metal_fwd(
+        &self,
+        x: &MetalStorage,
+        xl: &Layout,
+        table: &MetalStorage,
+        tl: &Layout,
+        w: &MetalStorage,
+        wl: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        let dev = x.device();
+        let total = xl.shape().elem_count();
+        if xl.dims().last() != Some(&256)
+            || tl.dims() != xl.dims()
+            || wl.dims() != [256]
+            || !(256..=u32::MAX as usize).contains(&total)
+            || [x, table, w].iter().any(|s| s.dtype() != DType::F16 || s.device().id() != dev.id())
+        {
+            candle_core::bail!("Mini PLE: incompatible shapes, dtype or device");
+        }
+        metal::check_simd(dev, self.name())?;
+        let out = dev.new_buffer_builder().with_size_for(total, DType::F16).with_label(self.name()).build()?;
+        launch(
+            dev,
+            self.name(),
+            &[(x, contiguous(xl, "context")?), (table, contiguous(tl, "embedding")?), (w, contiguous(wl, "weight")?)],
+            &out,
+            &[self.factor.to_bits(), self.eps.to_bits()],
+            total / 8,
+        )?;
+        Ok((MetalStorage::new(out, dev.clone(), total, DType::F16), xl.shape().clone()))
+    }
+}
+
 /// Four-tap depthwise convolution and SiLU on the current rows plus three history rows.
 #[cfg(target_os = "macos")]
 pub(crate) struct PicoConv;
