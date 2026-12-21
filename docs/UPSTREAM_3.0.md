@@ -56,12 +56,20 @@ w [pierwszym](../reports/metal-fast-2026-12-21/README.md)
 i [drugim pomiarze czasu na M1 Pro](../reports/metal-second-2026-12-21/README.md).
 
 Omni 2.0 Mini w BF16 przy tych samych ustawieniach korzysta z
-`mini-last-token.v1` dla pojedynczego tekstu dwukierunkowego od 2 do 512
+`mini-last-token.v2` dla pojedynczego tekstu dwukierunkowego od 2 do 512
 tokenów. Cztery głowy zapytania współdzielą jedną głowę kluczy i wartości.
-Ostatnie 18 warstw aktualizuje tylko pozycję odpowiedzi. Mini Preview
-i FP16 zachowują ogólną ścieżkę Gemmy. Pomiar pojedynczego eksportu BF16
-nie określa czasu pojedynczej odpowiedzi. W Bieliku pozostawiliśmy domyślne
-ustawienia po dwóch seriach pomiarów na M1 Pro.
+Ostatnie 18 warstw aktualizuje tylko pozycję odpowiedzi. Dla tekstu bez
+dopełnienia i przesunięcia wersja v2 wykonuje RMSNorm z redukcją w FP32
+i łączy GELU z mnożeniem, zachowując pośrednie zaokrąglenie do BF16.
+Mini Preview i FP16 zachowują ogólną ścieżkę Gemmy.
+
+W [pomiarze na M1 Pro](../reports/metal-mini-norm-2026-12-21/README.md)
+mediany czasu odpowiedzi Omni Mini spadły o 15–21% względem v1.
+Użyliśmy tabel na hoście i kopii wag z pominięciem nieużywanych bloków
+tabeli osadzeń warstw. Wynik dotyczy czterech sprawdzonych tekstów.
+Do pracy używaj pełnych wag wydawcy. Dla Bielika oba warianty łączące
+normalizację z dodawaniem dały niestabilne wyniki lub wydłużyły czas,
+więc zachowaliśmy dotychczasową ścieżkę.
 
 ```sh
 basal serve --model 3.0-mini

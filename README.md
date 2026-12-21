@@ -315,6 +315,10 @@ obejmuje odczyt Nano i rekurencję Pico. [Drugi pomiar](reports/metal-second-202
 obejmuje też współdzielenie prefiksu przez cztery pytania w Pico.
 [Porównanie obu Mini](reports/metal-mini-2026-12-21/README.md)
 obejmuje eksport Omni 2.0 Mini BF16 i czasy odpowiedzi Bielika 3.0 Mini FP16.
+W [kolejnej serii bez kwantyzacji](reports/metal-mini-norm-2026-12-21/README.md)
+Omni Mini skrócił medianę czasu odpowiedzi o 15–21% dla sprawdzonych
+tekstów o długości 64–512 tokenów. W Bieliku pozostawiliśmy dotychczasowe
+obliczenia.
 Poniższe pomiary dotyczą starszych modeli.
 
 Apple Silicon (Metal), pojedyncza decyzja (mediana, metodyka basal-bench)
