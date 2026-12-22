@@ -122,6 +122,31 @@ impl Kv {
     }
 }
 
+// Head-major K/V for the final Mini query. Each of the two kinds of
+// attention keeps only its latest producer for the rest of this prompt.
+struct ReadoutKv {
+    source: usize,
+    key: Tensor,
+    value: Tensor,
+}
+
+impl ReadoutKv {
+    fn attend(slot: &mut Option<Self>, q: &Tensor, kv: &Kv, c: &GemmaLayerConfig, window: usize) -> Result<Tensor> {
+        if slot.as_ref().is_none_or(|r| r.source != c.kv_source) {
+            // The unpadded query is the last token. Its entire visible range
+            // is a suffix of the source, even on a continuation chunk.
+            let keys = kv.k.dim(1)?;
+            let len = if c.sliding { keys.min(window) } else { keys };
+            let prepare = |x: &Tensor| x.narrow(1, keys - len, len)?.squeeze(0)?.transpose(0, 1)?.contiguous();
+            *slot = Some(Self { source: c.kv_source, key: prepare(&kv.k)?, value: prepare(&kv.v)? });
+        }
+        let r = slot.as_ref().context("missing Mini readout KV")?;
+        let scores = q.reshape((2, 4, c.head_dim))?.matmul(&r.key.transpose(1, 2)?)?;
+        let probs = scores.apply_op1_no_bwd(&crate::fused::MiniSoftmax(None))?;
+        Ok(probs.matmul(&r.value)?.reshape((1, 1, 8 * c.head_dim))?)
+    }
+}
+
 pub struct GemmaBackend {
     pub(crate) dev: Device,
     /// The GPU ordinal `dev` was opened with ([`crate::gpu_device`]).
@@ -986,7 +1011,11 @@ impl GemmaBackend {
             if (32..=Self::OMNI_LONG_LIMIT).contains(&rows) && k >= 512 && n >= 512 {
                 let tile = if (1..=32).contains(&(rows % 64)) { (32, 64, 16, 1, 2) } else { (64, 32, 32, 2, 2) };
                 // Schedule up to eight row tiles together to reuse a weight tile.
-                let swizzle = rows.div_ceil(tile.0).next_power_of_two().ilog2().min(3);
+                let swizzle = if tile.0 == 32 {
+                    rows.div_ceil(32).next_power_of_two().ilog2().min(3)
+                } else {
+                    u32::from(rows >= 128)
+                };
                 let cfg = crate::gemm::GemmConfig::new(tile, swizzle as i32);
                 return Ok(crate::gemm::gemm_nt(&x.reshape((rows, k))?, w, cfg)?.reshape((1, rows, n))?);
             }
@@ -1841,16 +1870,19 @@ impl GemmaBackend {
         let end = offset + tokens;
         // Share one [batch, 1, 1, keys] mask across all reduced sliding layers.
         // When every live prefix fits the window, right padding alone suffices.
-        let last_window = if prompt.two_way && last_kv.is_some() && readouts.iter().any(|&last| last >= window) {
-            let mut rows = vec![f32::NEG_INFINITY; batch * tokens];
-            for (row, &last) in rows.chunks_exact_mut(tokens).zip(readouts) {
-                let end = last + 1;
-                row[end.saturating_sub(window)..end].fill(0.0);
-            }
-            Some(Tensor::from_vec(rows, (batch, 1, 1, tokens), &self.dev)?)
-        } else {
-            None
-        };
+        let mini_readout = mini && x.dtype() == DType::F16;
+        let mut readout_kv = [None, None];
+        let last_window =
+            if !mini_readout && prompt.two_way && last_kv.is_some() && readouts.iter().any(|&last| last >= window) {
+                let mut rows = vec![f32::NEG_INFINITY; batch * tokens];
+                for (row, &last) in rows.chunks_exact_mut(tokens).zip(readouts) {
+                    let end = last + 1;
+                    row[end.saturating_sub(window)..end].fill(0.0);
+                }
+                Some(Tensor::from_vec(rows, (batch, 1, 1, tokens), &self.dev)?)
+            } else {
+                None
+            };
         let mut short_ple = None;
         let mut positions_ro = Vec::new();
 
@@ -1956,7 +1988,9 @@ impl GemmaBackend {
                 x = x.narrow(1, first, 1)?.force_contiguous()?;
             }
             let position = if reduced && document { offset + readouts[0] } else { offset + first };
-            let attended = if mini && !last_only && (c.sliding || end <= Self::OMNI_DOCUMENT_LIMIT) {
+            let attended = if mini_readout && last_only {
+                ReadoutKv::attend(&mut readout_kv[usize::from(c.sliding)], &query, &kv, c, window)?
+            } else if mini && !last_only && (c.sliding || end <= Self::OMNI_DOCUMENT_LIMIT) {
                 let span = if c.sliding { Some(window) } else { (!prompt.two_way).then_some(end) };
                 Self::mini_attention(&query, &kv, offset, span)?
             } else if let Some(mask) = nano_mask.as_ref().filter(|_| !reduced && c.kv_heads == 1 && c.heads == 8) {
@@ -2634,7 +2668,7 @@ impl Backend for GemmaBackend {
                 description["softmax"] = json!("F32 with positional masks on Mini tiles, dense masks on fallback");
                 if self.precision == Precision::F16 {
                     description["gemm"] = json!("Candle Metal with Mini Steel projection tiles");
-                    description["attention_products"] = json!("F16 on Mini tiles, F32 on readout and fallback");
+                    description["attention_products"] = json!("F16 on Mini tiles and last query, F32 on fallback");
                 }
             }
         }

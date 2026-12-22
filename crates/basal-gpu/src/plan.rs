@@ -898,7 +898,7 @@ impl MetalPath {
                     && (c.heads, c.kv_heads, c.head_dim) == (16, 2, 128)
                     && !DiagnosticOverrides::process().att_present()
                     && DiagnosticOverrides::process().att_sg().is_none()
-                    && crate::metal_info().is_some_and(|(name, _)| name == "Apple M1 Pro") =>
+                    && crate::is_metal_m1_pro() =>
             {
                 Some(Self::BielikAttention)
             }
@@ -908,7 +908,9 @@ impl MetalPath {
                 match (c.hidden, c.layers.len()) {
                     (1536, 35) => Some(Self::NanoReadout),
                     (2560, 42)
-                        if profile == METAL_OMNI_MINI && c.layers.iter().all(|l| l.heads == 8 && l.kv_heads == 2) =>
+                        if profile == METAL_OMNI_MINI
+                            && (o.precision == Precision::Bf16 || crate::is_metal_m1_pro())
+                            && c.layers.iter().all(|l| l.heads == 8 && l.kv_heads == 2) =>
                     {
                         Some(Self::MiniReadout)
                     }
@@ -930,7 +932,7 @@ impl MetalPath {
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::NanoReadout => "nano-last-token.v2",
-            Self::MiniReadout => "mini-last-token.v12",
+            Self::MiniReadout => "mini-last-token.v14",
             Self::BielikAttention => "bielik-sdpa.v4",
             Self::PicoRecurrence => "pico-deltanet.v3",
         }

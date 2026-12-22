@@ -90,6 +90,14 @@ pub fn metal_info() -> Option<(String, u64)> {
     Some((d.name().to_string(), d.recommendedMaxWorkingSetSize()))
 }
 
+/// Whether this Metal build targets the GPU measured for the Mini FP16 paths.
+pub fn is_metal_m1_pro() -> bool {
+    #[cfg(target_os = "macos")]
+    return METAL_BACKEND && metal_info().is_some_and(|(name, _)| name == "Apple M1 Pro");
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 /// Token id written into padding columns (never attended to by real tokens). Matches the upstream pad token `</s>`.
 const PAD_ID: u32 = 2;
 /// Minimum number of tokens after the template for a new state capture.

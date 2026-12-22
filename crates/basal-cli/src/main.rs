@@ -326,7 +326,8 @@ impl GpuArgs {
             && self.inference_mode == "auto"
             && self.kernels == "fused"
             && self.reproducibility()? == basal_gpu::Reproducibility::Adaptive
-            && basal_gpu::metal_info().is_some_and(|(name, _)| name == "Apple M1 Pro")
+            && self.quantization.as_deref().unwrap_or("none") == "none"
+            && basal_gpu::is_metal_m1_pro()
         {
             return Ok(basal_gpu::Precision::F16);
         }
