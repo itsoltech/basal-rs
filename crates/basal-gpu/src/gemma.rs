@@ -1022,15 +1022,7 @@ impl GemmaBackend {
             // Keep Candle's GEMV for the single readout. A 32-row tile
             // avoids half-empty 64-row groups on a short final tile.
             if (32..=Self::OMNI_LONG_LIMIT).contains(&rows) && k >= 512 && n >= 512 {
-                let tile = if (1..=32).contains(&(rows % 64)) { (32, 64, 16, 1, 2) } else { (64, 32, 32, 2, 2) };
-                // Schedule up to eight row tiles together to reuse a weight tile.
-                let swizzle = if tile.0 == 32 {
-                    rows.div_ceil(32).next_power_of_two().ilog2().min(3)
-                } else {
-                    u32::from(rows >= 128)
-                };
-                let cfg = crate::gemm::GemmConfig::new(tile, swizzle as i32);
-                return Ok(crate::gemm::gemm_nt(&x.reshape((rows, k))?, w, cfg)?.reshape((1, rows, n))?);
+                return Ok(crate::gemm::mini_projection(&x.reshape((rows, k))?, w)?.reshape((1, rows, n))?);
             }
         }
         if self.optimized() && self.two_way.is_some() {
