@@ -307,6 +307,32 @@ impl GpuArgs {
         !self.no_prefix_cache && engine.manifest.two_way.is_none() && engine.backend.supports_prefix_cache()
     }
 
+    fn reproducibility(&self) -> Result<basal_gpu::Reproducibility> {
+        if let Some(gemm) = &self.resolved_gemm {
+            return Ok(gemm.reproducibility);
+        }
+        let value = self.gemm_table.as_deref().unwrap_or(Path::new("none"));
+        Ok(gemm_artifact::TableRequest::parse(&value.to_string_lossy())?.reproducibility())
+    }
+
+    fn precision(&self, manifest: &ModelManifest, device: usize) -> Result<basal_gpu::Precision> {
+        let dtype = self.model_options.effective_dtype(&self.dtype);
+        // Only the measured text configuration uses the M1 Pro override.
+        // Explicit dtypes, pinned plans and the reference kernels retain their policy.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if dtype == "auto"
+            && self.model_options.table_offload.as_deref() == Some("on")
+            && models::execution_profile(manifest, &self.model_options).id == basal_gpu::plan::METAL_OMNI_MINI
+            && self.inference_mode == "auto"
+            && self.kernels == "fused"
+            && self.reproducibility()? == basal_gpu::Reproducibility::Adaptive
+            && basal_gpu::metal_info().is_some_and(|(name, _)| name == "Apple M1 Pro")
+        {
+            return Ok(basal_gpu::Precision::F16);
+        }
+        config::model_precision(dtype, manifest, device)
+    }
+
     fn table_offload(&self) -> Result<bool> {
         if !self.model_options.wants_tables() {
             return Ok(false);
@@ -952,19 +978,12 @@ fn check_thinking_gpu_options(g: &GpuArgs) -> Result<()> {
     if g.model_options.think_numerics()? == model_options::ThinkNumerics::Inherit {
         return Ok(());
     }
-    let reproducibility = match &g.resolved_gemm {
-        Some(gemm) => gemm.reproducibility,
-        None => gemm_artifact::TableRequest::parse(
-            &g.gemm_table.as_ref().map(|p| p.to_string_lossy()).unwrap_or("none".into()),
-        )?
-        .reproducibility(),
-    };
     g.model_options.check_think_execution(
         Kernels::parse(&g.kernels)?,
         g.quantization.as_deref().unwrap_or("none").parse()?,
         parse_inference_mode(&g.inference_mode)?,
         g.layer_split.is_some(),
-        reproducibility,
+        g.reproducibility()?,
     )
 }
 
@@ -1013,7 +1032,7 @@ fn planned_engine_from_manifest(
     if let Some(artifacts) = &exits {
         GpuBackend::early_exit_resident_bytes(artifacts, &manifest.config)?;
     }
-    let precision = config::model_precision(g.model_options.effective_dtype(&g.dtype), &manifest, g.devices()[0])?;
+    let precision = g.precision(&manifest, g.devices()[0])?;
     if let Some(split) = &g.layer_split {
         // the stages must cover the model's layers exactly: checked before any weight is read
         config::check_split_coverage(&manifest.name, split, manifest.config.num_layers())?;

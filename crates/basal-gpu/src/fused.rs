@@ -310,6 +310,63 @@ impl CustomOp2 for MiniOp {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) struct MiniPle {
+    pub factor: f32,
+    pub eps: f32,
+}
+
+#[cfg(target_os = "macos")]
+impl CustomOp3 for MiniPle {
+    fn name(&self) -> &'static str {
+        "mini_ple_f16"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        no_cpu()
+    }
+
+    fn metal_fwd(
+        &self,
+        x: &MetalStorage,
+        xl: &Layout,
+        table: &MetalStorage,
+        tl: &Layout,
+        w: &MetalStorage,
+        wl: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        let dev = x.device();
+        let total = xl.shape().elem_count();
+        if xl.dims().last() != Some(&256)
+            || tl.dims() != xl.dims()
+            || wl.dims() != [256]
+            || !(256..=u32::MAX as usize).contains(&total)
+            || [x, table, w].iter().any(|s| s.dtype() != DType::F16 || s.device().id() != dev.id())
+        {
+            candle_core::bail!("Mini PLE: incompatible shapes, dtype or device");
+        }
+        metal::check_simd(dev, self.name())?;
+        let out = dev.new_buffer_builder().with_size_for(total, DType::F16).with_label(self.name()).build()?;
+        launch(
+            dev,
+            self.name(),
+            &[(x, contiguous(xl, "context")?), (table, contiguous(tl, "embedding")?), (w, contiguous(wl, "weight")?)],
+            &out,
+            &[self.factor.to_bits(), self.eps.to_bits()],
+            total / 8,
+        )?;
+        Ok((MetalStorage::new(out, dev.clone(), total, DType::F16), xl.shape().clone()))
+    }
+}
+
 /// Four-tap depthwise convolution and SiLU on the current rows plus three history rows.
 #[cfg(target_os = "macos")]
 pub(crate) struct PicoConv;
@@ -1914,35 +1971,37 @@ pub(crate) fn positional_masked_softmax(
 }
 
 /// One F32 softmax per row of [2 KV heads, queries * 4, keys].
-pub(crate) struct MiniSoftmax(pub usize);
+pub(crate) struct MiniSoftmax(pub Option<usize>);
 
 impl CustomOp1 for MiniSoftmax {
     fn name(&self) -> &'static str {
-        "mini_softmax_f32"
+        "mini_softmax"
     }
 
     fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
-        candle_core::bail!("Mini softmax (window {}) requires Metal", self.0)
+        candle_core::bail!("Mini softmax (window {:?}) requires Metal", self.0)
     }
 
     #[cfg(target_os = "macos")]
     fn metal_fwd(&self, x: &MetalStorage, xl: &Layout) -> Result<(MetalStorage, Shape)> {
         let (groups, rows, keys) = xl.shape().dims3()?;
-        if x.dtype() != DType::F32
+        let limit = u32::MAX as usize;
+        if !matches!(x.dtype(), DType::F32 | DType::F16)
             || groups != 2
             || !(4..=2048).contains(&rows)
             || !rows.is_multiple_of(4)
-            || !(rows / 4..=8192).contains(&keys)
-            || !(1..=8192).contains(&self.0)
+            || !(rows / 4..=limit / (groups * rows)).contains(&keys)
+            || self.0.is_some_and(|w| !(1..=limit).contains(&w))
         {
             candle_core::bail!("Mini softmax: incompatible scores or window");
         }
         let dev = x.device();
-        metal::check_simd(dev, self.name())?;
+        let name = format!("{}_{}", self.name(), suffix(x.dtype())?);
+        metal::check_simd(dev, &name)?;
         let len = xl.shape().elem_count();
-        let out = dev.new_buffer_builder().with_size_for(len, DType::F32).with_label(self.name()).build()?;
-        let params = [(rows / 4) as u32, keys as u32, self.0 as u32];
-        launch(dev, self.name(), &[(x, contiguous(xl, "scores")?)], &out, &params, groups * rows * 32)?;
-        Ok((MetalStorage::new(out, dev.clone(), len, DType::F32), xl.shape().clone()))
+        let out = dev.new_buffer_builder().with_size_for(len, x.dtype()).with_label(self.name()).build()?;
+        let params = [(rows / 4) as u32, keys as u32, self.0.unwrap_or(0) as u32];
+        launch(dev, &name, &[(x, contiguous(xl, "scores")?)], &out, &params, groups * rows * 32)?;
+        Ok((MetalStorage::new(out, dev.clone(), len, x.dtype()), xl.shape().clone()))
     }
 }

@@ -316,6 +316,29 @@ kernel void mini_norm(device const T *x [[buffer(0)]], device const T *w [[buffe
         out[base + j] = T(float(x[base + j]) * scale * float(w[j]));
 }
 
+// The PLE projection and the learned embedding both round to half before
+// their sum. Each group handles one 256-wide layer of one token.
+kernel void mini_ple_f16(device const half *context [[buffer(0)]], device const half *identity [[buffer(1)]],
+                         device const half *w [[buffer(2)]], device half *out [[buffer(3)]],
+                         constant float &factor [[buffer(4)]], constant float &eps [[buffer(5)]],
+                         uint id [[thread_position_in_grid]]) {
+    uint base = (id / 32) * 256;
+    float x[8], sum = 0.f;
+    for (uint i = 0; i < 8; ++i) {
+        uint j = base + id % 32 + 32 * i;
+        x[i] = float(half(float(context[j]) * factor));
+        sum += x[i] * x[i];
+    }
+    float scale = rsqrt(simd_sum(sum) / 256.f + eps);
+    for (uint i = 0; i < 8; ++i) {
+        uint col = id % 32 + 32 * i;
+        uint j = base + col;
+        half norm = half(x[i] * scale * float(w[col]));
+        half combined = norm + identity[j] * half(16);
+        out[j] = half(float(combined) * M_SQRT1_2_F);
+    }
+}
+
 // Match Candle GELU-tanh and the model's rounding before multiplication.
 template <typename T>
 kernel void mini_gelu_mul(device const T *gate [[buffer(0)]], device const T *up [[buffer(1)]],
@@ -338,20 +361,27 @@ template [[host_name("mini_gelu_mul_bf16")]] kernel void mini_gelu_mul<bfloat>(
 
 // The final query sees the final key. Within each KV head, four
 // consecutive score rows belong to one token and share its key range.
-kernel void mini_softmax_f32(device const float *scores [[buffer(0)]], device float *out [[buffer(1)]],
-                             constant uint &queries [[buffer(2)]], constant uint &keys [[buffer(3)]],
-                             constant uint &window [[buffer(4)]], uint id [[thread_position_in_grid]]) {
+// A zero window denotes unmasked two-way attention.
+template <typename T>
+kernel void mini_softmax(device const T *scores [[buffer(0)]], device T *out [[buffer(1)]],
+                         constant uint &queries [[buffer(2)]], constant uint &keys [[buffer(3)]],
+                         constant uint &window [[buffer(4)]], uint id [[thread_position_in_grid]]) {
     uint row = id / 32, lane = id % 32, base = row * keys;
-    uint end = keys - queries + (row / 4) % queries + 1;
-    uint first = end - min(window, end);
+    uint end = window ? keys - queries + (row / 4) % queries + 1 : keys;
+    uint first = window ? end - min(window, end) : 0;
     float peak = ATT_NEG;
     for (uint j = first + lane; j < end; j += 32)
-        peak = max(peak, scores[base + j]);
+        peak = max(peak, float(scores[base + j]));
     peak = simd_max(peak);
     float sum = 0.f;
     for (uint j = first + lane; j < end; j += 32)
-        sum += precise::exp(scores[base + j] - peak);
+        sum += precise::exp(float(scores[base + j]) - peak);
     float inv = 1.f / simd_sum(sum);
     for (uint j = lane; j < keys; j += 32)
-        out[base + j] = j >= first && j < end ? precise::exp(scores[base + j] - peak) * inv : 0.f;
+        out[base + j] = T(j >= first && j < end ? precise::exp(float(scores[base + j]) - peak) * inv : 0.f);
 }
+
+template [[host_name("mini_softmax_f16")]] kernel void mini_softmax<half>(
+    device const half *, device half *, constant uint &, constant uint &, constant uint &, uint);
+template [[host_name("mini_softmax_f32")]] kernel void mini_softmax<float>(
+    device const float *, device float *, constant uint &, constant uint &, constant uint &, uint);

@@ -907,8 +907,13 @@ impl GemmaBackend {
             if let (Some(ple), Some(gate), Some(proj), Some(w)) = (ple, &l.ple_gate, &l.ple_projection, &l.ple_norm) {
                 let gate = self.linear(&x, gate)?;
                 let up = ple.narrow(2, i, 1)?.squeeze(2)?;
-                let signal =
-                    if self.two_way.is_some() { self.gelu_mul(&gate, &up, false)? } else { (self.gelu(&gate)? * up)? };
+                let signal = if mini && gate.dtype() == DType::F16 {
+                    self.gelu_mul(&gate, &up.contiguous()?, true)?
+                } else if self.two_way.is_some() {
+                    self.gelu_mul(&gate, &up, false)?
+                } else {
+                    (self.gelu(&gate)? * up)?
+                };
                 x = (x + self.block_norm(&self.linear(&signal, proj)?, Some(w), mini)?)?;
             }
             self.layer_scale(&x, &l.scalar)
@@ -950,6 +955,24 @@ impl GemmaBackend {
                 let w = w.to_dtype(x.dtype())?;
                 return Ok(crate::cublaslt::matmul_nt(lt, &x.contiguous()?.reshape((batch * n, k))?, &w)?
                     .reshape((batch, n, out))?);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if self.metal_readout == Some(MetalPath::MiniReadout)
+            && batch == 1
+            && x.dtype() == DType::F16
+            && w.dtype() == DType::F16
+            && x.is_contiguous()
+            && w.is_contiguous()
+        {
+            let (_, rows, k) = x.dims3()?;
+            let n = w.dim(0)?;
+            // Keep Candle's GEMV for the single readout. A 32-row tile
+            // avoids half-empty 64-row groups on a short final tile.
+            if (32..=Self::OMNI_LONG_LIMIT).contains(&rows) && k >= 512 && n >= 512 {
+                let tile = if (1..=32).contains(&(rows % 64)) { (32, 64, 16, 1, 2) } else { (64, 32, 32, 2, 2) };
+                let cfg = crate::gemm::GemmConfig::new(tile, i32::from(rows >= 256));
+                return Ok(crate::gemm::gemm_nt(&x.reshape((rows, k))?, w, cfg)?.reshape((1, rows, n))?);
             }
         }
         if self.optimized() && self.two_way.is_some() {
@@ -1235,28 +1258,34 @@ impl GemmaBackend {
         let (_, n, _, dim) = q.dims4()?;
         let past = window.map_or(0, |w| offset.min(w - 1));
         ensure!(kv.k.dim(1)? == past + n && kv.k.dims() == kv.v.dims(), "Mini attention cache length");
+        // FP16 inputs use the half GEMM with float accumulators. The
+        // softmax reduction stays in float; only its output rounds to half.
+        let dt = if q.dtype() == DType::F16 { DType::F16 } else { DType::F32 };
         let by_head =
-            |x: &Tensor| -> candle_core::Result<Tensor> { x.squeeze(0)?.transpose(0, 1)?.to_dtype(DType::F32) };
+            |x: &Tensor| -> candle_core::Result<Tensor> { x.squeeze(0)?.transpose(0, 1)?.to_dtype(dt)?.contiguous() };
         let key = by_head(&kv.k)?;
         let value = by_head(&kv.v)?;
         let mut tiles = Vec::new();
-        // Smaller sliding tiles avoid multiplying up to 511 masked keys per row.
-        let tile = if window == Some(512) { 128 } else { QUERY_TILE };
+        // Smaller sliding tiles avoid multiplying up to 511 masked keys
+        // per row. Bound each global score tile by 128 MiB at eight heads
+        // even in FP32, shrinking from 512 to 32 queries as the cache grows.
+        let tile = if window == Some(512) { 128 } else { QUERY_TILE.min((128 << 20) / ((past + n) * 8 * 4)).max(1) };
         for start in (0..n).step_by(tile) {
             let len = tile.min(n - start);
             let query = q
                 .narrow(1, start, len)?
                 .reshape((len, 2, 4, dim))?
                 .transpose(0, 1)?
-                .to_dtype(DType::F32)?
+                .to_dtype(dt)?
                 .reshape((2, len * 4, dim))?;
             let (first, end) = window.map_or((0, n), |w| ((past + start + 1).saturating_sub(w), past + start + len));
             // Metal GEMM takes the stride between KV heads from the view.
             let k = key.narrow(1, first, end - first)?;
             let scores = query.matmul(&k.transpose(1, 2)?)?;
-            let probs = match window {
-                Some(w) => scores.apply_op1_no_bwd(&crate::fused::MiniSoftmax(w))?,
-                None => candle_nn::ops::softmax_last_dim(&scores)?,
+            let probs = if window.is_none() && dt == DType::F32 {
+                candle_nn::ops::softmax_last_dim(&scores)?
+            } else {
+                scores.apply_op1_no_bwd(&crate::fused::MiniSoftmax(window))?
             };
             let v = value.narrow(1, first, end - first)?;
             let out = probs.matmul(&v)?;
@@ -1543,6 +1572,37 @@ impl GemmaBackend {
             .reshape((batch, n, c.heads * c.head_dim))?)
     }
 
+    fn layer_inputs(&self, context: Tensor, identity: Tensor, w: &Tensor, factor: f64, mini: bool) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if mini && self.cfg.per_layer_input == 256 && w.dtype() == DType::F16 {
+            let op = crate::fused::MiniPle { factor: factor as f32, eps: self.cfg.rms_eps as f32 };
+            return Ok(context.apply_op3_no_bwd(&identity, w, &op)?);
+        }
+        // Omni 2 uses Python scalars, with only the result rounded to the model dtype.
+        let dt = context.dtype();
+        let scaled = |x: Tensor, factor: f64| -> Result<Tensor> {
+            if self.two_way.is_some() {
+                return Ok((x.to_dtype(DType::F32)? * factor)?.to_dtype(dt)?);
+            }
+            Ok((x * factor)?)
+        };
+        let identity = (identity * rounded((self.cfg.per_layer_input as f64).sqrt(), dt))?;
+        let context = scaled(context, factor)?;
+        let sum = (self.block_norm(&context, Some(w), mini)? + identity)?;
+        scaled(sum, std::f64::consts::FRAC_1_SQRT_2)
+    }
+
+    fn mini_prompt(&self, prompt: Prompt<'_>, batch: usize, tokens: usize, readouts: &[usize]) -> bool {
+        self.metal_readout == Some(MetalPath::MiniReadout)
+            && tokens <= Self::OMNI_LONG_LIMIT
+            && !self.chunk_long
+            && self.weights.get().varloop.is_none()
+            && batch == 1
+            && prompt.media.is_none()
+            && prompt.padding.is_none()
+            && readouts == [tokens - 1]
+    }
+
     #[expect(clippy::too_many_arguments, reason = "validated prompt dimensions, continuation and stage execution")]
     fn step(
         &self,
@@ -1630,20 +1690,12 @@ impl GemmaBackend {
                 if matches!(ple_ids, Cow::Owned(_)) {
                     indices = packed::Indices::new(&ple_ids);
                 }
-                let identity = (embed.rows(&mut indices, &self.dev)?.to_dtype(dt)?
-                    * rounded((self.cfg.per_layer_input as f64).sqrt(), dt))?
-                .reshape((batch, n, self.cfg.layers.len(), self.cfg.per_layer_input))?;
-                // Omni 2 uses Python scalars, with only the result rounded to the model dtype.
-                let scaled = |x: Tensor, factor: f64| -> Result<Tensor> {
-                    if self.two_way.is_some() {
-                        return Ok((x.to_dtype(DType::F32)? * factor)?.to_dtype(dt)?);
-                    }
-                    Ok((x * factor)?)
-                };
-                let context = scaled(self.linear(&x, proj)?, (self.cfg.hidden as f64).sqrt().recip())?
-                    .reshape(identity.shape())?;
-                let sum = (self.decoder_norm(&context, Some(w), self.cfg.rms_eps)? + identity)?;
-                Some(scaled(sum, std::f64::consts::FRAC_1_SQRT_2)?)
+                let shape = (batch, n, self.cfg.layers.len(), self.cfg.per_layer_input);
+                let identity = embed.rows(&mut indices, &self.dev)?.to_dtype(dt)?.reshape(shape)?;
+                let context = self.linear(&x, proj)?.reshape(shape)?;
+                let factor = (self.cfg.hidden as f64).sqrt().recip();
+                let mini = dt == DType::F16 && self.mini_prompt(prompt, batch, n, readouts);
+                Some(self.layer_inputs(context, identity, w, factor, mini)?)
             } else {
                 None
             };
@@ -1737,14 +1789,7 @@ impl GemmaBackend {
         let (batch, tokens, _) = x.dims3()?;
         // Two-way prompts use at most 4096 keys. Causal chunks also have a
         // prefix, so bound their global score tiles separately below.
-        let mini = self.metal_readout == Some(MetalPath::MiniReadout)
-            && tokens <= Self::OMNI_LONG_LIMIT
-            && !self.chunk_long
-            && self.weights.get().varloop.is_none()
-            && batch == 1
-            && media.is_none()
-            && prompt.padding.is_none()
-            && readouts == [tokens - 1];
+        let mini = self.mini_prompt(prompt, batch, tokens, readouts);
         // One causal sequence per chunk. Only producers populate the cache.
         let omni = self.ops.is_omni() || mini;
         let document = omni && !prompt.two_way && batch == 1 && readouts == [tokens - 1] && (offset > 0 || cache_next);
@@ -1890,9 +1935,7 @@ impl GemmaBackend {
                 x = x.narrow(1, first, 1)?.force_contiguous()?;
             }
             let position = if reduced && document { offset + readouts[0] } else { offset + first };
-            // 8 heads × 512 queries × 8192 keys × 4 bytes = 128 MiB.
-            // Longer global prefixes use the generic bounded attention.
-            let attended = if mini && !last_only && (c.sliding || end <= 8192) {
+            let attended = if mini && !last_only && (c.sliding || end <= Self::OMNI_DOCUMENT_LIMIT) {
                 let span = if c.sliding { Some(window) } else { (!prompt.two_way).then_some(end) };
                 Self::mini_attention(&query, &kv, offset, span)?
             } else if let Some(mask) = nano_mask.as_ref().filter(|_| !reduced && c.kv_heads == 1 && c.heads == 8) {
@@ -2568,6 +2611,10 @@ impl Backend for GemmaBackend {
             description["metal_path"] = json!(path.id());
             if path == MetalPath::MiniReadout {
                 description["softmax"] = json!("F32 with positional masks on Mini tiles, dense masks on fallback");
+                if self.precision == Precision::F16 {
+                    description["gemm"] = json!("Candle Metal with Mini Steel projection tiles");
+                    description["attention_products"] = json!("F16 on Mini tiles, F32 on readout and fallback");
+                }
             }
         }
         if let Some(limits) = self.two_way {

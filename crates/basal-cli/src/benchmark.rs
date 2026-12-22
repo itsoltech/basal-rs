@@ -526,7 +526,7 @@ fn execute(
     }
     // quantization exists for Llama only: an Omni (Gemma) model is refused before the preflight
     crate::config::check_architecture(&manifest, quantization, g.layer_split.is_some())?;
-    let precision = crate::config::model_precision(g.model_options.effective_dtype(&g.dtype), &manifest, devices[0])?;
+    let precision = g.precision(&manifest, devices[0])?;
     let offload = g.table_offload()?;
     if g.model_options.wants_tables() {
         report["model"]["table_offload"] = json!(offload);
