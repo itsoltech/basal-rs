@@ -931,7 +931,7 @@ impl MetalPath {
         match self {
             Self::NanoReadout => "nano-last-token.v2",
             Self::MiniReadout => "mini-last-token.v10",
-            Self::BielikAttention => "bielik-sdpa.v3",
+            Self::BielikAttention => "bielik-sdpa.v4",
             Self::PicoRecurrence => "pico-deltanet.v3",
         }
     }

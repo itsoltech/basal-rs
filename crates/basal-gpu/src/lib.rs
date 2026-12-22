@@ -3638,7 +3638,15 @@ impl GpuBackend {
                 unreachable!()
             } else {
                 let w = head.lm_head.index_select(&ids_t, 0)?.to_dtype(DType::F32)?;
-                hidden.to_dtype(DType::F32)?.matmul(&w.t()?)?.to_vec2()?
+                let h = hidden.to_dtype(DType::F32)?;
+                let count = h.dim(0)?;
+                if self.bielik_attention && count > 1 {
+                    // Batch one GEMV per readout. A single GEMM over the batch
+                    // changes the FP32 reduction compared with single prompts.
+                    h.unsqueeze(1)?.matmul(&w.t()?.broadcast_left(count)?)?.squeeze(1)?.to_vec2()?
+                } else {
+                    h.matmul(&w.t()?)?.to_vec2()?
+                }
             };
             // the synchronous copy to the host was the last GPU work of this call on the last stage (only the
             // stream-ordered frees of this scope's tensors follow, on that stage's stream)
