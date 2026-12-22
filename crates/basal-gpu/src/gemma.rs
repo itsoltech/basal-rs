@@ -942,7 +942,21 @@ impl GemmaBackend {
             let mixed = feedback.map(|f| f.feedforward(residual)).transpose()?;
             let ff = mixed.as_ref().unwrap_or(residual);
             let input = self.block_norm(ff, Some(&l.pre_mlp_norm), mini)?;
-            let mut mlp = self.mlp(&input, l, feedback.map(|f| f.adapters()), mini)?;
+            // The MLP acts independently on each token. Pad once for all
+            // three projections, limiting the extra work to 1/16 of the rows.
+            let rows = input.dim(1)?;
+            let pad = rows.next_multiple_of(32) - rows;
+            let mut mlp = if mini
+                && feedback.is_none()
+                && input.dtype() == DType::F16
+                && (32..=512).contains(&rows)
+                && (1..=rows / 16).contains(&pad)
+            {
+                let padded = input.pad_with_zeros(1, 0, pad)?;
+                self.mlp(&padded, l, None, mini)?.narrow(1, 0, rows)?
+            } else {
+                self.mlp(&input, l, feedback.map(|f| f.adapters()), mini)?
+            };
             drop(input);
             if let Some(moe) = &l.moe {
                 mlp = moe.forward(ff, &mlp, self.cfg.rms_eps, |x, w| {
