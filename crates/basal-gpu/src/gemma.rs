@@ -122,6 +122,19 @@ impl Kv {
     }
 }
 
+// Keep each four-query group together when changing between token-major
+// and KV-major layout. The single-token transpose is only a view.
+fn mini_heads(x: &Tensor, dt: DType) -> candle_core::Result<Tensor> {
+    #[cfg(target_os = "macos")]
+    if dt == DType::F16 && x.dtype() == dt && x.is_contiguous() && x.layout().start_offset().is_multiple_of(8) {
+        let (a, b, width) = x.dims3()?;
+        if a > 1 && b > 1 && matches!(width, 256 | 512 | 1024 | 2048) {
+            return x.apply_op1_no_bwd(&crate::fused::MiniHeads);
+        }
+    }
+    x.transpose(0, 1)?.to_dtype(dt)?.contiguous()
+}
+
 // Head-major K/V for the final Mini query. Each of the two kinds of
 // attention keeps only its latest producer for the rest of this prompt.
 struct ReadoutKv {
@@ -137,7 +150,7 @@ impl ReadoutKv {
             // is a suffix of the source, even on a continuation chunk.
             let keys = kv.k.dim(1)?;
             let len = if c.sliding { keys.min(window) } else { keys };
-            let prepare = |x: &Tensor| x.narrow(1, keys - len, len)?.squeeze(0)?.transpose(0, 1)?.contiguous();
+            let prepare = |x: &Tensor| mini_heads(&x.narrow(1, keys - len, len)?.squeeze(0)?, x.dtype());
             *slot = Some(Self { source: c.kv_source, key: prepare(&kv.k)?, value: prepare(&kv.v)? });
         }
         let r = slot.as_ref().context("missing Mini readout KV")?;
@@ -1306,10 +1319,8 @@ impl GemmaBackend {
         // FP16 inputs use the half GEMM with float accumulators. The
         // softmax reduction stays in float; only its output rounds to half.
         let dt = if q.dtype() == DType::F16 { DType::F16 } else { DType::F32 };
-        let by_head =
-            |x: &Tensor| -> candle_core::Result<Tensor> { x.squeeze(0)?.transpose(0, 1)?.to_dtype(dt)?.contiguous() };
-        let key = by_head(&kv.k)?;
-        let value = by_head(&kv.v)?;
+        let key = mini_heads(&kv.k.squeeze(0)?, dt)?;
+        let value = mini_heads(&kv.v.squeeze(0)?, dt)?;
         let mut tiles = Vec::new();
         // Smaller sliding tiles avoid multiplying up to 511 masked keys
         // per row. Bound each global score tile by 128 MiB at eight heads
@@ -1317,12 +1328,8 @@ impl GemmaBackend {
         let tile = if window == Some(512) { 128 } else { QUERY_TILE.min((128 << 20) / ((past + n) * 8 * 4)).max(1) };
         for start in (0..n).step_by(tile) {
             let len = tile.min(n - start);
-            let query = q
-                .narrow(1, start, len)?
-                .reshape((len, 2, 4, dim))?
-                .transpose(0, 1)?
-                .to_dtype(dt)?
-                .reshape((2, len * 4, dim))?;
+            let groups = q.narrow(1, start, len)?.reshape((len, 2, 4 * dim))?;
+            let query = mini_heads(&groups, dt)?.reshape((2, len * 4, dim))?;
             let (first, end) = window.map_or((0, n), |w| ((past + start + 1).saturating_sub(w), past + start + len));
             // Metal GEMM takes the stride between KV heads from the view.
             let k = key.narrow(1, first, end - first)?;
@@ -1334,7 +1341,7 @@ impl GemmaBackend {
             };
             let v = value.narrow(1, first, end - first)?;
             let out = probs.matmul(&v)?;
-            let merged = out.reshape((2, len, 4, dim))?.transpose(0, 1)?.to_dtype(q.dtype())?;
+            let merged = mini_heads(&out.reshape((2, len, 4 * dim))?, q.dtype())?;
             tiles.push(merged.reshape((1, len, 8 * dim))?);
         }
         Ok(Tensor::cat(&tiles, 1)?)

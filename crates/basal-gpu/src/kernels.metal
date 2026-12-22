@@ -403,3 +403,16 @@ template [[host_name("mini_softmax_f16")]] kernel void mini_softmax<half>(
     device const half *, device half *, constant uint &, constant uint &, constant uint &, uint);
 template [[host_name("mini_softmax_f32")]] kernel void mini_softmax<float>(
     device const float *, device float *, constant uint &, constant uint &, constant uint &, uint);
+
+// Swap [tokens, 2, width] and [2, tokens, width] in eight-half blocks.
+// In the token-major index the group is one bit above the inner block.
+kernel void mini_heads(device const uint4 *x [[buffer(0)]], device uint4 *out [[buffer(1)]],
+                       constant uint &shift [[buffer(2)]], constant uint &plane [[buffer(3)]],
+                       constant uint &reverse [[buffer(4)]], uint id [[thread_position_in_grid]]) {
+    uint token = id >> (shift + 1);
+    uint group = (id >> shift) & 1;
+    uint inner = id & ((1u << shift) - 1);
+    uint by_head = group * plane + (token << shift) + inner;
+    if (reverse) out[id] = x[by_head];
+    else out[by_head] = x[id];
+}

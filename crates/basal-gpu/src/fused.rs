@@ -2016,3 +2016,37 @@ impl CustomOp1 for MiniSoftmax {
         Ok((MetalStorage::new(out, dev.clone(), len, x.dtype()), xl.shape().clone()))
     }
 }
+
+/// Swap the token and KV group axes, preserving every FP16 bit.
+#[cfg(target_os = "macos")]
+pub(crate) struct MiniHeads;
+
+#[cfg(target_os = "macos")]
+impl CustomOp1 for MiniHeads {
+    fn name(&self) -> &'static str {
+        "mini_heads"
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        no_cpu()
+    }
+
+    fn metal_fwd(&self, x: &MetalStorage, xl: &Layout) -> Result<(MetalStorage, Shape)> {
+        let (a, b, width) = xl.shape().dims3()?;
+        let offset = contiguous(xl, "Mini heads")?;
+        let len = xl.shape().elem_count();
+        if x.dtype() != DType::F16
+            || !offset.is_multiple_of(8)
+            || (a != 2 && b != 2)
+            || !matches!(width, 256 | 512 | 1024 | 2048)
+            || !(1..=u32::MAX as usize).contains(&len)
+        {
+            candle_core::bail!("Mini heads: incompatible dtype, layout or shape");
+        }
+        let dev = x.device();
+        let out = dev.new_buffer_builder().with_size_for(len, x.dtype()).with_label(self.name()).build()?;
+        let params = [(width / 8).ilog2(), (len / 16) as u32, u32::from(a == 2)];
+        launch(dev, self.name(), &[(x, offset)], &out, &params, len / 8)?;
+        Ok((MetalStorage::new(out, dev.clone(), len, x.dtype()), Shape::from((b, a, width))))
+    }
+}
