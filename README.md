@@ -317,11 +317,15 @@ obejmuje też współdzielenie prefiksu przez cztery pytania w Pico.
 obejmuje eksport Omni 2.0 Mini BF16 i czasy odpowiedzi Bielika 3.0 Mini FP16.
 W [kolejnej serii bez kwantyzacji](reports/metal-mini-norm-2026-12-21/README.md)
 Omni Mini skrócił medianę czasu odpowiedzi o 15–21% dla sprawdzonych
-tekstów o długości 64–512 tokenów. W Bieliku pozostawiliśmy dotychczasowe
-obliczenia.
+tekstów o długości 64–512 tokenów. W tej serii obliczenia Bielika
+pozostały bez zmian.
 Na [pełnych wagach obu modeli](reports/metal-mini-full-2026-12-21/README.md)
 sprawdziliśmy też FP16 i BF16 w Omni po przekroczeniu 512 tokenów
 oraz wpływ SDPA na czas odpowiedzi Bielika.
+[Porównanie z Edge i MLX na M1 Pro](reports/metal-context-2026-12-21/README.md)
+obejmuje 53 długości dla Omni i 14 dla Bielika. Czasy Bielika dotyczą
+wersji SDPA v3. W obecnej wersji `bielik-sdpa.v4` zmieniły się obliczenia
+wsadowe.
 Poniższe pomiary dotyczą starszych modeli.
 
 Apple Silicon (Metal), pojedyncza decyzja (mediana, metodyka basal-bench)
@@ -889,7 +893,7 @@ Nie łącz jej z losowaniem. Bez uwierzytelniania wszyscy klienci współdzielą
 | `strict_calibration` | `false` | Przy niedopasowanej kalibracji wartość `true` blokuje start. Domyślnie silnik ostrzega i zachowuje tylko temperatury. |
 | `auto_tau`, `auto_band` | `0.6`, `[0.2, 0.8]` | progi drugiego porządku przy `orders: auto`; wszystkie liczby muszą być skończone i w `[0,1]`, LO ≤ HI, dokładnie dwie granice |
 | `gemm_table` | `auto` | tabela algorytmów cuBLASLt (opis niżej); `pinned` albo `sha256:<digest>`: tryb odtwarzalny, tylko tabela przypięta przez profil modelu albo wskazana digestem, jej brak to błąd; `none`: Llama dobiera algorytmy przy pierwszym użyciu, Gemma wykonuje osobne GEMM dla promptów; albo ścieżka tabeli |
-| `dtype` | `auto` | Llama i Omni 2.0 Nano wybierają `f16`, podobnie Omni mini/max/1.1 max na RTX 6000 Ada oraz Omni Ultra na H100 PCIe. Pozostałe Gemmy wybierają `bf16`. Jawne `f16`, `bf16` lub `f32` mają pierwszeństwo, o ile model je obsługuje. Max Compact i Expert Compact przyjmują tylko `auto` lub `bf16`. |
+| `dtype` | `auto` | Llama i Omni 2.0 Nano wybierają `f16`, podobnie Omni mini/max/1.1 max na RTX 6000 Ada oraz Omni Ultra na H100 PCIe. Tekstowy Omni 2.0 Mini na [M1 Pro z tabelami na hoście](docs/UPSTREAM_3.0.md#apple-silicon) wybiera `f16` przy jawnym `--table-offload on` i pozostałych ustawieniach domyślnych. Pozostałe Gemmy wybierają `bf16`. Jawne `f16`, `bf16` lub `f32` mają pierwszeństwo, o ile model je obsługuje. Max Compact i Expert Compact przyjmują tylko `auto` lub `bf16`. |
 | `inference_mode` | `auto` | dobór attention; `accurate`: pierwotne attention Llamy lub iloczyny FP32 Gemmy; `balanced`: CUDA Llama f16, softmax i akumulacja f32, prawdopodobieństwa hi/lo |
 | `quantization` | `none` | Dodatkowa kwantyzacja projekcji Llamy na CUDA z `dtype` f16. `q8_0` używa wag 8-bitowych, eksperymentalne `q4_k` wag 4-bitowych przy K podzielnym przez 256. Omni i Cortex wymagają `none`, również dla checkpointów [U1](docs/U1.md). |
 | `device` | 0 | GPU modelu: indeks urządzenia CUDA widoczny dla procesu; modele z tym samym `device` dzielą GPU, z różnymi liczą jednocześnie; Metal i Intel: tylko 0 |

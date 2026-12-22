@@ -55,21 +55,46 @@ obliczeń i sygnaturę planu. Opcja `--kernels candle` wyłącza zmiany opisane
 w [pierwszym](../reports/metal-fast-2026-12-21/README.md)
 i [drugim pomiarze czasu na M1 Pro](../reports/metal-second-2026-12-21/README.md).
 
-Omni 2.0 Mini w BF16 przy tych samych ustawieniach korzysta z
-`mini-last-token.v2` dla pojedynczego tekstu dwukierunkowego od 2 do 512
-tokenów. Cztery głowy zapytania współdzielą jedną głowę kluczy i wartości.
-Ostatnie 18 warstw aktualizuje tylko pozycję odpowiedzi. Dla tekstu bez
-dopełnienia i przesunięcia wersja v2 wykonuje RMSNorm z redukcją w FP32
-i łączy GELU z mnożeniem, zachowując pośrednie zaokrąglenie do BF16.
-Mini Preview i FP16 zachowują ogólną ścieżkę Gemmy.
+Na M1 Pro z `--table-offload on` i `--dtype auto` tekstowy Omni 2.0
+Mini wybiera FP16 przy tych samych ustawieniach, bez kwantyzacji.
+Jawne `--dtype bf16` zachowuje BF16. Wybór FP16 przez `auto` wymaga
+jawnego `on` dla tabel. Pozostałe układy Apple zachowują domyślną
+precyzję BF16. Ostatni pomiar jakości Omni Mini w BF16 dotyczy v9.
+Dla v14 nie powtórzyliśmy tego pomiaru. `--kernels candle` wyłącza też automatyczny wybór FP16
+w tym modelu. Żeby porównać obie ścieżki w tej samej precyzji,
+ustaw ją jawnie.
+
+Profil `mini-last-token.v14` obsługuje BF16 na Apple Silicon i FP16
+na M1 Pro. Dla pojedynczego tekstu bez dopełnienia cztery głowy
+zapytania współdzielą klucze i wartości. Przy odczycie ostatniego
+tokenu ostatnie 18 warstw aktualizuje tylko pozycję odpowiedzi.
+Do 4096 tokenów globalna uwaga jest dwukierunkowa. Dłuższy tekst
+dzielimy na fragmenty z przyczynową uwagą globalną i zachowujemy
+klucze i wartości poprzednich fragmentów. Warstwy z oknem widzą
+do 512 tokenów. W FP16 iloczyny uwagi używają akumulacji FP32,
+a softmax zaokrągla wynik do FP16. Mini Preview pozostaje przy
+ogólnej ścieżce Gemmy.
+
+Bielik 3.0 Mini w FP16 na M1 Pro przy adaptacyjnym planie, domyślnych
+kernelach i trybie inferencji, bez kwantyzacji i diagnostycznych zmian
+uwagi, używa `bielik-sdpa.v4`. SDPA w FP16 obsługuje pełne sekwencje
+dwukierunkowe od 2 do 4096 tokenów i pojedyncze dłuższe sekwencje
+przyczynowe bez prefiksu. Pozostałe układy drzewa korzystają z uwagi
+FP32. Odczyt logitów liter w partii używa takiej samej redukcji
+GEMV w FP32 jak pojedyncze pytanie.
+
+[Porównanie z Edge i MLX na M1 Pro](../reports/metal-context-2026-12-21/README.md)
+podaje czasy, różnice względem FP32, granice kontekstu i zużycie pamięci.
+Wersje planów zmieniają ich sygnatury. Pomiary dotyczą tekstu,
+jednego klienta i pełnych wag wydawcy.
 
 W [pomiarze na M1 Pro](../reports/metal-mini-norm-2026-12-21/README.md)
-mediany czasu odpowiedzi Omni Mini spadły o 15–21% względem v1.
+mediany czasu odpowiedzi Omni Mini w v2 spadły o 15–21% względem v1.
 Użyliśmy tabel na hoście i kopii wag z pominięciem nieużywanych bloków
 tabeli osadzeń warstw. Wynik dotyczy czterech sprawdzonych tekstów.
 Do pracy używaj pełnych wag wydawcy. Dla Bielika oba warianty łączące
 normalizację z dodawaniem dały niestabilne wyniki lub wydłużyły czas,
-więc zachowaliśmy dotychczasową ścieżkę.
+więc nie wprowadziliśmy tej fuzji.
 
 Na [pełnych wagach na M1 Pro](../reports/metal-mini-full-2026-12-21/README.md)
 Omni Mini w BF16 z `--table-offload on` skrócił medianę czasu o 14,68–20,05%
@@ -93,7 +118,7 @@ basal serve --model cortex-1.0-max-compact
 |---|---|---|
 | Bielik 3.0 | FP16 | Wejście tekstowe. |
 | [Pico](PICO.md) | FP32 | Tekst. Można wybrać FP16. |
-| [Omni](OMNI.md) | Dekoder BF16, kodery obrazu i audio FP32 | Dla tekstu w Nano i Mini 2.0 opcja `--table-offload on` wczytuje z pliku wybrane wiersze osadzeń. Wyłącz ją przy `--media`. |
+| [Omni](OMNI.md) | Dekoder BF16, dla tekstowego Mini 2.0 na M1 Pro z `--table-offload on` domyślnie FP16. Kodery obrazu i audio FP32 | Dla tekstu w Nano i Mini 2.0 opcja `--table-offload on` wczytuje z pliku wybrane wiersze osadzeń. Wyłącz ją przy `--media`. |
 | Cortex 1.0 | BF16 | Tekst. Max Compact i Expert Compact wymagają BF16. |
 
 Dla Gemmy zalecamy macOS 14 lub nowszy z obsługą BF16 w Metal.
