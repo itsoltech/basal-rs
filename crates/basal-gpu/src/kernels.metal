@@ -339,6 +339,24 @@ kernel void mini_ple_f16(device const half *context [[buffer(0)]], device const 
     }
 }
 
+// Four partial sums per lane for the 2560-wide residual stream.
+// Round the normalized projection before adding the skip connection.
+kernel void mini_residual_f16(device const half4 *x [[buffer(0)]], device const half4 *skip [[buffer(1)]],
+                             device const half4 *w [[buffer(2)]], device half4 *out [[buffer(3)]],
+                             constant float &eps [[buffer(4)]], uint id [[thread_position_in_grid]]) {
+    uint base = (id / 32) * 640;
+    float4 sum = 0.f;
+    for (uint j = id % 32; j < 640; j += 32) {
+        float4 v = float4(x[base + j]);
+        sum += v * v;
+    }
+    float scale = rsqrt(simd_sum((sum.x + sum.y) + (sum.z + sum.w)) / 2560.f + eps);
+    for (uint j = id % 32; j < 640; j += 32) {
+        half4 norm = half4(float4(x[base + j]) * scale * float4(w[j]));
+        out[base + j] = skip[base + j] + norm;
+    }
+}
+
 // Match Candle GELU-tanh and the model's rounding before multiplication.
 template <typename T>
 kernel void mini_gelu_mul(device const T *gate [[buffer(0)]], device const T *up [[buffer(1)]],

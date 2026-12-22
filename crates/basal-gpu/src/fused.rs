@@ -311,15 +311,18 @@ impl CustomOp2 for MiniOp {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) struct MiniPle {
-    pub factor: f32,
-    pub eps: f32,
+pub(crate) enum MiniNormAdd {
+    Ple { factor: f32, eps: f32 },
+    Residual { eps: f32 },
 }
 
 #[cfg(target_os = "macos")]
-impl CustomOp3 for MiniPle {
+impl CustomOp3 for MiniNormAdd {
     fn name(&self) -> &'static str {
-        "mini_ple_f16"
+        match self {
+            Self::Ple { .. } => "mini_ple_f16",
+            Self::Residual { .. } => "mini_residual_f16",
+        }
     }
 
     fn cpu_fwd(
@@ -338,31 +341,39 @@ impl CustomOp3 for MiniPle {
         &self,
         x: &MetalStorage,
         xl: &Layout,
-        table: &MetalStorage,
-        tl: &Layout,
+        add: &MetalStorage,
+        al: &Layout,
         w: &MetalStorage,
         wl: &Layout,
     ) -> Result<(MetalStorage, Shape)> {
         let dev = x.device();
         let total = xl.shape().elem_count();
-        if xl.dims().last() != Some(&256)
-            || tl.dims() != xl.dims()
-            || wl.dims() != [256]
-            || !(256..=u32::MAX as usize).contains(&total)
-            || [x, table, w].iter().any(|s| s.dtype() != DType::F16 || s.device().id() != dev.id())
+        let inputs = [(x, contiguous(xl, "input")?), (add, contiguous(al, "addend")?), (w, contiguous(wl, "weight")?)];
+        let (ple, residual);
+        let (width, params): (usize, &[u32]) = match *self {
+            Self::Ple { factor, eps } => {
+                ple = [factor.to_bits(), eps.to_bits()];
+                (256, &ple)
+            }
+            Self::Residual { eps } => {
+                if inputs.iter().any(|(_, offset)| !offset.is_multiple_of(4)) {
+                    candle_core::bail!("Mini residual requires half4 alignment");
+                }
+                residual = [eps.to_bits()];
+                (2560, &residual)
+            }
+        };
+        if xl.dims().last() != Some(&width)
+            || al.dims() != xl.dims()
+            || wl.dims() != [width]
+            || !(width..=u32::MAX as usize).contains(&total)
+            || inputs.iter().any(|(s, _)| s.dtype() != DType::F16 || s.device().id() != dev.id())
         {
-            candle_core::bail!("Mini PLE: incompatible shapes, dtype or device");
+            candle_core::bail!("{}: incompatible shapes, dtype or device", self.name());
         }
         metal::check_simd(dev, self.name())?;
         let out = dev.new_buffer_builder().with_size_for(total, DType::F16).with_label(self.name()).build()?;
-        launch(
-            dev,
-            self.name(),
-            &[(x, contiguous(xl, "context")?), (table, contiguous(tl, "embedding")?), (w, contiguous(wl, "weight")?)],
-            &out,
-            &[self.factor.to_bits(), self.eps.to_bits()],
-            total / 8,
-        )?;
+        launch(dev, self.name(), &inputs, &out, params, total / width * 32)?;
         Ok((MetalStorage::new(out, dev.clone(), total, DType::F16), xl.shape().clone()))
     }
 }

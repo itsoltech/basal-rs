@@ -773,6 +773,20 @@ impl GemmaBackend {
         self.decoder_norm(x, weight, self.cfg.rms_eps)
     }
 
+    fn residual(&self, x: &Tensor, y: &Tensor, w: &Tensor, mini: bool) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if mini
+            && self.cfg.hidden == 2560
+            && [x, y, w]
+                .iter()
+                .all(|t| t.dtype() == DType::F16 && t.is_contiguous() && t.layout().start_offset().is_multiple_of(4))
+        {
+            let op = crate::fused::MiniNormAdd::Residual { eps: self.cfg.rms_eps as f32 };
+            return Ok(y.apply_op3_no_bwd(x, w, &op)?);
+        }
+        Ok((x + self.block_norm(y, Some(w), mini)?)?)
+    }
+
     fn decoder_norm(&self, x: &Tensor, weight: Option<&Tensor>, eps: f64) -> Result<Tensor> {
         if self.optimized() && matches!(x.dtype(), DType::F16 | DType::BF16) {
             let unit = if weight.is_none() {
@@ -902,7 +916,7 @@ impl GemmaBackend {
                 })?;
             }
             drop(mixed);
-            let mut x = (residual + self.block_norm(&mlp, Some(&l.post_mlp_norm), mini)?)?;
+            let mut x = self.residual(residual, &mlp, &l.post_mlp_norm, mini)?;
             drop(mlp);
             if let (Some(ple), Some(gate), Some(proj), Some(w)) = (ple, &l.ple_gate, &l.ple_projection, &l.ple_norm) {
                 let gate = self.linear(&x, gate)?;
@@ -914,7 +928,7 @@ impl GemmaBackend {
                 } else {
                     (self.gelu(&gate)? * up)?
                 };
-                x = (x + self.block_norm(&self.linear(&signal, proj)?, Some(w), mini)?)?;
+                x = self.residual(&x, &self.linear(&signal, proj)?, w, mini)?;
             }
             self.layer_scale(&x, &l.scalar)
         };
@@ -1577,7 +1591,7 @@ impl GemmaBackend {
     fn layer_inputs(&self, context: Tensor, identity: Tensor, w: &Tensor, factor: f64, mini: bool) -> Result<Tensor> {
         #[cfg(target_os = "macos")]
         if mini && self.cfg.per_layer_input == 256 && w.dtype() == DType::F16 {
-            let op = crate::fused::MiniPle { factor: factor as f32, eps: self.cfg.rms_eps as f32 };
+            let op = crate::fused::MiniNormAdd::Ple { factor: factor as f32, eps: self.cfg.rms_eps as f32 };
             return Ok(context.apply_op3_no_bwd(&identity, w, &op)?);
         }
         // Omni 2 uses Python scalars, with only the result rounded to the model dtype.
@@ -1996,7 +2010,7 @@ impl GemmaBackend {
             };
             let attn = self.project(&attended, &l.o, adapters.map(|a| &a.o), None)?;
             drop(attended);
-            x = (x + self.block_norm(&attn, Some(&l.post_attn_norm), mini)?)?;
+            x = self.residual(&x, &attn, &l.post_attn_norm, mini)?;
             drop(attn);
             x = self.finish_layer(x, i, feedback, short_ple.as_ref().or(ple), mini)?;
             gates.checkpoint()?;
