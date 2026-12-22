@@ -971,7 +971,9 @@ impl GemmaBackend {
             // avoids half-empty 64-row groups on a short final tile.
             if (32..=Self::OMNI_LONG_LIMIT).contains(&rows) && k >= 512 && n >= 512 {
                 let tile = if (1..=32).contains(&(rows % 64)) { (32, 64, 16, 1, 2) } else { (64, 32, 32, 2, 2) };
-                let cfg = crate::gemm::GemmConfig::new(tile, i32::from(rows >= 256));
+                // Schedule up to eight row tiles together to reuse a weight tile.
+                let swizzle = rows.div_ceil(tile.0).next_power_of_two().ilog2().min(3);
+                let cfg = crate::gemm::GemmConfig::new(tile, swizzle as i32);
                 return Ok(crate::gemm::gemm_nt(&x.reshape((rows, k))?, w, cfg)?.reshape((1, rows, n))?);
             }
         }
@@ -1793,8 +1795,7 @@ impl GemmaBackend {
         // One causal sequence per chunk. Only producers populate the cache.
         let omni = self.ops.is_omni() || mini;
         let document = omni && !prompt.two_way && batch == 1 && readouts == [tokens - 1] && (offset > 0 || cache_next);
-        let document_cache = self.ops.is_omni()
-            && document
+        let document_cache = document
             && media.is_none()
             && prompt.total_tokens > 2 * self.ops.prefill_chunk()
             && prompt.total_tokens <= Self::OMNI_DOCUMENT_LIMIT;
@@ -1920,6 +1921,12 @@ impl GemmaBackend {
                 }
             };
             drop((k, v));
+            // The final producer has already appended its global KV. Nothing
+            // consumes the hidden state of an intermediate Mini chunk.
+            if last_query && global_cache && cache_next {
+                gates.checkpoint()?;
+                return Ok(x.narrow(1, first, 1)?);
+            }
             if let Some(workset) = capture {
                 workset.record(i, &query, &kv)?;
             }
