@@ -99,7 +99,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: "24"
       - name: Build npm distribution
@@ -127,7 +127,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           dotnet-version: "10.0.401"
       - name: Restore only mapped sources, then build and pack
@@ -155,11 +155,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: "1.95.0"
           components: rustfmt, clippy
-      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112
         with:
           tool: cargo-deny@0.19.8
       - name: Compile, verify and audit without publishing permissions
@@ -205,7 +205,7 @@ jobs:
           merge-multiple: true
       - name: Verify downloaded artifact
         run: python3 tools/sdk/verify-artifact.py sdk-artifact
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: "24"
           registry-url: https://registry.npmjs.org
@@ -280,7 +280,7 @@ jobs:
           merge-multiple: true
       - name: Verify downloaded artifact
         run: python3 tools/sdk/verify-artifact.py sdk-artifact
-      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           dotnet-version: "10.0.401"
       - uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841
@@ -316,7 +316,7 @@ jobs:
           merge-multiple: true
       - name: Verify downloaded artifact
         run: python3 tools/sdk/verify-artifact.py sdk-artifact
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: "1.95.0"
       # No compilation/procedural macros/build scripts anywhere in this OIDC-enabled job.
@@ -335,7 +335,7 @@ jobs:
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: rust-lang/crates-io-auth-action@d6b091a10d7f9b30e4c05478289e94fb309882c5
+      - uses: rust-lang/crates-io-auth-action@1c0b74064207b121c656e503307dd9efbf11d4b3
         if: steps.bootstrap.outputs.present == 'false'
         id: auth
       - name: Publish without executing dependency code
