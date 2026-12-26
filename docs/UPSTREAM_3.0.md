@@ -75,6 +75,17 @@ do 512 tokenów. W FP16 iloczyny uwagi używają akumulacji FP32,
 a softmax zaokrągla wynik do FP16. Mini Preview pozostaje przy
 ogólnej ścieżce Gemmy.
 
+W Mini FP16 na M1 Pro przy 32–512 wierszach MLP może dopełnić
+wejście zerami do wielokrotności 32. Dopełnienie obejmuje najwyżej
+1/16 liczby wierszy albo, przy maksymalnie 256 wierszach, kończy
+ostatni kafel 64 zajęty w ponad połowie. Po MLP odcinamy dodane wiersze.
+Trzy kafle po 64 wiersze liczymy bez grupowania w pary. Dla niepełnych
+kafli projekcji przy 32–256 wierszach kernel Clamp powtarza przy odczycie
+ostatni wiersz i pomija nadmiarowe wyniki przy zapisie. Gdy potok
+jest niedostępny, silnik używa wcześniejszej ścieżki Steel.
+[Pomiar względem Edge](../reports/metal-mini-short-2026-12-26/README.md)
+dotyczy wersji Clamp przed dodaniem tego powrotu do Steel.
+
 Bielik 3.0 Mini w FP16 na M1 Pro przy adaptacyjnym planie, domyślnych
 kernelach i trybie inferencji, bez kwantyzacji i diagnostycznych zmian
 uwagi, używa `bielik-sdpa.v4`. SDPA w FP16 obsługuje pełne sekwencje

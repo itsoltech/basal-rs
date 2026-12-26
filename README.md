@@ -326,6 +326,12 @@ oraz wpływ SDPA na czas odpowiedzi Bielika.
 obejmuje 53 długości dla Omni i 14 dla Bielika. Czasy Bielika dotyczą
 wersji SDPA v3. W obecnej wersji `bielik-sdpa.v4` zmieniły się obliczenia
 wsadowe.
+W [pomiarze krótkich wejść Omni Mini FP16](reports/metal-mini-short-2026-12-26/README.md)
+wariant Clamp miał krótszą medianę czasu niż upstream Edge na 51 z 52
+długości od 62 do 512 tokenów. Mediana przyspieszenia wyniosła 1,042×. Przy 62 tokenach
+Edge był szybszy o 0,064 ms. Wersja z automatycznym powrotem do Steel
+nie ma osobnego pomiaru.
+
 Poniższe pomiary dotyczą starszych modeli.
 
 Apple Silicon (Metal), pojedyncza decyzja (mediana, metodyka basal-bench)
