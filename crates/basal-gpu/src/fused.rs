@@ -64,6 +64,16 @@ mod metal {
         }
     }
 
+    // These kernels rely on 32-lane SIMD groups and a launch width of 256 threads.
+    pub(super) fn check_simd(dev: &candle_core::MetalDevice, name: &str) -> Result<()> {
+        use objc2_metal::MTLComputePipelineState;
+        let p = pipeline(dev, name)?;
+        if p.as_ref().threadExecutionWidth() != 32 || p.max_total_threads_per_threadgroup() < 256 {
+            candle_core::bail!("{name} requires 32-lane SIMD groups and 256 threads per threadgroup");
+        }
+        Ok(())
+    }
+
     /// One thread per element of `total`.
     pub fn launch(
         dev: &candle_core::MetalDevice,
@@ -244,6 +254,225 @@ macro_rules! view {
 
 fn no_cpu() -> Result<(CpuStorage, Shape)> {
     candle_core::bail!("fused kernels run on Metal or CUDA only")
+}
+
+/// Pointwise and row-wise operations for single Omni Mini prompts.
+#[cfg(target_os = "macos")]
+pub(crate) enum MiniOp {
+    Norm(f32),
+    GeluMul,
+}
+
+#[cfg(target_os = "macos")]
+impl CustomOp2 for MiniOp {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Norm(_) => "mini_norm",
+            Self::GeluMul => "mini_gelu_mul",
+        }
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        no_cpu()
+    }
+
+    fn metal_fwd(&self, x: &MetalStorage, xl: &Layout, w: &MetalStorage, wl: &Layout) -> Result<(MetalStorage, Shape)> {
+        let dev = x.device();
+        let len = xl.shape().elem_count();
+        if !(1..=u32::MAX as usize).contains(&len)
+            || !matches!(x.dtype(), DType::BF16 | DType::F16)
+            || w.dtype() != x.dtype()
+            || w.device().id() != dev.id()
+        {
+            candle_core::bail!("{}: incompatible size, dtype or device", self.name());
+        }
+        let name = format!("{}_{}", self.name(), suffix(x.dtype())?);
+        let inputs = [(x, contiguous(xl, "input")?), (w, contiguous(wl, "weight or up")?)];
+        let (threads, params) = match *self {
+            Self::Norm(eps) => {
+                let width = wl.shape().dims1()?;
+                if !matches!(width, 256 | 512 | 2560) || xl.dims().last() != Some(&width) {
+                    candle_core::bail!("Mini RMSNorm: incompatible width");
+                }
+                metal::check_simd(dev, &name)?;
+                (len / width * 32, Some([width as u32, eps.to_bits()]))
+            }
+            Self::GeluMul => {
+                if xl.dims() != wl.dims() {
+                    candle_core::bail!("Mini GELU: gate and up shapes differ");
+                }
+                (len, None)
+            }
+        };
+        let out = dev.new_buffer_builder().with_size_for(len, x.dtype()).with_label(self.name()).build()?;
+        launch(dev, &name, &inputs, &out, params.as_ref().map_or(&[][..], |v| v.as_slice()), threads)?;
+        Ok((MetalStorage::new(out, dev.clone(), len, x.dtype()), xl.shape().clone()))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) enum MiniNormAdd {
+    Ple { factor: f32, eps: f32 },
+    Residual { eps: f32 },
+}
+
+#[cfg(target_os = "macos")]
+impl CustomOp3 for MiniNormAdd {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Ple { .. } => "mini_ple_f16",
+            Self::Residual { .. } => "mini_residual_f16",
+        }
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        no_cpu()
+    }
+
+    fn metal_fwd(
+        &self,
+        x: &MetalStorage,
+        xl: &Layout,
+        add: &MetalStorage,
+        al: &Layout,
+        w: &MetalStorage,
+        wl: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        let dev = x.device();
+        let total = xl.shape().elem_count();
+        let inputs = [(x, contiguous(xl, "input")?), (add, contiguous(al, "addend")?), (w, contiguous(wl, "weight")?)];
+        let (ple, residual);
+        let (width, params): (usize, &[u32]) = match *self {
+            Self::Ple { factor, eps } => {
+                ple = [factor.to_bits(), eps.to_bits()];
+                (256, &ple)
+            }
+            Self::Residual { eps } => {
+                if inputs.iter().any(|(_, offset)| !offset.is_multiple_of(4)) {
+                    candle_core::bail!("Mini residual requires half4 alignment");
+                }
+                residual = [eps.to_bits()];
+                (2560, &residual)
+            }
+        };
+        if xl.dims().last() != Some(&width)
+            || al.dims() != xl.dims()
+            || wl.dims() != [width]
+            || !(width..=u32::MAX as usize).contains(&total)
+            || inputs.iter().any(|(s, _)| s.dtype() != DType::F16 || s.device().id() != dev.id())
+        {
+            candle_core::bail!("{}: incompatible shapes, dtype or device", self.name());
+        }
+        metal::check_simd(dev, self.name())?;
+        let out = dev.new_buffer_builder().with_size_for(total, DType::F16).with_label(self.name()).build()?;
+        launch(dev, self.name(), &inputs, &out, params, total / width * 32)?;
+        Ok((MetalStorage::new(out, dev.clone(), total, DType::F16), xl.shape().clone()))
+    }
+}
+
+/// Four-tap depthwise convolution and SiLU on the current rows plus three history rows.
+#[cfg(target_os = "macos")]
+pub(crate) struct PicoConv;
+
+#[cfg(target_os = "macos")]
+impl CustomOp2 for PicoConv {
+    fn name(&self) -> &'static str {
+        "pico_conv_f32"
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        no_cpu()
+    }
+
+    fn metal_fwd(&self, x: &MetalStorage, xl: &Layout, w: &MetalStorage, wl: &Layout) -> Result<(MetalStorage, Shape)> {
+        let dev = x.device();
+        let (rows, channels) = xl.shape().dims2()?;
+        if !(4..=crate::qwen35::CHUNK + 3).contains(&rows)
+            || !(1..=3 * 16 * 128).contains(&channels)
+            || wl.shape().dims() != [channels, 4]
+            || x.dtype() != DType::F32
+            || w.dtype() != DType::F32
+            || w.device().id() != dev.id()
+        {
+            candle_core::bail!("Pico convolution: incompatible shapes, dtype or device");
+        }
+        let total = (rows - 3) * channels;
+        let out = dev.new_buffer_builder().with_size_for(total, DType::F32).with_label(self.name()).build()?;
+        launch(
+            dev,
+            self.name(),
+            &[(x, contiguous(xl, "history and input")?), (w, contiguous(wl, "conv weights")?)],
+            &out,
+            &[channels as u32],
+            total,
+        )?;
+        Ok((MetalStorage::new(out, dev.clone(), total, DType::F32), Shape::from((rows - 3, channels))))
+    }
+}
+
+/// The stored state is [head, value, key]. Only the zero initial state
+/// and outputs of this operation are used as recurrent inputs.
+#[cfg(target_os = "macos")]
+pub(crate) struct PicoDelta;
+
+#[cfg(target_os = "macos")]
+impl CustomOp3 for PicoDelta {
+    fn name(&self) -> &'static str {
+        "pico_delta_f32"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        no_cpu()
+    }
+
+    fn metal_fwd(
+        &self,
+        qkv: &MetalStorage,
+        ql: &Layout,
+        gates: &MetalStorage,
+        gl: &Layout,
+        state: &MetalStorage,
+        sl: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        let dev = qkv.device();
+        let (planes, n, heads, dim) = ql.shape().dims4()?;
+        if (planes, heads, dim) != (3, 16, 128)
+            || !(1..=crate::qwen35::CHUNK).contains(&n)
+            || gl.shape().dims() != [2, n, heads]
+            || sl.shape().dims() != [heads, dim, dim]
+            || [qkv, gates, state].iter().any(|s| s.dtype() != DType::F32 || s.device().id() != dev.id())
+        {
+            candle_core::bail!("Pico DeltaNet: incompatible shapes, dtype or device");
+        }
+        metal::check_simd(dev, self.name())?;
+        let total = (n + dim) * heads * dim;
+        let out = dev.new_buffer_builder().with_size_for(total, DType::F32).with_label(self.name()).build()?;
+        launch(
+            dev,
+            self.name(),
+            &[(qkv, contiguous(ql, "qkv")?), (gates, contiguous(gl, "gates")?), (state, contiguous(sl, "state")?)],
+            &out,
+            &[n as u32],
+            heads * dim * 32,
+        )?;
+        Ok((MetalStorage::new(out, dev.clone(), total, DType::F32), Shape::from((n + dim, heads, dim))))
+    }
 }
 
 // Declared after `by_dtype!` and `view!`, which the Qwen3.5 operations use through textual macro scope.
@@ -1750,4 +1979,74 @@ pub(crate) fn positional_masked_softmax(
         candle_core::bail!("invalid Gemma masked-softmax dimensions, groups or positions");
     }
     scores.apply_op2_no_bwd(groups, &GemmaMaskedSoftmax(mask, dtype))
+}
+
+/// One F32 softmax per row of [2 KV heads, queries * 4, keys].
+pub(crate) struct MiniSoftmax(pub Option<usize>);
+
+impl CustomOp1 for MiniSoftmax {
+    fn name(&self) -> &'static str {
+        "mini_softmax"
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("Mini softmax (window {:?}) requires Metal", self.0)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn metal_fwd(&self, x: &MetalStorage, xl: &Layout) -> Result<(MetalStorage, Shape)> {
+        let (groups, rows, keys) = xl.shape().dims3()?;
+        let limit = u32::MAX as usize;
+        if !matches!(x.dtype(), DType::F32 | DType::F16)
+            || groups != 2
+            || !(4..=2048).contains(&rows)
+            || !rows.is_multiple_of(4)
+            || !(rows / 4..=limit / (groups * rows)).contains(&keys)
+            || self.0.is_some_and(|w| !(1..=limit).contains(&w))
+        {
+            candle_core::bail!("Mini softmax: incompatible scores or window");
+        }
+        let dev = x.device();
+        let name = format!("{}_{}", self.name(), suffix(x.dtype())?);
+        metal::check_simd(dev, &name)?;
+        let len = xl.shape().elem_count();
+        let out = dev.new_buffer_builder().with_size_for(len, x.dtype()).with_label(self.name()).build()?;
+        let params = [(rows / 4) as u32, keys as u32, self.0.unwrap_or(0) as u32];
+        launch(dev, &name, &[(x, contiguous(xl, "scores")?)], &out, &params, groups * rows * 32)?;
+        Ok((MetalStorage::new(out, dev.clone(), len, x.dtype()), xl.shape().clone()))
+    }
+}
+
+/// Swap the token and KV group axes, preserving every FP16 bit.
+#[cfg(target_os = "macos")]
+pub(crate) struct MiniHeads;
+
+#[cfg(target_os = "macos")]
+impl CustomOp1 for MiniHeads {
+    fn name(&self) -> &'static str {
+        "mini_heads"
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        no_cpu()
+    }
+
+    fn metal_fwd(&self, x: &MetalStorage, xl: &Layout) -> Result<(MetalStorage, Shape)> {
+        let (a, b, width) = xl.shape().dims3()?;
+        let offset = contiguous(xl, "Mini heads")?;
+        let len = xl.shape().elem_count();
+        if x.dtype() != DType::F16
+            || !offset.is_multiple_of(8)
+            || (a != 2 && b != 2)
+            || !matches!(width, 256 | 512 | 1024 | 2048)
+            || !(1..=u32::MAX as usize).contains(&len)
+        {
+            candle_core::bail!("Mini heads: incompatible dtype, layout or shape");
+        }
+        let dev = x.device();
+        let out = dev.new_buffer_builder().with_size_for(len, x.dtype()).with_label(self.name()).build()?;
+        let params = [(width / 8).ilog2(), (len / 16) as u32, u32::from(a == 2)];
+        launch(dev, self.name(), &[(x, offset)], &out, &params, len / 8)?;
+        Ok((MetalStorage::new(out, dev.clone(), len, x.dtype()), Shape::from((b, a, width))))
+    }
 }

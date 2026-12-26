@@ -77,6 +77,8 @@ pub const BUILD_BACKEND: &str = "Metal";
 pub const BUILD_BACKEND: &str = "Intel Arc (Vulkan)";
 #[cfg(all(not(feature = "intel"), not(feature = "cuda"), not(target_os = "macos")))]
 pub const BUILD_BACKEND: &str = "no GPU backend";
+/// This build dispatches native models to Apple Metal.
+pub const METAL_BACKEND: bool = cfg!(all(target_os = "macos", not(feature = "cuda")));
 /// This build runs the Intel Vulkan backend (`intel` on Linux without `cuda`). [`BUILD_BACKEND`] is for display only.
 pub const INTEL_BACKEND: bool = cfg!(all(feature = "intel", not(feature = "cuda"), not(target_os = "macos")));
 
@@ -86,6 +88,14 @@ pub fn metal_info() -> Option<(String, u64)> {
     use objc2_metal::MTLDevice;
     let d = objc2_metal::MTLCreateSystemDefaultDevice()?;
     Some((d.name().to_string(), d.recommendedMaxWorkingSetSize()))
+}
+
+/// Whether this Metal build targets the GPU measured for the Mini FP16 paths.
+pub fn is_metal_m1_pro() -> bool {
+    #[cfg(target_os = "macos")]
+    return METAL_BACKEND && metal_info().is_some_and(|(name, _)| name == "Apple M1 Pro");
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 /// Token id written into padding columns (never attended to by real tokens). Matches the upstream pad token `</s>`.
@@ -598,6 +608,7 @@ pub struct GpuBackend {
     kernels: Kernels,
     numerics: LlamaNumerics,
     /// Fixed before prefix warmup and copied to every execution lane.
+    bielik_attention: bool,
     attention_override: Option<&'static str>,
     /// CUDA: the attention kernel the device rule fixed for the GPU of each stage (by stage): set by the public
     /// loaders ([`DeviceDefaultRule::V1`]) or by the applied plan, before any K/V or lane exists, and copied with
@@ -1697,6 +1708,8 @@ fn check(st: &MmapedSafetensors, name: &str, shape: &[usize]) -> Result<()> {
     Ok(())
 }
 
+const BIELIK_TWO_WAY_MAX: usize = 4096;
+
 impl GpuBackend {
     /// Only called by the validated planned loader, before prefixes, gates or execution lanes exist.
     fn enable_early_exit(&mut self, artifacts: &basal_core::early_exit::ExitArtifacts) -> Result<()> {
@@ -2200,6 +2213,7 @@ impl GpuBackend {
             precision,
             readout,
             kernels,
+            bielik_attention: false,
             attention_override: None,
             attention_defaults: Vec::new(),
             numerics: LlamaNumerics::Ordinary,
@@ -2626,6 +2640,19 @@ impl GpuBackend {
         Ok(out)
     }
 
+    #[cfg(target_os = "macos")]
+    fn bielik_sdpa(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool, scale: f32) -> Result<Tensor> {
+        // Candle 0.11 causal attention rounds K/V reads up to the end of
+        // the Q tile (32 rows for D=128; K/V tiles have 16). Pad Q/K/V
+        // equally to preserve positions and keep all loads in bounds.
+        let n = q.dim(2)?;
+        let pad = if causal { (32 - n % 32) % 32 } else { 0 };
+        let prepare = |x: &Tensor| x.to_dtype(DType::F16)?.pad_with_zeros(2, 0, pad);
+        let out = sdpa(&prepare(q)?, &prepare(k)?, &prepare(v)?, None, causal, scale, 1.0)?;
+        // MergeHeads consumes a contiguous F32 buffer.
+        Ok(out.narrow(2, 0, n)?.to_dtype(DType::F32)?)
+    }
+
     /// Uploads and layers of stage `s` ([`GpuBackend::run_stage`]); in capture mode also the stage's raw K/V.
     fn stage_layers(
         &self,
@@ -2653,6 +2680,22 @@ impl GpuBackend {
         let ragged_cuda = cfg!(feature = "cuda") && dev.is_cuda();
         // Metal: the same tree units through attn_tree_f32 of kernels.metal (one dispatch per prefix)
         let ragged_metal = cfg!(target_os = "macos") && dev.is_metal() && self.tree_attention();
+        #[cfg(target_os = "macos")]
+        let bielik = ragged_metal && self.bielik_attention && !capture && hd == 128;
+        #[cfg(target_os = "macos")]
+        let full = bielik
+            && !f.metal_units.is_empty()
+            && f.metal_units.iter().all(|u| {
+                u.two_way
+                    && u.past.is_none()
+                    && (2..=BIELIK_TWO_WAY_MAX).contains(&u.q_len)
+                    && u.ranges == [(u.q_off, u.q_len)]
+            });
+        // Long causal prompts run individually, without a tree or cached prefix.
+        #[cfg(target_os = "macos")]
+        let causal = bielik
+            && total > BIELIK_TWO_WAY_MAX
+            && matches!(f.metal_units.as_slice(), [u] if !u.two_way && u.past.is_none() && u.ranges == [(0, total)]);
         let masks: Vec<Tensor> = if ragged_cuda || ragged_metal {
             Vec::new()
         } else {
@@ -2769,7 +2812,9 @@ impl GpuBackend {
             #[cfg(not(feature = "cuda"))]
             let ragged_o: Option<Tensor> = None;
             #[cfg(target_os = "macos")]
-            let ragged_o = if ragged_metal {
+            let ragged_o = if causal {
+                Some(Self::bielik_sdpa(&q, &k, &v, true, scale)?)
+            } else if ragged_metal && !full {
                 let pasts: Vec<(&Tensor, &Tensor)> = f
                     .metal_pasts
                     .iter()
@@ -2802,6 +2847,11 @@ impl GpuBackend {
                     }
                 }
                 if ragged_o.is_none() {
+                    #[cfg(target_os = "macos")]
+                    if full {
+                        outs.push(Self::bielik_sdpa(&qs, &ks, &vs, false, scale)?);
+                        continue;
+                    }
                     outs.push(self.attention(&qs, &ks, &vs, &masks[si], scale)?);
                 }
             }
@@ -3596,7 +3646,15 @@ impl GpuBackend {
                 unreachable!()
             } else {
                 let w = head.lm_head.index_select(&ids_t, 0)?.to_dtype(DType::F32)?;
-                hidden.to_dtype(DType::F32)?.matmul(&w.t()?)?.to_vec2()?
+                let h = hidden.to_dtype(DType::F32)?;
+                let count = h.dim(0)?;
+                if self.bielik_attention && count > 1 {
+                    // Batch one GEMV per readout. A single GEMM over the batch
+                    // changes the FP32 reduction compared with single prompts.
+                    h.unsqueeze(1)?.matmul(&w.t()?.broadcast_left(count)?)?.squeeze(1)?.to_vec2()?
+                } else {
+                    h.matmul(&w.t()?)?.to_vec2()?
+                }
             };
             // the synchronous copy to the host was the last GPU work of this call on the last stage (only the
             // stream-ordered frees of this scope's tensors follow, on that stage's stream)
@@ -4074,6 +4132,7 @@ impl Backend for GpuBackend {
             precision: self.precision,
             readout: self.readout,
             kernels: self.kernels,
+            bielik_attention: self.bielik_attention,
             attention_override: self.attention_override,
             attention_defaults: self.attention_defaults.clone(),
             numerics: self.numerics,
@@ -4300,6 +4359,14 @@ impl Backend for GpuBackend {
                     .into();
             d["kernels"] = "basal-llama-think-bf16-pointwise.1: bias epilogue before final BF16 store, BF16 q/k stores, f32 SiLU through up multiply, unrounded interior residual; no parity guarantee".into();
         }
+        if self.bielik_attention {
+            d["metal_path"] = crate::plan::MetalPath::BielikAttention.id().into();
+            d["attention_kernel"] = "sdpa_f16_or_attn_tree_f32".into();
+            d["attention"] = format!(
+                "F16 SDPA per complete two-way sequence (2..={BIELIK_TWO_WAY_MAX} tokens) or single longer causal sequence, tree attention otherwise"
+            )
+            .into();
+        }
         // `none` keeps the description above unchanged
         if let Some(heads) = self.head().ok().and_then(|h| h.exits.as_ref()) {
             d["early_exit"] = basal_core::early_exit::profile(&heads.caps);
@@ -4356,7 +4423,24 @@ impl Backend for GpuBackend {
         ensure!(!self.lineage.health.is_lost(), LOST);
         let owners = self.gate_owners();
         let mut gates = StageGates::new(&owners);
-        let result = self.letter_logits_gated(&mut gates, rows, letters);
+        // Keep attention independent of neighbours in a mixed batch. The
+        // packer already isolates long rows, but direct backend callers need
+        // the same guarantee. Batch adjacent shorter rows of one kind.
+        let together = |a: &&Packed, b: &&Packed| {
+            let full = |r: &Packed| r.two_way && r.ids.len() > 1;
+            a.ids.len().max(b.ids.len()) <= BIELIK_TWO_WAY_MAX && full(a) == full(b)
+        };
+        let result =
+            if self.bielik_attention && rows.len() == letters.len() && rows.windows(2).any(|w| !together(&w[0], &w[1]))
+            {
+                rows.chunk_by(together).try_fold(Vec::with_capacity(rows.len()), |mut out, group| {
+                    let codes = &letters[out.len()..out.len() + group.len()];
+                    out.extend(self.letter_logits_gated(&mut gates, group, codes)?);
+                    Ok(out)
+                })
+            } else {
+                self.letter_logits_gated(&mut gates, rows, letters)
+            };
         gates.end(result)
     }
 }

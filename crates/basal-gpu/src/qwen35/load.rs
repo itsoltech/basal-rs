@@ -209,6 +209,7 @@ impl Qwen35Backend {
             chunk: prefill_chunk(kernel_set, optimized),
             kernel_set,
             tensor_attention: false,
+            metal_recurrence: false,
             arbitrary_prefix: false,
             load_s: started.elapsed().as_secs_f64(),
         })

@@ -219,7 +219,7 @@ pub(crate) fn entry<B: Backend>(engine: &Engine<B>, long_tokens: usize) -> Resul
     let overflow = engine.context_overflow();
     entry["context"] = json!({"limit":manifest.config.max_positions(),"overflow":overflow.policy().as_str(),"truncate_head":overflow.head_share()});
     entry["reread"] = engine.reread_profile();
-    if config["gemma_fp8"] == "row" || config["u1_gemm"] == "fused" {
+    if config["gemma_fp8"] == "row" || config["u1_gemm"].is_string() {
         entry["quant"] = json!({"weights":entry["quant"],"fp8":config["gemma_fp8"],"u1_gemm":config["u1_gemm"]});
     }
     if config["varloop"].is_object() {

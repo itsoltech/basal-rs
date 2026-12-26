@@ -73,6 +73,10 @@ impl GpuBackend {
         if self.is_cuda() && default_kernels.len() != self.stages.len() {
             return Err(InferenceConfigError::PlanMismatch("stage count"));
         }
+        let bielik_attention = plan.metal_path == Some(crate::plan::MetalPath::BielikAttention);
+        if bielik_attention && !self.two_way_model {
+            return Err(InferenceConfigError::PlanMismatch("Bielik Mini requires two-way metadata"));
+        }
         let numerics = match plan.kernel_set() {
             KernelSet::V1 => LlamaNumerics::Ordinary,
             KernelSet::LlamaThinkBf16V1 if self.is_cuda() && self.stages.len() == 1 => LlamaNumerics::ThinkBf16,
@@ -100,6 +104,7 @@ impl GpuBackend {
             self.rope = rope.into();
         }
         self.numerics = numerics;
+        self.bielik_attention = bielik_attention;
         self.attention_override = attention.kernel_override();
         self.attention_defaults.clone_from(default_kernels);
         Ok(())

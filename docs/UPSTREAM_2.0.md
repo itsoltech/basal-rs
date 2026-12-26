@@ -18,8 +18,8 @@ Stare modele format 1 zachowują dziesięć liter i istniejącą strategię duż
 
 Późniejsze Pico ma osobną architekturę: aliasy `pico` i `omni-pico` wskazują
 `Remek/basal-omni-pico` (Qwen3.5, tylko tekst). Backend referencyjny sprawdzono
-na RTX 4060 względem upstream FP32; inne GPU i Metal pozostają niepotwierdzone;
-[konfiguracja i ograniczenia](PICO.md).
+względem upstream FP32 na RTX 4060 i [Apple M1 Pro](../reports/metal-m1-pr44-2026-12-21/README.md).
+Zobacz [konfigurację i ograniczenia](PICO.md).
 
 Suma samych pięciu checkpointów to około 75 GB; jednoczesne serwowanie wymaga
 dodatkowej pamięci na aktywacje/KV i należy dobrać listę do dostępnej VRAM.

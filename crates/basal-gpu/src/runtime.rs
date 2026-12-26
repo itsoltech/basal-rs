@@ -23,9 +23,9 @@ use crate::{
 pub enum PlannedPlacement<'a> {
     /// The whole model on one GPU.
     Single(usize),
-    /// One CUDA GPU with the first `layers` feed-forward blocks backed by host memory.
+    /// One GPU with the first `layers` feed-forward blocks backed by host memory.
     GemmaHost { device: usize, layers: usize },
-    /// One CUDA GPU with Gemma embedding and readout tables on the host and optional W8A16 projections.
+    /// One GPU with Gemma embedding and readout tables on the host and optional W8A16 projections.
     GemmaTables { device: usize, w8a16: bool },
     /// Consecutive layer ranges on the split's GPUs (CUDA).
     Split(&'a LayerSplit),
@@ -136,7 +136,6 @@ impl RuntimeBackend {
                 let Architecture::Gemma4(c) = cfg else {
                     anyhow::bail!("table offload requires a Gemma model");
                 };
-                anyhow::ensure!(cfg!(feature = "cuda"), "Gemma table offload requires CUDA");
                 anyhow::ensure!(
                     !media
                         && quantization == Quantization::None

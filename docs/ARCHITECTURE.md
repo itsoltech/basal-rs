@@ -285,6 +285,12 @@ etapu. Odpowiada to dotychczasowemu zachowaniu konstruktorów bez
 `RuntimeBackend::load_planned` korzysta z wewnętrznych wariantów bez
 polityki i stosuje politykę planu tylko raz, przed K/V.
 
+Dla [Gemmy na Metal](UPSTREAM_3.0.md#apple-silicon) plan zapisuje
+`backend: metal` i wybiera `GemmaOps::Reference`. Iloczyny uwagi i softmax
+korzystają z FP32. Dekoder domyślnie używa BF16, a wieże mediów FP32.
+Max Compact i Expert Compact wiążą kalibrację z gęstymi projekcjami U1 na Metal.
+Starsze sygnatury Compact bez pola backendu opisują CUDA.
+
 | Reguła | Decyzja |
 |---|---|
 | `LlamaV1` | `auto` → f16; attention jednakowe dla wszystkich etapów: `accurate` przenośny hi/lo, `balanced` QK1 (CUDA f16, `fused`, odczyt f32, inaczej odmowa), `auto` QK1 tylko gdy GPU każdego etapu jest na liście profilu i `BASAL_ATT` nie jest ustawione, w pozostałych przypadkach domyślny kernel urządzenia według `DeviceDefaultRule::V1` (`attention-default.1`) |

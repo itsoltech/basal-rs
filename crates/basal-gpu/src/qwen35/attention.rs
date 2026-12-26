@@ -72,7 +72,7 @@ impl Qwen35Backend {
                 return self.tiled_attention(q, k, v, dtype);
             }
         }
-        self.reference_attention(q, k, v, &row.mask, dtype)
+        self.reference_attention(q, k, v, row, dtype)
     }
 
     /// CUDA v3/v4: query tiles of at most 16 Mi scores per head group, with causal positions applied on the GPU.
@@ -106,14 +106,22 @@ impl Qwen35Backend {
         Ok(Tensor::cat(&outputs, 1)?.transpose(0, 1)?.contiguous()?.reshape((n, c.heads * c.head_dim))?)
     }
 
-    /// Candle FP32 attention with a dense causal `mask`: all heads at once for v2 up to 16 Mi scores, otherwise
-    /// one head at a time.
-    fn reference_attention(&self, q: &Tensor, k: &Tensor, v: &Tensor, mask: &Tensor, dtype: DType) -> Result<Tensor> {
+    /// Candle FP32 attention with a dense causal `mask`: batch the heads for CUDA v2 and short
+    /// Metal prompts, keeping the score tensor within 64 MiB.
+    fn reference_attention(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        row: &PrefillRow,
+        dtype: DType,
+    ) -> Result<Tensor> {
+        let mask = &row.mask;
         let c = &self.cfg;
         let (n, total) = (q.dim(1)?, k.dim(1)?);
-        let batched = self.kernel_set == crate::KernelSet::Qwen35V2
-            && self.precision != Precision::F32
-            && self.dev.is_cuda()
+        let cuda =
+            self.kernel_set == crate::KernelSet::Qwen35V2 && self.precision != Precision::F32 && self.dev.is_cuda();
+        let batched = (cuda || (self.metal_recurrence && row.short_context))
             && n.saturating_mul(total).saturating_mul(c.heads) <= 16 * 1024 * 1024;
         if batched {
             let map = &self.weights.get().head_map;

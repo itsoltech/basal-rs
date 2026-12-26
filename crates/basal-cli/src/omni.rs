@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use crate::config::ModelConfig;
 use crate::models::{self, ModelId};
 
-/// Use total capacity so transient allocations cannot change placement or Mini calibration.
+/// Use total CUDA capacity or the recommended Metal working set, independent of transient allocations.
 pub(crate) fn auto_table_offload(bytes: u64) -> bool {
     bytes <= 10 << 30
 }

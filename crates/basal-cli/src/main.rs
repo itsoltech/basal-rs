@@ -222,7 +222,7 @@ fn fused_u1() -> bool {
 struct GpuArgs {
     #[command(flatten)]
     model_options: model_options::ModelOptions,
-    /// Enable image/audio processors and native encoders (omni CUDA; BF16/F32 encoders)
+    /// Enable image/audio processors and native encoders (Omni on CUDA or Metal)
     #[arg(long)]
     media: bool,
     /// Option orders: 1, 2, auto or `2le<N>`; default 2 for format 1, 1 for format 2
@@ -307,14 +307,42 @@ impl GpuArgs {
         !self.no_prefix_cache && engine.manifest.two_way.is_none() && engine.backend.supports_prefix_cache()
     }
 
+    fn reproducibility(&self) -> Result<basal_gpu::Reproducibility> {
+        if let Some(gemm) = &self.resolved_gemm {
+            return Ok(gemm.reproducibility);
+        }
+        let value = self.gemm_table.as_deref().unwrap_or(Path::new("none"));
+        Ok(gemm_artifact::TableRequest::parse(&value.to_string_lossy())?.reproducibility())
+    }
+
+    fn precision(&self, manifest: &ModelManifest, device: usize) -> Result<basal_gpu::Precision> {
+        let dtype = self.model_options.effective_dtype(&self.dtype);
+        // Only the measured text configuration uses the M1 Pro override.
+        // Explicit dtypes, pinned plans and the reference kernels retain their policy.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if dtype == "auto"
+            && self.model_options.table_offload.as_deref() == Some("on")
+            && models::execution_profile(manifest, &self.model_options).id == basal_gpu::plan::METAL_OMNI_MINI
+            && self.inference_mode == "auto"
+            && self.kernels == "fused"
+            && self.reproducibility()? == basal_gpu::Reproducibility::Adaptive
+            && self.quantization.as_deref().unwrap_or("none") == "none"
+            && basal_gpu::is_metal_m1_pro()
+        {
+            return Ok(basal_gpu::Precision::F16);
+        }
+        config::model_precision(dtype, manifest, device)
+    }
+
     fn table_offload(&self) -> Result<bool> {
         if !self.model_options.wants_tables() {
             return Ok(false);
         }
         anyhow::ensure!(
-            cfg!(feature = "cuda") && self.layer_split.is_none() && !self.media,
-            "table offload requires text input on one CUDA GPU"
+            (cfg!(feature = "cuda") || basal_gpu::METAL_BACKEND) && self.layer_split.is_none() && !self.media,
+            "table offload requires text input on one CUDA or Metal GPU"
         );
+        anyhow::ensure!(!self.model_options.is_w8a16() || cfg!(feature = "cuda"), "int8 requires CUDA");
         let enabled = self.model_options.table_offload.as_deref() != Some("auto")
             || omni::auto_table_offload(basal_gpu::gpu_memory(self.device())?.budget_bytes);
         anyhow::ensure!(
@@ -951,19 +979,12 @@ fn check_thinking_gpu_options(g: &GpuArgs) -> Result<()> {
     if g.model_options.think_numerics()? == model_options::ThinkNumerics::Inherit {
         return Ok(());
     }
-    let reproducibility = match &g.resolved_gemm {
-        Some(gemm) => gemm.reproducibility,
-        None => gemm_artifact::TableRequest::parse(
-            &g.gemm_table.as_ref().map(|p| p.to_string_lossy()).unwrap_or("none".into()),
-        )?
-        .reproducibility(),
-    };
     g.model_options.check_think_execution(
         Kernels::parse(&g.kernels)?,
         g.quantization.as_deref().unwrap_or("none").parse()?,
         parse_inference_mode(&g.inference_mode)?,
         g.layer_split.is_some(),
-        reproducibility,
+        g.reproducibility()?,
     )
 }
 
@@ -1012,7 +1033,7 @@ fn planned_engine_from_manifest(
     if let Some(artifacts) = &exits {
         GpuBackend::early_exit_resident_bytes(artifacts, &manifest.config)?;
     }
-    let precision = config::model_precision(g.model_options.effective_dtype(&g.dtype), &manifest, g.devices()[0])?;
+    let precision = g.precision(&manifest, g.devices()[0])?;
     if let Some(split) = &g.layer_split {
         // the stages must cover the model's layers exactly: checked before any weight is read
         config::check_split_coverage(&manifest.name, split, manifest.config.num_layers())?;

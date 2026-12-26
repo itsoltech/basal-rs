@@ -2,6 +2,7 @@
 // a linear layer output is rounded to the storage type once its bias is added, activations are rounded per op.
 // Exponentials use precise:: so fast-math settings do not change the result.
 #include <metal_stdlib>
+#include <metal_math>
 using namespace metal;
 
 // out[m, i] = T(silu(T(g + bg)) ) * T(u + bu), with gu = [M, 2I] = [gate | up] (fused projection without bias)
@@ -248,4 +249,170 @@ kernel void attn_tree_f32(device const float *qkv [[buffer(0)]], device const fl
         for (uint c = 0; c < ATT_HD / 8; c++)
             *(device float2 *)(dst + c * 8) = float2(of[c].thread_elements()[0] * inv, of[c].thread_elements()[1] * inv);
     }
+}
+
+// Input starts with the three cached rows. Output row t sees [t, t+3].
+kernel void pico_conv_f32(device const float *x [[buffer(0)]],
+                          device const float *w [[buffer(1)]],
+                          device float *out [[buffer(2)]],
+                          constant uint &channels [[buffer(3)]],
+                          uint id [[thread_position_in_grid]]) {
+    const uint base = (id % channels) * 4;
+    float sum = 0.0f;
+    for (uint tap = 0; tap < 4; ++tap)
+        sum += x[id + tap * channels] * w[base + tap];
+    out[id] = sum / (1.0f + precise::exp(-sum));
+}
+
+// Pico DeltaNet. Each 32-lane SIMD group owns one value column and
+// keeps its 128 key coefficients in registers through the whole chunk.
+// State is [head, value, key] between calls, including immutable prefix forks.
+kernel void pico_delta_f32(device const float *qkv [[buffer(0)]],
+                           device const float *gates [[buffer(1)]],
+                           device const float *initial [[buffer(2)]],
+                           device float *out [[buffer(3)]],
+                           constant uint &tokens [[buffer(4)]],
+                           uint id [[thread_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    const uint column = id / 32;
+    const uint head = column / 128, value = column % 128;
+    const uint plane = tokens * 16 * 128;
+    const uint row = column * 128 + lane;
+    float4 state(initial[row], initial[row + 32], initial[row + 64], initial[row + 96]);
+    for (uint t = 0; t < tokens; ++t) {
+        const uint g = t * 16 + head;
+        const uint pos = g * 128 + value;
+        device const float *q = qkv + g * 128 + lane;
+        device const float *k = q + plane;
+        float4 key(k[0], k[32], k[64], k[96]);
+        float4 query(q[0], q[32], q[64], q[96]);
+        state *= gates[g];
+        float memory = simd_sum(dot(state, key));
+        float delta = (qkv[2 * plane + pos] - memory) * gates[tokens * 16 + g];
+        state += key * delta;
+        float result = simd_sum(dot(state, query));
+        if (lane == 0) out[pos] = result;
+    }
+    out[plane + row] = state.x;
+    out[plane + row + 32] = state.y;
+    out[plane + row + 64] = state.z;
+    out[plane + row + 96] = state.w;
+}
+
+// Each SIMD group covers a complete row. Keep the scale and affine product
+// in FP32 through the final store, including the unit-weight value norm.
+template <typename T>
+kernel void mini_norm(device const T *x [[buffer(0)]], device const T *w [[buffer(1)]],
+                      device T *out [[buffer(2)]], constant uint &width [[buffer(3)]],
+                      constant float &eps [[buffer(4)]], uint id [[thread_position_in_grid]]) {
+    uint base = (id / 32) * width;
+    float sum = 0.f;
+    for (uint j = id % 32; j < width; j += 32) {
+        float v = float(x[base + j]);
+        sum += v * v;
+    }
+    float scale = rsqrt(simd_sum(sum) / float(width) + eps);
+    for (uint j = id % 32; j < width; j += 32)
+        out[base + j] = T(float(x[base + j]) * scale * float(w[j]));
+}
+
+// The PLE projection and the learned embedding both round to half before
+// their sum. Each group handles one 256-wide layer of one token.
+kernel void mini_ple_f16(device const half *context [[buffer(0)]], device const half *identity [[buffer(1)]],
+                         device const half *w [[buffer(2)]], device half *out [[buffer(3)]],
+                         constant float &factor [[buffer(4)]], constant float &eps [[buffer(5)]],
+                         uint id [[thread_position_in_grid]]) {
+    uint base = (id / 32) * 256;
+    float x[8], sum = 0.f;
+    for (uint i = 0; i < 8; ++i) {
+        uint j = base + id % 32 + 32 * i;
+        x[i] = float(half(float(context[j]) * factor));
+        sum += x[i] * x[i];
+    }
+    float scale = rsqrt(simd_sum(sum) / 256.f + eps);
+    for (uint i = 0; i < 8; ++i) {
+        uint col = id % 32 + 32 * i;
+        uint j = base + col;
+        half norm = half(x[i] * scale * float(w[col]));
+        half combined = norm + identity[j] * half(16);
+        out[j] = half(float(combined) * M_SQRT1_2_F);
+    }
+}
+
+// Four partial sums per lane for the 2560-wide residual stream.
+// Round the normalized projection before adding the skip connection.
+kernel void mini_residual_f16(device const half4 *x [[buffer(0)]], device const half4 *skip [[buffer(1)]],
+                             device const half4 *w [[buffer(2)]], device half4 *out [[buffer(3)]],
+                             constant float &eps [[buffer(4)]], uint id [[thread_position_in_grid]]) {
+    uint base = (id / 32) * 640;
+    float4 sum = 0.f;
+    for (uint j = id % 32; j < 640; j += 32) {
+        float4 v = float4(x[base + j]);
+        sum += v * v;
+    }
+    float scale = rsqrt(simd_sum((sum.x + sum.y) + (sum.z + sum.w)) / 2560.f + eps);
+    for (uint j = id % 32; j < 640; j += 32) {
+        half4 norm = half4(float4(x[base + j]) * scale * float4(w[j]));
+        out[base + j] = skip[base + j] + norm;
+    }
+}
+
+// Match Candle GELU-tanh and the model's rounding before multiplication.
+template <typename T>
+kernel void mini_gelu_mul(device const T *gate [[buffer(0)]], device const T *up [[buffer(1)]],
+                          device T *out [[buffer(2)]], uint id [[thread_position_in_grid]]) {
+    float x = float(gate[id]);
+    float arg = (M_2_SQRTPI_F * M_SQRT1_2_F) * (x + 0.044715f * (x * x * x));
+    T gelu = T(x > 5.f ? x : 0.5f * x * (1.f + precise::tanh(arg)));
+    out[id] = T(float(gelu) * float(up[id]));
+}
+
+template [[host_name("mini_norm_f16")]] kernel void mini_norm<half>(
+    device const half *, device const half *, device half *, constant uint &, constant float &, uint);
+template [[host_name("mini_gelu_mul_f16")]] kernel void mini_gelu_mul<half>(
+    device const half *, device const half *, device half *, uint);
+
+template [[host_name("mini_norm_bf16")]] kernel void mini_norm<bfloat>(
+    device const bfloat *, device const bfloat *, device bfloat *, constant uint &, constant float &, uint);
+template [[host_name("mini_gelu_mul_bf16")]] kernel void mini_gelu_mul<bfloat>(
+    device const bfloat *, device const bfloat *, device bfloat *, uint);
+
+// The final query sees the final key. Within each KV head, four
+// consecutive score rows belong to one token and share its key range.
+// A zero window denotes unmasked two-way attention.
+template <typename T>
+kernel void mini_softmax(device const T *scores [[buffer(0)]], device T *out [[buffer(1)]],
+                         constant uint &queries [[buffer(2)]], constant uint &keys [[buffer(3)]],
+                         constant uint &window [[buffer(4)]], uint id [[thread_position_in_grid]]) {
+    uint row = id / 32, lane = id % 32, base = row * keys;
+    uint end = window ? keys - queries + (row / 4) % queries + 1 : keys;
+    uint first = window ? end - min(window, end) : 0;
+    float peak = ATT_NEG;
+    for (uint j = first + lane; j < end; j += 32)
+        peak = max(peak, float(scores[base + j]));
+    peak = simd_max(peak);
+    float sum = 0.f;
+    for (uint j = first + lane; j < end; j += 32)
+        sum += precise::exp(float(scores[base + j]) - peak);
+    float inv = 1.f / simd_sum(sum);
+    for (uint j = lane; j < keys; j += 32)
+        out[base + j] = T(j >= first && j < end ? precise::exp(float(scores[base + j]) - peak) * inv : 0.f);
+}
+
+template [[host_name("mini_softmax_f16")]] kernel void mini_softmax<half>(
+    device const half *, device half *, constant uint &, constant uint &, constant uint &, uint);
+template [[host_name("mini_softmax_f32")]] kernel void mini_softmax<float>(
+    device const float *, device float *, constant uint &, constant uint &, constant uint &, uint);
+
+// Swap [tokens, 2, width] and [2, tokens, width] in eight-half blocks.
+// In the token-major index the group is one bit above the inner block.
+kernel void mini_heads(device const uint4 *x [[buffer(0)]], device uint4 *out [[buffer(1)]],
+                       constant uint &shift [[buffer(2)]], constant uint &plane [[buffer(3)]],
+                       constant uint &reverse [[buffer(4)]], uint id [[thread_position_in_grid]]) {
+    uint token = id >> (shift + 1);
+    uint group = (id >> shift) & 1;
+    uint inner = id & ((1u << shift) - 1);
+    uint by_head = group * plane + (token << shift) + inner;
+    if (reverse) out[id] = x[by_head];
+    else out[by_head] = x[id];
 }

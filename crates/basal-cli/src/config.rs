@@ -182,7 +182,7 @@ pub struct ModelConfig {
     /// Upstream option orders: 1, 2, auto or `2le<N>`; absent uses the trained format's default.
     #[serde(default)]
     pub orders: Option<String>,
-    /// Enable native image/audio processing for an omni model on CUDA.
+    /// Enable native image/audio processing for an Omni model on CUDA or Metal.
     #[serde(default)]
     pub media: bool,
     /// Explicit evidence and memory limits of background batch execution; disabled by default.
@@ -299,26 +299,24 @@ impl ModelConfig {
         self.device.unwrap_or(0)
     }
 
-    /// The two Compact models with native U1 by default have the same restrictions
-    /// with or without an explicit `BASAL_U1_GEMM=fused`.
+    /// Validate Max and Expert Compact before loading the checkpoint.
     pub(crate) fn check_compact(&self, name: &str, cuda: bool) -> Result<()> {
         let Some(id) = crate::models::fused_compact(name) else { return Ok(()) };
         let precision = if self.dtype == "auto" { Precision::Bf16 } else { Precision::parse(&self.dtype)? };
         check_compact_precision(name, cuda, precision)?;
-        ensure!(self.replica_devices.is_none() && self.layer_split.is_none(), "{name} requires a single CUDA device");
+        ensure!(self.replica_devices.is_none() && self.layer_split.is_none(), "{name} requires a single GPU");
         ensure!(!self.media, "{name} only supports text prompts");
         ensure!(self.state_cache_mb == 0, "{name} uses two-way attention and requires state_cache_mb: 0");
         ensure!(self.quantization == Quantization::None.as_str(), "{name} requires quantization: none");
         ensure!(self.inference_mode != "balanced", "{name} does not support balanced inference");
         ensure!(!crate::row_fp8(), "{name} is incompatible with BASAL_GEMMA_FP8");
-        ensure!(
-            std::env::var_os("BASAL_U1_GEMM").is_none_or(|mode| mode == "fused"),
-            "{name} requires BASAL_U1_GEMM to be unset or 'fused'"
-        );
+        if let Some(mode) = std::env::var_os("BASAL_U1_GEMM") {
+            ensure!(cuda && mode == "fused", "{name}: unset BASAL_U1_GEMM (only CUDA supports 'fused')");
+        }
         ensure!(
             id != crate::models::ModelId::Cortex10ExpertCompact
                 || self.model_options.gemma_host_layers.unwrap_or(0) == 0,
-            "{name} keeps packed experts on CUDA and requires gemma_host_layers: 0"
+            "{name} keeps all experts on the GPU and requires gemma_host_layers: 0"
         );
         Ok(())
     }
@@ -940,21 +938,35 @@ impl hf_hub::progress::ProgressHandler for DownloadLog {
     }
 }
 
+pub(crate) fn check_pico_precision(precision: Precision) -> Result<()> {
+    ensure!(
+        !basal_gpu::METAL_BACKEND || precision != Precision::Bf16,
+        "Qwen3.5 on Metal requires dtype auto, f32 or f16"
+    );
+    Ok(())
+}
+
 fn check_compact_precision(name: &str, cuda: bool, precision: Precision) -> Result<()> {
-    ensure!(cuda && precision == Precision::Bf16, "{name} requires CUDA with dtype auto or bf16");
+    ensure!(
+        (cuda || basal_gpu::METAL_BACKEND) && precision == Precision::Bf16,
+        "{name} requires CUDA or Metal with dtype auto or bf16"
+    );
     Ok(())
 }
 
 /// Precision of `value` (`auto`, f16, bf16, f32) for `manifest` on GPU `device`, by the dispatch rule of the model's
 /// profile ([`crate::models`]): `auto` is f16 for Llama; for Omni (Gemma) f16 on the GPUs the profile lists, else
 /// the published bf16. The GPU is asked only when the rule needs it. Unsupported precisions are refused. Media towers
-/// stay BF16. Replicas and layer splits run on GPUs of one type.
+/// use FP32 on Metal. Replicas and layer splits run on GPUs of one type.
 pub fn model_precision(value: &str, manifest: &ModelManifest, device: usize) -> Result<basal_gpu::Precision> {
     let profile = crate::models::profile_for(manifest);
     let precision = profile
         .dispatch
         .precision(value, &manifest.config, || basal_gpu::gpu_name(device).ok())
         .with_context(|| format!("model {} (profile {})", manifest.name, profile.id))?;
+    if matches!(manifest.config, basal_core::architecture::Architecture::Qwen35(_)) {
+        check_pico_precision(precision)?;
+    }
     if crate::models::fused_compact(&manifest.name).is_some() {
         check_compact_precision(&manifest.name, cfg!(feature = "cuda"), precision)?;
     }
