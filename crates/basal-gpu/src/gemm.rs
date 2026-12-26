@@ -173,7 +173,9 @@ pub fn gemm_nt(x: &Tensor, w: &Tensor, cfg: GemmConfig) -> Result<Tensor> {
 pub(crate) fn mini_projection(x: &Tensor, w: &Tensor) -> Result<Tensor> {
     let (m, k) = x.dims2()?;
     if !(1..=32).contains(&(m % 64)) {
-        return gemm_nt(x, w, GemmConfig::new((64, 32, 32, 2, 2), i32::from(m >= 128)));
+        // On M1 Pro, three 64-row tiles ran faster without pairing.
+        let pair = m >= 128 && m.div_ceil(64) != 3;
+        return gemm_nt(x, w, GemmConfig::new((64, 32, 32, 2, 2), i32::from(pair)));
     }
     let sw = m.div_ceil(32).next_power_of_two().ilog2().min(3) as i32;
     if m <= 512 && x.dtype() == DType::F16 && k.is_multiple_of(32) && w.dim(0)?.is_multiple_of(32) {

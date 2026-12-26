@@ -942,15 +942,17 @@ impl GemmaBackend {
             let mixed = feedback.map(|f| f.feedforward(residual)).transpose()?;
             let ff = mixed.as_ref().unwrap_or(residual);
             let input = self.block_norm(ff, Some(&l.pre_mlp_norm), mini)?;
-            // The MLP acts independently on each token. Pad once for all
-            // three projections, limiting the extra work to 1/16 of the rows.
+            // The MLP acts independently on each token. A partial 64-row
+            // tile already computes the missing rows in all three GEMMs.
+            // The M1 Pro sweep covered up to 256 rows. Otherwise keep the 1/16 padding limit.
             let rows = input.dim(1)?;
             let pad = rows.next_multiple_of(32) - rows;
             let mut mlp = if mini
                 && feedback.is_none()
                 && input.dtype() == DType::F16
                 && (32..=512).contains(&rows)
-                && (1..=rows / 16).contains(&pad)
+                && pad != 0
+                && ((rows <= 256 && rows % 64 > 32) || pad <= rows / 16)
             {
                 let padded = input.pad_with_zeros(1, 0, pad)?;
                 self.mlp(&padded, l, None, mini)?.narrow(1, 0, rows)?
