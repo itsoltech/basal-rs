@@ -1,122 +1,135 @@
-//! Compact runtime options from varloop_graph_compact.py and WorkSet v2 from v6v7_ext.py.
+//! WorkSet v2 and post-coda contrast for Compact and V6/V7 checkpoints.
 
-use std::{ops::Range, path::Path};
+use std::{collections::VecDeque, ops::Range};
 
 use anyhow::{ensure, Context, Result};
 use basal_core::architecture::GemmaConfig;
+use basal_core::calibration::VarLoopRuntime;
 use candle_core::{DType, Tensor};
-use serde::Deserialize;
 
-use super::{metadata, GemmaBackend, Kv};
+use super::{Feedback, GemmaBackend, Kv};
 
-// Upstream defaults for models without a V6/V7 controller.
-const SUFFIX: usize = 192;
-const TOP_K: usize = 128;
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-pub(super) struct Runtime {
-    pub(super) workset: bool,
-    pub(super) workset_min_len: usize,
-    pub(super) p1_conf_guard: f32,
-    pub(super) postcoda_clean_cd: f64,
-}
-
-impl Runtime {
-    pub(super) fn load(dir: &Path, cfg: &GemmaConfig) -> Result<Self> {
-        let name = "u1a16_gauge_meta.json";
-        if !dir.join(name).try_exists()? {
-            return Ok(Self::default());
-        }
-        let rt: Self = metadata(dir, name)?;
-        ensure!(!rt.workset || cfg.moe.is_none(), "VarLoop workset requires a dense model");
-        ensure!(
-            (0.0..=1.0).contains(&rt.p1_conf_guard) && rt.postcoda_clean_cd.is_finite() && rt.postcoda_clean_cd >= 0.0,
-            "invalid VarLoop guard or post-coda contrast"
-        );
-        Ok(rt)
-    }
-
-    pub(super) fn workset(&self, cfg: &GemmaConfig, core: Range<usize>, n: usize) -> Option<Workset> {
-        if !self.workset || n <= SUFFIX + TOP_K || n < self.workset_min_len {
-            return None;
-        }
-        let last = core.clone().rfind(|&i| !cfg.layers[i].sliding).unwrap_or(core.end - 1);
-        Some(Workset { last, kv: Vec::with_capacity(core.len()), scores: None })
-    }
-}
-
-/// Each core layer starts its second pass with its own first-pass keys and values.
+/// One full K/V pair per core layer. Tokens outside the current selection keep their last updates.
 pub(in crate::gemma) struct Workset {
     last: usize,
-    kv: Vec<Kv>,
+    suffix: usize,
+    top_k: usize,
+    kv: VecDeque<Kv>,
     scores: Option<Tensor>,
+    first_scores: Option<Tensor>,
 }
 
 impl Workset {
-    pub(in crate::gemma) fn record(&mut self, layer: usize, query: &Tensor, kv: &Kv) -> Result<()> {
-        self.kv.push(kv.clone());
-        if layer == self.last {
-            // This prompt has one decision row. Reduce its scores now so no query view
-            // keeps the full projection alive across layers.
-            let (_, n, heads, _) = query.dims4()?;
-            let q = query.narrow(1, n - 1, 1)?;
-            let scores = GemmaBackend::grouped_scores(&q, &kv.k, DType::F32)?.reshape((heads, n))?;
-            self.scores = Some(scores.max(0)?);
+    pub(super) fn new(rt: VarLoopRuntime, cfg: &GemmaConfig, core: Range<usize>, n: usize) -> Option<Self> {
+        if !rt.workset || n <= rt.suffix + rt.top_k || n < rt.workset_min_len {
+            return None;
         }
-        Ok(())
-    }
-
-    pub(super) fn select(self) -> Result<Selection> {
-        let scores = self.scores.context("workset salience missing")?;
-        let sal = scores.to_vec1::<f32>()?;
-        let n = sal.len();
-        ensure!(n > SUFFIX + TOP_K && sal.iter().all(|s| s.is_finite()), "invalid workset salience");
-        let suffix = n - SUFFIX;
-        let mut positions = (0..suffix as u32).collect::<Vec<_>>();
-        let pooled = |i: u32| {
-            let i = i as usize;
-            sal[i.saturating_sub(1)].max(sal[i]).max(sal[i + 1])
-        };
-        // Three-position max-pool before top-k. Equal scores prefer the lower original token index.
-        positions.select_nth_unstable_by(TOP_K, |&i, &j| pooled(j).total_cmp(&pooled(i)).then(i.cmp(&j)));
-        positions.truncate(TOP_K);
-        positions.sort_unstable();
-        positions.extend(suffix as u32..n as u32);
-        Ok(Selection {
-            gather: Tensor::from_slice(&positions, positions.len(), scores.device())?,
-            positions,
-            kv: self.kv.into_iter(),
+        let last = core.clone().rfind(|&i| !cfg.layers[i].sliding).unwrap_or(core.end - 1);
+        Some(Self {
+            last,
+            suffix: rt.suffix,
+            top_k: rt.top_k,
+            kv: VecDeque::with_capacity(core.len()),
+            scores: None,
+            first_scores: None,
         })
     }
+
+    pub(in crate::gemma) fn update(
+        &mut self,
+        layer: usize,
+        query: &Tensor,
+        mut kv: Kv,
+        feedback: Option<&Feedback<'_>>,
+    ) -> Result<Kv> {
+        // Every pass visits the core in order. On the final pass release each full
+        // pair after its attention instead of retaining the whole cache until coda.
+        if let Some((s, _)) = feedback.and_then(|f| f.selection) {
+            let old = self.kv.pop_front().context("workset layer KV missing")?;
+            s.replace(&old.k, &kv.k)?;
+            s.replace(&old.v, &kv.v)?;
+            if !s.reselect {
+                return Ok(old);
+            }
+            kv = old;
+        }
+        self.kv.push_back(kv.clone());
+        if layer == self.last {
+            // The readout is last even in a sparse query. Score it against all keys after the update.
+            let (_, queries, heads, _) = query.dims4()?;
+            let q = query.narrow(1, queries - 1, 1)?;
+            let scores = GemmaBackend::grouped_scores(&q, &kv.k, DType::F32)?.reshape((heads, kv.k.dim(1)?))?;
+            self.scores = Some(scores.max(0)?);
+        }
+        Ok(kv)
+    }
+
+    pub(super) fn select(&mut self, reselect: bool) -> Result<Selection> {
+        let scores = self.scores.take().context("workset salience missing")?;
+        // Pass 2 ranks raw pass-1 salience. For passes 3 and 4, mix independently pooled
+        // and normalized rows, always keeping pass 1 as the reference.
+        let blended = self.first_scores.is_some();
+        let scores = if let Some(first) = &self.first_scores {
+            ((first * 0.45)? + (normalized_salience(&scores)? * 0.55)?)?
+        } else {
+            if reselect {
+                self.first_scores = Some(normalized_salience(&scores)?);
+            }
+            scores
+        };
+        let sal = scores.to_vec1::<f32>()?;
+        let n = sal.len();
+        ensure!(n > self.suffix + self.top_k && sal.iter().all(|s| s.is_finite()), "invalid workset salience");
+        let suffix = n - self.suffix;
+        let mut positions = (0..suffix as u32).collect::<Vec<_>>();
+        let score = |i: u32| {
+            let i = i as usize;
+            if blended {
+                sal[i]
+            } else {
+                sal[i.saturating_sub(1)].max(sal[i]).max(sal[i + 1])
+            }
+        };
+        // Equal scores prefer the lower original token index.
+        positions.select_nth_unstable_by(self.top_k, |&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
+        positions.truncate(self.top_k);
+        positions.sort_unstable();
+        positions.extend(suffix as u32..n as u32);
+        Ok(Selection { gather: Tensor::from_slice(&positions, positions.len(), scores.device())?, positions, reselect })
+    }
+}
+
+// v6v7_ext.score_salience_v2 and zscore_rows. Include the mandatory suffix in the
+// three-position max pool and sample standard deviation of this unpadded FP32 row.
+fn normalized_salience(scores: &Tensor) -> Result<Tensor> {
+    let n = scores.dim(0)?;
+    let padded = scores.pad_with_same(0, 1, 1)?;
+    let pooled = padded.narrow(0, 0, n)?.maximum(scores)?.maximum(&padded.narrow(0, 2, n)?)?;
+    let centered = pooled.broadcast_sub(&pooled.mean(0)?)?;
+    let std = (centered.sqr()?.sum_all()? / (n - 1) as f64)?.sqrt()?.maximum(1e-5f32)?;
+    Ok(centered.broadcast_div(&std)?)
 }
 
 pub(super) struct Selection {
     pub(super) positions: Vec<u32>,
     gather: Tensor,
-    kv: std::vec::IntoIter<Kv>,
+    reselect: bool,
 }
 
 impl Selection {
-    pub(super) fn gather(&self, x: Tensor) -> Result<Tensor> {
+    pub(super) fn gather(&self, x: &Tensor) -> Result<Tensor> {
         Ok(x.index_select(&self.gather, 1)?)
     }
 
-    // Both passes visit core layers in order. Each KV pair has exactly one more use.
-    pub(super) fn next_layer(&mut self) -> Result<(&Self, Kv)> {
-        let kv = self.kv.next().context("workset layer KV missing")?;
-        Ok((self, kv))
-    }
-
-    // Pass two owns the old K/V and core output. Write the unique selected rows in
-    // place so the update needs only WorkSet-sized indices, even for long prompts.
-    pub(super) fn replace(&self, first: &Tensor, changed: &Tensor) -> Result<()> {
+    // Positions are unique. Update only those rows of the full [1, tokens, ...] buffer.
+    // Callers preserve any earlier states needed by LoopCD or the controller before writing.
+    pub(super) fn replace(&self, full: &Tensor, changed: &Tensor) -> Result<()> {
         let mut rows = self.gather.unsqueeze(0)?;
         for dim in 2..changed.rank() {
             rows = rows.unsqueeze(dim)?;
         }
         let indices = rows.broadcast_as(changed.shape())?.contiguous()?;
-        Ok(first.scatter_set(&indices, changed, 1)?)
+        Ok(full.scatter_set(&indices, changed, 1)?)
     }
 }
 

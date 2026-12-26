@@ -1,9 +1,10 @@
-//! Cortex's adaptive two-pass Gemma decoder (varloop.py and varloop_graph_compact.py).
+//! Cortex's recurrent Gemma decoder (varloop.py, varloop_graph.py and varloop_graph_compact.py).
 
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
 use basal_core::architecture::GemmaConfig;
+use basal_core::calibration::{VarLoopController, VarLoopPoint, VarLoopRuntime};
 use candle_core::safetensors::MmapedSafetensors;
 use candle_core::{DType, Device, Tensor, D};
 use serde::Deserialize;
@@ -11,8 +12,11 @@ use serde::Deserialize;
 use super::{linear, norm, GemmaBackend, Kv};
 
 mod compact;
+use compact::Selection;
 pub(super) use compact::Workset;
-use compact::{Runtime, Selection};
+mod controller;
+use controller::Controller;
+pub(super) use controller::Projection;
 
 #[derive(Deserialize)]
 struct Config {
@@ -22,11 +26,9 @@ struct Config {
     n_block3: usize,
     n_coda: usize,
     gate_rank: usize,
-    default_passes: usize,
     max_passes: usize,
     use_pass_embed: bool,
     rms_eps: f64,
-    default_exit_tau: f32,
 }
 
 #[derive(Deserialize)]
@@ -62,10 +64,15 @@ struct Sidecar<'a> {
 
 impl<'a> Sidecar<'a> {
     fn open(dir: &Path, file: &'static str, device: &'a Device, count: usize) -> Result<Self> {
+        let sidecar = Self::map(dir, file, device)?;
+        ensure!(sidecar.tensors.tensors().len() == count, "{file}: expected {count} tensors");
+        Ok(sidecar)
+    }
+
+    fn map(dir: &Path, file: &'static str, device: &'a Device) -> Result<Self> {
         // SAFETY: like the decoder shards these files remain immutable while mapped. The mapping is owned
         // locally during synchronous loading and no borrowed views escape into the model or its forks.
         let tensors = unsafe { MmapedSafetensors::new(dir.join(file)) }.with_context(|| format!("mapping {file}"))?;
-        ensure!(tensors.tensors().len() == count, "{file}: expected {count} tensors");
         Ok(Self { file, tensors, device })
     }
 
@@ -123,27 +130,62 @@ impl Probe {
     }
 }
 
-pub(super) struct Lora {
+struct Lora {
     a: Tensor,
     b: Tensor,
     scale: f64,
 }
 
 impl Lora {
-    pub(super) fn apply(&self, x: &Tensor, base: Tensor) -> Result<Tensor> {
+    fn apply(&self, x: &Tensor, base: Tensor) -> Result<Tensor> {
         let delta = (linear(&linear(x, &self.a)?, &self.b)?.to_dtype(DType::F32)? * self.scale)?.to_dtype(x.dtype())?;
         Ok((base + delta)?)
     }
 }
 
-pub(super) struct Adapters {
-    pub(super) q: Lora,
-    pub(super) k: Lora,
-    pub(super) v: Option<Lora>,
-    pub(super) o: Lora,
-    pub(super) gate: Lora,
-    pub(super) up: Lora,
-    pub(super) down: Lora,
+struct Adapters {
+    q: Lora,
+    k: Lora,
+    v: Option<Lora>,
+    o: Lora,
+    gate: Lora,
+    up: Lora,
+    down: Lora,
+}
+
+/// Projection updates in upstream order. Pass zero never applies a controller,
+/// and only the recurrent core has feedback and trained Pass2LoRA.
+pub(super) struct LayerUpdate<'a> {
+    base: Option<&'a Adapters>,
+    controller: Option<&'a Controller>,
+    layer: usize,
+    pass: usize,
+}
+
+impl<'a> LayerUpdate<'a> {
+    pub(super) fn new(vl: Option<&'a VarLoop>, layer: usize, pass: usize, feedback: Option<&'a Feedback<'_>>) -> Self {
+        let controller = if pass > 0 { vl.and_then(|v| v.controller.as_ref()) } else { None };
+        Self { base: feedback.map(|f| &f.core.adapters), controller, layer, pass }
+    }
+
+    pub(super) fn apply(&self, projection: Projection, x: &Tensor, mut y: Tensor) -> Result<Tensor> {
+        if let Some(base) = self.base {
+            let lora = match projection {
+                Projection::Q => &base.q,
+                Projection::K => &base.k,
+                Projection::V => base.v.as_ref().context("missing V adapter")?,
+                Projection::O => &base.o,
+                Projection::Gate => &base.gate,
+                Projection::Up => &base.up,
+                Projection::Down => &base.down,
+            };
+            y = lora.apply(x, y)?;
+        }
+        match self.controller {
+            Some(ctrl) => ctrl.apply(self.layer, projection, self.pass, x, y),
+            None => Ok(y),
+        }
+    }
 }
 
 struct Channel {
@@ -163,42 +205,91 @@ struct CoreLayer {
 
 pub(super) struct VarLoop {
     config: Config,
-    runtime: Runtime,
-    probe: Probe,
+    runtime: VarLoopRuntime,
+    kind: Option<VarLoopController>,
+    controller: Option<Controller>,
+    passes: usize,
+    exit_tau: Option<f64>,
+    contrast_omega: f64,
+    probe: Option<Probe>,
+    recurrent: Option<RecurrentWeights>,
+}
+
+/// Pass one uses only the decoder. Keep the gates and LoRA off the device in single-pass mode.
+struct RecurrentWeights {
     pass_embed: Tensor,
     readers: Tensor,
     layers: Vec<CoreLayer>,
 }
 
 impl VarLoop {
-    pub(super) fn load(dir: &Path, cfg: &GemmaConfig, dtype: DType, dev: &Device) -> Result<Self> {
+    pub(super) fn load(
+        dir: &Path,
+        cfg: &GemmaConfig,
+        dtype: DType,
+        dev: &Device,
+        point: Option<&VarLoopPoint>,
+    ) -> Result<Self> {
         let config: Config = metadata(dir, "varloop.json")?;
         ensure!(
             cfg.per_layer_input == 0 && cfg.layers.iter().all(|l| !l.shared_kv),
             "Cortex does not support shared KV or per-layer embeddings"
         );
-        for name in ["v6_controller.safetensors", "v7_controller.safetensors"] {
-            ensure!(!dir.join(name).try_exists()?, "unsupported VarLoop controller {name}");
-        }
+        let default;
+        let point = match point {
+            Some(point) => point,
+            None => {
+                default = VarLoopPoint::checkpoint(dir, cfg.moe.is_some())?;
+                &default
+            }
+        };
+        let kind = VarLoopController::detect(dir)?;
+        ensure!(kind == point.controller, "VarLoop controller differs from the manifest");
         let h = cfg.hidden;
         let r = config.gate_rank;
         ensure!(
             config.arch == "gemma4"
-                && config.default_passes == 2
-                && config.max_passes >= 2
                 && config.use_pass_embed
                 && (1..=h).contains(&r)
                 && config.rms_eps.is_finite()
-                && config.rms_eps > 0.0
-                && (0.0..=1.0).contains(&config.default_exit_tau),
-            "varloop.json: expected adaptive two-pass Gemma 4 with pass embeddings and a valid exit threshold"
+                && config.rms_eps > 0.0,
+            "varloop.json: expected Gemma 4 with pass embeddings and valid gate dimensions"
         );
+        let passes = usize::try_from(point.passes).context("VarLoop pass count overflow")?;
+        let (exit_tau, contrast_omega) = (point.exit_tau, point.contrast_omega);
+        ensure!(
+            (1..=4).contains(&passes) && passes <= config.max_passes,
+            "VarLoop passes {passes} outside 1..={}",
+            config.max_passes.min(4)
+        );
+        ensure!(exit_tau.is_none_or(|tau| (0.0..=1.0).contains(&tau)), "VarLoop exit threshold outside [0, 1]");
+        ensure!(contrast_omega.is_finite() && contrast_omega >= 0.0, "invalid VarLoop contrast strength");
         let blocks = [config.n_prelude, config.n_block2, config.n_block3, config.n_coda];
         ensure!(
             blocks[1..].iter().all(|&n| n > 0)
                 && blocks.into_iter().try_fold(0usize, usize::checked_add) == Some(cfg.layers.len()),
             "varloop.json: invalid prelude, core or coda depths"
         );
+        let runtime = point.runtime();
+        ensure!(!runtime.workset || cfg.moe.is_none(), "VarLoop workset requires a dense model");
+        let probe =
+            (passes > 1 && exit_tau.is_some() && !runtime.coda_lens).then(|| Probe::load(dir, h, dev)).transpose()?;
+        let controller = kind
+            .filter(|_| passes > 1)
+            .map(|kind| {
+                let core = config.n_prelude..cfg.layers.len() - config.n_coda;
+                Controller::load(dir, kind, cfg, core, config.rms_eps, dev)
+            })
+            .transpose()?;
+        let recurrent = (passes > 1).then(|| RecurrentWeights::load(dir, &config, cfg, dtype, dev)).transpose()?;
+        Ok(Self { config, runtime, kind, controller, passes, exit_tau, contrast_omega, probe, recurrent })
+    }
+}
+
+impl RecurrentWeights {
+    fn load(dir: &Path, config: &Config, cfg: &GemmaConfig, dtype: DType, dev: &Device) -> Result<Self> {
+        let h = cfg.hidden;
+        let r = config.gate_rank;
         let core = config.n_prelude..cfg.layers.len() - config.n_coda;
         let lora: LoraConfig = metadata(dir, "pass2_lora.json")?;
         let modules = cfg.layers[core.clone()].iter().map(|l| if l.key_equals_value { 6 } else { 7 }).sum::<usize>();
@@ -211,12 +302,10 @@ impl VarLoop {
         );
         let rank = lora.rank as f64;
         let scale = lora.alpha / if lora.rslora { rank.sqrt() } else { rank };
-        let runtime = Runtime::load(dir, cfg)?;
-        let probe = Probe::load(dir, h, dev)?;
         let gates = Sidecar::open(dir, "varloop_gates.safetensors", dev, 16 * core.len() + 1)?;
         let weights = Sidecar::open(dir, "pass2_lora.safetensors", dev, 2 * modules)?;
         // Index zero is unused. Pass one starts directly at the prelude anchor.
-        let pass_embed = gates.load("pass_embed", &[config.max_passes, h], dtype)?.narrow(0, 1, 1)?;
+        let pass_embed = gates.load("pass_embed", &[config.max_passes, h], dtype)?;
         let mut readers = Vec::with_capacity(4 * core.len());
         let mut layers = Vec::with_capacity(core.len());
         for (j, i) in core.enumerate() {
@@ -266,20 +355,36 @@ impl VarLoop {
         }
         let readers = Tensor::stack(&readers, 0)?;
         dev.synchronize()?;
-        Ok(Self { config, runtime, probe, pass_embed, readers, layers })
+        Ok(Self { pass_embed, readers, layers })
     }
+}
 
+impl VarLoop {
     pub(super) fn describe(&self) -> serde_json::Value {
-        serde_json::json!({
-            "passes":self.config.default_passes,
-            "exit_tau": self.config.default_exit_tau,
-            "gate":"pre-coda",
-            "pass2_lora":true,
+        let mut description = serde_json::json!({
+            "passes":self.passes,
+            "exit_tau": self.exit_tau,
+            "gate":self.probe.as_ref().map(|_| "pre-coda"),
+            "pass2_lora":self.passes > 1,
             "workset":self.runtime.workset,
             "workset_min_len":self.runtime.workset_min_len,
             "p1_conf_guard":self.runtime.p1_conf_guard,
             "postcoda_clean_cd":self.runtime.postcoda_clean_cd,
-        })
+        });
+        if let Some(kind) = self.kind {
+            description["controller"] = kind.name().into();
+            if self.runtime.coda_lens {
+                description["gate"] = "coda-lens".into();
+            }
+            if self.runtime.workset {
+                description["workset_suffix"] = self.runtime.suffix.into();
+                description["workset_topk"] = self.runtime.top_k.into();
+            }
+        }
+        if self.contrast_omega > 0.0 {
+            description["contrast_omega"] = self.contrast_omega.into();
+        }
+        description
     }
 
     fn coda(
@@ -294,32 +399,52 @@ impl VarLoop {
         backend.decoder_norm(&last, backend.weights.get().norm.as_ref(), backend.cfg.rms_eps)
     }
 
-    /// The caller supplies one whole, unpadded prompt. Only Compact's workset carries K/V between passes.
+    /// The caller supplies one whole, unpadded prompt. Only the workset carries K/V between passes.
     pub(super) fn forward(
         &self,
         backend: &GemmaBackend,
         x: Tensor,
         codes: &[u32],
-        mut layer: impl FnMut(usize, Tensor, Option<&Feedback<'_>>, Option<&mut Workset>) -> Result<Tensor>,
+        mut layer: impl FnMut(usize, usize, Tensor, Option<&Feedback<'_>>, Option<&mut Workset>) -> Result<Tensor>,
     ) -> Result<Tensor> {
         let start = self.config.n_prelude;
         let mid = start + self.config.n_block2;
         let end = mid + self.config.n_block3;
-        let mut workset = self.runtime.workset(&backend.cfg, start..end, x.dim(1)?);
-        let anchor = (0..start).try_fold(x, |h, i| layer(i, h, None, None))?;
-        let b2 = (start..mid).try_fold(anchor.clone(), |h, i| layer(i, h, None, workset.as_mut()))?;
-        let first = (mid..end).try_fold(b2.clone(), |h, i| layer(i, h, None, workset.as_mut()))?;
-        // As in needs_deep, a NaN probability cannot trigger an early exit.
-        if self.probe.probability(&first)? >= self.config.default_exit_tau {
-            drop((workset, anchor, b2));
-            return self.coda(backend, first, |i, h| layer(i, h, None, None));
-        }
-        let reference = if self.runtime.p1_conf_guard > 0.0 || self.runtime.postcoda_clean_cd > 0.0 {
-            let h = self.coda(backend, first.clone(), |i, h| layer(i, h, None, None))?;
-            if self.runtime.p1_conf_guard > 0.0 {
+        let Some(weights) = &self.recurrent else {
+            let state = (0..end).try_fold(x, |h, i| layer(i, 0, h, None, None))?;
+            return self.coda(backend, state, |i, h| layer(i, 0, h, None, None));
+        };
+        let mut workset = Workset::new(self.runtime, &backend.cfg, start..end, x.dim(1)?);
+        let anchor = (0..start).try_fold(x, |h, i| layer(i, 0, h, None, None))?;
+        let block2 = (start..mid).try_fold(anchor.clone(), |h, i| layer(i, 0, h, None, workset.as_mut()))?;
+        let mut state = (mid..end).try_fold(block2.clone(), |h, i| layer(i, 0, h, None, workset.as_mut()))?;
+        let p_gate = if let (Some(probe), Some(tau)) = (&self.probe, self.exit_tau) {
+            let p = probe.probability(&state)?;
+            // needs_deep compares in FP32. A NaN probability cannot trigger an early exit.
+            if p >= tau as f32 {
+                drop((workset, block2, anchor));
+                return self.coda(backend, state, |i, h| layer(i, 0, h, None, None));
+            }
+            Some(p)
+        } else {
+            None
+        };
+        // A missing CoreGate on a controlled checkpoint uses the actual P1 code confidence.
+        // Compact applies its independent guard before deepening, other graphs after clean CD.
+        let guard = self.runtime.p1_conf_guard as f32;
+        let mut keep_first = false;
+        let p1_coda = if self.runtime.coda_lens || guard > 0.0 || self.runtime.postcoda_clean_cd > 0.0 {
+            let h = self.coda(backend, state.clone(), |i, h| layer(i, 0, h, None, None))?;
+            if self.runtime.coda_lens || guard > 0.0 {
                 let logits = backend.code_logits(&h, codes)?;
                 let confidence: f32 = candle_nn::ops::softmax_last_dim(&logits)?.max_all()?.to_scalar()?;
-                if confidence >= self.runtime.p1_conf_guard {
+                keep_first = guard > 0.0 && confidence >= guard;
+                let early = if self.runtime.coda_lens {
+                    self.exit_tau.is_some_and(|tau| confidence >= tau as f32)
+                } else {
+                    self.runtime.compact && keep_first
+                };
+                if early {
                     return Ok(h);
                 }
             }
@@ -327,78 +452,127 @@ impl VarLoop {
         } else {
             None
         };
-        // A full second pass consumes all three states. Only WorkSet needs the original
-        // core output again, to restore the positions it did not revisit.
-        let (anchor, b2, last, mut restore) = match workset {
-            Some(ws) => {
-                let s = ws.select()?;
-                (s.gather(anchor)?, s.gather(b2)?, s.gather(first.clone())?, Some((s, first)))
-            }
-            None => (anchor, b2, first, None),
-        };
+        let ctrl = self.controller.as_ref();
+        let mut history = Vec::new();
+        if ctrl.is_some_and(Controller::has_skip) {
+            history.push(anchor.clone());
+        }
+        let p1_core = (self.contrast_omega > 0.0).then(|| state.clone());
         let eps = self.config.rms_eps;
-        let v2 = norm(&(&b2 - &anchor)?, None, eps)?.to_dtype(DType::F32)?;
-        let v3 = norm(&(last - b2)?, None, eps)?.to_dtype(DType::F32)?;
         let scale = 1.0 / (anchor.dim(D::Minus1)? as f64).sqrt();
-        let scores = |v| -> Result<Tensor> { Ok((linear(v, &self.readers)? * scale)?) };
-        let logits = Tensor::stack(&[scores(&v2)?, scores(&v3)?], 3)?;
-        let beta = candle_nn::ops::softmax_last_dim(&logits)?.to_dtype(anchor.dtype())?.to_dtype(DType::F32)?;
-        let mut h = anchor.broadcast_add(&self.pass_embed)?;
-        drop((anchor, logits));
-        for (j, core) in self.layers.iter().enumerate() {
-            let feedback = Feedback {
-                core,
-                v2: &v2,
-                v3: &v3,
-                beta: beta.narrow(2, 4 * j, 4)?,
-                eps,
-                selection: restore.as_mut().map(|(s, _)| s.next_layer()).transpose()?,
+        let scores = |v: &Tensor| -> Result<Tensor> { Ok((linear(v, &weights.readers)? * scale)?) };
+        // The last recurrent pass can release the full prelude and block 2 after gathering.
+        // Earlier passes keep both for the next selection, which may revisit different rows.
+        let mut next = Some((1, anchor, block2));
+        while let Some((pass, raw, block2)) = next {
+            let has_next_pass = pass + 1 < self.passes;
+            let selection = workset.as_mut().map(|w| w.select(has_next_pass)).transpose()?;
+            let select = |x: &Tensor| -> Result<Tensor> {
+                match &selection {
+                    Some(s) => s.gather(x),
+                    None => Ok(x.clone()),
+                }
             };
-            h = layer(start + j, h, Some(&feedback), None)?;
-        }
-        drop((v2, v3, beta));
-        if let Some((s, first)) = restore {
-            s.replace(&first, &h)?;
-            h = first;
-        }
-        let deep = self.coda(backend, h, |i, h| layer(i, h, None, None))?;
-        match reference {
-            Some(p1) if self.runtime.postcoda_clean_cd > 0.0 => {
-                compact::clean_cd(&deep, &p1, self.runtime.postcoda_clean_cd)
+            if !history.is_empty() {
+                history.push(state.clone());
             }
-            _ => Ok(deep),
+            // Recreate the previous pass's reference at the current positions. The shifts
+            // always start from the raw prelude and never include the pass embedding.
+            let mut anchor = select(&raw)?;
+            let b2 = select(&block2)?;
+            next = has_next_pass.then_some((pass + 1, raw, block2));
+            let last = select(&state)?;
+            let restore = selection.as_ref().map(|s| (s, state));
+            let reference = match ctrl {
+                Some(c) if pass > 1 => c.mod_anchor(&anchor, pass - 1)?,
+                _ => anchor.clone(),
+            };
+            let v2 = norm(&(&b2 - reference)?, None, eps)?.to_dtype(DType::F32)?;
+            let v3 = norm(&(last - b2)?, None, eps)?.to_dtype(DType::F32)?;
+            let logits = Tensor::stack(&[scores(&v2)?, scores(&v3)?], 3)?;
+            let beta = candle_nn::ops::softmax_last_dim(&logits)?.to_dtype(anchor.dtype())?.to_dtype(DType::F32)?;
+            if let Some(c) = ctrl {
+                anchor = c.mod_anchor(&anchor, pass)?;
+            }
+            let mut h = anchor.broadcast_add(&weights.pass_embed.narrow(0, pass, 1)?)?;
+            drop((anchor, logits));
+            for (j, core) in weights.layers.iter().enumerate() {
+                let feedback = Feedback {
+                    core,
+                    v2: &v2,
+                    v3: &v3,
+                    beta: beta.narrow(2, 4 * j, 4)?,
+                    eps,
+                    selection: selection.as_ref().map(|s| (s, j)),
+                };
+                h = layer(start + j, pass, h, Some(&feedback), workset.as_mut())?;
+                if j + 1 == self.config.n_block2 {
+                    if let Some((_, _, block2)) = &mut next {
+                        match &selection {
+                            Some(s) => s.replace(block2, &h)?,
+                            None => *block2 = h.clone(),
+                        }
+                    }
+                }
+            }
+            drop((v2, v3, beta));
+            state = match restore {
+                Some((s, mut full)) => {
+                    // Tensor clones share storage. Keep the original for the coda skip or LoopCD.
+                    if !history.is_empty() || (pass == 1 && p1_core.is_some()) {
+                        full = full.copy()?;
+                    }
+                    s.replace(&full, &h)?;
+                    full
+                }
+                None => h,
+            };
         }
+        drop(workset);
+        if let Some(first) = p1_core {
+            // LoopCD covers the full prompt, including tokens that left the workset before the last pass.
+            let delta = (&state - first)?;
+            let step = match p_gate {
+                // Candle casts the scalar to the tensor dtype, as for the adaptive weight in apply_loopcd_hidden.
+                Some(p) => (delta * f64::from(self.contrast_omega as f32 * (1.0 - p)))?,
+                None => (delta.to_dtype(DType::F32)? * self.contrast_omega)?.to_dtype(state.dtype())?,
+            };
+            state = (state + step)?;
+        }
+        let last = self.passes - 1;
+        if let Some(c) = ctrl {
+            state = c.format_for_coda(state, history, last)?;
+        }
+        let mut deep = self.coda(backend, state, |i, h| layer(i, last, h, None, None))?;
+        if let Some(first) = p1_coda {
+            if self.runtime.postcoda_clean_cd > 0.0 {
+                deep = compact::clean_cd(&deep, &first, self.runtime.postcoda_clean_cd)?;
+            }
+            if keep_first {
+                return Ok(first);
+            }
+        }
+        Ok(deep)
     }
 }
 
-/// Reader probabilities and normalized block deltas are shared across the four channels of one second-pass layer.
+/// Reader probabilities and normalized block deltas shared across a recurrent layer's four channels.
 pub(super) struct Feedback<'a> {
     core: &'a CoreLayer,
     v2: &'a Tensor,
     v3: &'a Tensor,
     beta: Tensor,
-    selection: Option<(&'a Selection, Kv)>,
+    selection: Option<(&'a Selection, usize)>,
     eps: f64,
 }
 
 impl Feedback<'_> {
     pub(super) fn positions(&self) -> Option<&[u32]> {
-        self.selection.as_ref().map(|(s, _)| s.positions.as_slice())
+        self.selection.map(|(s, _)| s.positions.as_slice())
     }
 
-    pub(super) fn update_kv(&self, kv: Kv) -> Result<Kv> {
-        match &self.selection {
-            Some((s, old)) => {
-                s.replace(&old.k, &kv.k)?;
-                s.replace(&old.v, &kv.v)?;
-                Ok(old.clone())
-            }
-            None => Ok(kv),
-        }
-    }
-
-    pub(super) fn adapters(&self) -> &Adapters {
-        &self.core.adapters
+    pub(super) fn starts_workset(&self) -> bool {
+        matches!(self.selection, Some((_, 0)))
     }
 
     fn mix(&self, x: &Tensor, unit: &Tensor, channel: &Channel, index: usize) -> Result<Tensor> {

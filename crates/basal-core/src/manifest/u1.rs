@@ -1,18 +1,20 @@
 //! One interpretation of U1 projections for the manifest, memory estimates and GPU loader.
 
-use std::fs::File;
-use std::io::{BufReader, ErrorKind};
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
-use serde_json::{json, Value};
 
 use crate::architecture::GemmaConfig;
 
+// Only an omitted setting inherits the controller default. Reject explicit nulls.
+fn setting<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(input: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Metadata {
+pub(crate) struct Metadata {
     name: String,
     spec: Option<String>,
     u1_layers: Vec<usize>,
@@ -22,52 +24,60 @@ struct Metadata {
     rowfp8_layers: Vec<usize>,
     u1_embed: bool,
     embed_scale: Option<f64>,
-    expert_format: Option<String>,
+    pub(crate) expert_format: Option<String>,
     experts_per_layer: Option<usize>,
     top_k_experts: Option<usize>,
-    fp8_experts: bool,
-    skip_pad: bool,
-    fast_kernels: bool,
-    workset: bool,
-    postcoda_clean_cd: f64,
-    p1_conf_guard: f64,
+    pub(crate) fp8_experts: bool,
+    pub(crate) skip_pad: bool,
+    pub(crate) fast_kernels: bool,
+    #[serde(deserialize_with = "setting")]
+    pub(crate) workset: Option<bool>,
+    pub(crate) workset_min_len: usize,
+    #[serde(deserialize_with = "setting")]
+    pub(crate) postcoda_clean_cd: Option<f64>,
+    #[serde(deserialize_with = "setting")]
+    pub(crate) p1_conf_guard: Option<f64>,
 }
 
 /// Validated checkpoint layout. The layer specification is derived from the same indices used
 /// to select weights, including on checkpoints that omit the legacy `spec` field.
 pub struct U1Gauge {
-    meta: Metadata,
+    pub(crate) meta: Metadata,
     spec: String,
 }
 
 impl U1Gauge {
     /// Read the optional gauge. A caller selecting a named Edge or Compact must require its presence.
     pub fn load(dir: &Path, cfg: &GemmaConfig) -> Result<Option<Self>> {
-        let path = dir.join("u1a16_gauge_meta.json");
-        let file = match File::open(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            result => result.with_context(|| format!("opening {}", path.display()))?,
-        };
-        ensure!(file.metadata()?.len() <= 1 << 20, "U1 gauge metadata exceeds 1 MiB");
-        let mut meta: Metadata =
-            serde_json::from_reader(BufReader::new(file)).context("invalid u1a16_gauge_meta.json")?;
+        let Some(gauge) = Self::read(dir, cfg.moe.is_some())? else { return Ok(None) };
         ensure!(cfg.text_only, "U1 requires a Gemma text checkpoint");
+        ensure!(gauge.u1_layers().iter().all(|&i| i < cfg.layers.len()), "U1 layer outside Gemma's layer range");
+        gauge.meta.validate_format(cfg)?;
+        Ok(Some(gauge))
+    }
+
+    /// Also used to resolve default VarLoop settings without loading a manifest.
+    pub(crate) fn read(dir: &Path, moe: bool) -> Result<Option<Self>> {
+        let path = dir.join("u1a16_gauge_meta.json");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let mut meta: Metadata =
+            serde_json::from_value(super::read_varloop_json(&path)?).context("invalid u1a16_gauge_meta.json")?;
         ensure!(!meta.name.is_empty(), "missing U1 checkpoint name");
         ensure!(
-            !meta.u1_layers.is_empty()
-                && meta.u1_layers.windows(2).all(|p| p[0] < p[1])
-                && meta.u1_layers.iter().all(|&i| i < cfg.layers.len()),
-            "expected unique, increasing U1 layers within Gemma's layer range"
+            !meta.u1_layers.is_empty() && meta.u1_layers.windows(2).all(|p| p[0] < p[1]),
+            "expected unique, increasing U1 layers"
         );
         ensure!(meta.rowfp8_layers.is_empty(), "U1 with RowFP8 layers is unsupported");
-        ensure!(!meta.workset || cfg.moe.is_none(), "VarLoop workset requires a dense model");
+        ensure!(meta.workset != Some(true) || !moe, "VarLoop workset requires a dense model");
         ensure!(
-            (0.0..=1.0).contains(&meta.p1_conf_guard) && meta.postcoda_clean_cd >= 0.0,
+            meta.p1_conf_guard.is_none_or(|v| (0.0..=1.0).contains(&v))
+                && meta.postcoda_clean_cd.is_none_or(|v| v.is_finite() && v >= 0.0),
             "invalid VarLoop guard or post-coda contrast"
         );
         // Upstream signs only effective settings. Padding is skipped only in the MoE path.
-        meta.skip_pad &= cfg.moe.is_some();
-        meta.validate_format(cfg)?;
+        meta.skip_pad &= moe;
         // Edge uses the specification in the cache filename. Never take a path component from JSON.
         let spec = if meta.u1_layers == [1, 2, 3, 4, 6, 7, 8, 9, 10, 37, 38, 39, 40, 42, 43, 44, 45] {
             "outer17".to_owned()
@@ -111,30 +121,6 @@ impl U1Gauge {
     /// Expert Compact packs the routed experts in every layer, including the BF16 boundary layers.
     pub fn packed_experts(&self) -> bool {
         self.meta.expert_format.is_some()
-    }
-
-    pub(crate) fn varloop_options(&self) -> Value {
-        let m = &self.meta;
-        let mut options = json!({
-            "workset": m.workset,
-            "postcoda_clean_cd": m.postcoda_clean_cd,
-            "p1_conf_guard": m.p1_conf_guard,
-            "u1_a16_layers": self.spec(),
-            "u1_a16_embed": m.u1_embed,
-            "fp8_experts": m.fp8_experts,
-            "fast_kernels": m.fast_kernels,
-            "skip_pad": m.skip_pad,
-        });
-        if let Some(format) = &m.expert_format {
-            options["expert_format"] = json!(format);
-        }
-        if m.workset {
-            options["workset_v2"] = true.into();
-            options["workset_suffix"] = 192.into();
-            options["workset_topk"] = 128.into();
-            options["workset_coda"] = false.into();
-        }
-        options
     }
 }
 

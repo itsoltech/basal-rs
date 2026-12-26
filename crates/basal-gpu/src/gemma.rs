@@ -27,6 +27,7 @@ mod moe;
 mod offload;
 mod packed;
 mod varloop;
+use varloop::{LayerUpdate, Projection};
 #[cfg(feature = "cuda")]
 mod w8a16;
 
@@ -270,6 +271,10 @@ fn rounded(value: f64, dtype: DType) -> f64 {
 }
 
 impl GemmaBackend {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Gemma placement, precision and the validated Cortex operating point"
+    )]
     pub fn load(
         dir: &std::path::Path,
         cfg: &GemmaConfig,
@@ -278,8 +283,9 @@ impl GemmaBackend {
         device: usize,
         media: bool,
         host_layers: usize,
+        point: Option<&basal_core::calibration::VarLoopPoint>,
     ) -> Result<Self> {
-        Self::load_single(dir, cfg, precision, readout, device, Placement::Standard { media, host_layers })
+        Self::load_single(dir, cfg, precision, readout, device, Placement::Standard { media, host_layers }, point)
     }
 
     /// Single-GPU Omni text inference with checkpoint-backed token, code and PLE rows.
@@ -297,7 +303,7 @@ impl GemmaBackend {
             ensure!((cfg.hidden, cfg.layers.len()) == (2560, 42), "W8A16 requires Gemma Omni mini");
             ensure!(precision == Precision::Bf16, "W8A16 requires BF16 precision");
         }
-        Self::load_single(dir, cfg, precision, readout, device, Placement::Offloaded { w8a16 })
+        Self::load_single(dir, cfg, precision, readout, device, Placement::Offloaded { w8a16 }, None)
     }
 
     fn load_single(
@@ -307,11 +313,23 @@ impl GemmaBackend {
         readout: Readout,
         device: usize,
         placement: Placement,
+        point: Option<&basal_core::calibration::VarLoopPoint>,
     ) -> Result<Self> {
         cfg.validate()?;
         let dev = crate::gpu_device(device)?;
         ensure!(dev.is_cuda() || dev.is_metal(), "Gemma 4 requires CUDA or Metal");
-        Self::load_on(dir, cfg, precision, readout, dev, device, placement, 0..cfg.layers.len(), Lineage::default())
+        Self::load_on(
+            dir,
+            cfg,
+            precision,
+            readout,
+            dev,
+            device,
+            placement,
+            point,
+            0..cfg.layers.len(),
+            Lineage::default(),
+        )
     }
 
     #[expect(clippy::too_many_arguments, reason = "validated per-stage load placement and arithmetic")]
@@ -323,6 +341,7 @@ impl GemmaBackend {
         dev: Device,
         device: usize,
         placement: Placement,
+        point: Option<&basal_core::calibration::VarLoopPoint>,
         range: Range<usize>,
         lineage: Lineage,
     ) -> Result<Self> {
@@ -354,7 +373,7 @@ impl GemmaBackend {
         #[cfg(feature = "cuda")]
         let fp8_layers = fp8::layers(cfg, &dev, two_way.is_some(), precision, host_layers, packed.as_ref())?;
         let varloop = if cfg.text_only {
-            Some(varloop::VarLoop::load(dir, cfg, precision.compute(), &dev)?)
+            Some(varloop::VarLoop::load(dir, cfg, precision.compute(), &dev, point)?)
         } else {
             ensure!(
                 !dir.join("varloop.json").try_exists()? && cfg.moe.is_none() && packed.is_none(),
@@ -707,6 +726,7 @@ impl GemmaBackend {
                 dev,
                 stage.device,
                 Placement::Standard { media: media && range.start == 0, host_layers: 0 },
+                None,
                 range,
                 lineage.clone(),
             )?);
@@ -865,7 +885,8 @@ impl GemmaBackend {
         &self,
         x: &Tensor,
         weight: &packed::Matrix,
-        adapter: Option<&varloop::Lora>,
+        update: &LayerUpdate<'_>,
+        projection: Projection,
         shared: Option<&mut packed::SharedInput>,
     ) -> Result<Tensor> {
         let base = if let Some(output) = weight.quantized_gemm(x, shared)? {
@@ -878,10 +899,7 @@ impl GemmaBackend {
                 self.linear(x, &w)?
             }
         };
-        match adapter {
-            Some(lora) => lora.apply(x, base),
-            None => Ok(base),
-        }
+        update.apply(projection, x, base)
     }
 
     fn gelu(&self, x: &Tensor) -> Result<Tensor> {
@@ -892,16 +910,16 @@ impl GemmaBackend {
         Ok(x.gelu()?)
     }
 
-    fn mlp(&self, input: &Tensor, layer: &Layer, adapters: Option<&varloop::Adapters>, mini: bool) -> Result<Tensor> {
+    fn mlp(&self, input: &Tensor, layer: &Layer, update: &LayerUpdate<'_>, mini: bool) -> Result<Tensor> {
         let (gate, up) = {
             let mut shared = packed::SharedInput::default();
-            let gate = self.project(input, &layer.gate, adapters.map(|a| &a.gate), Some(&mut shared))?;
-            let up = self.project(input, &layer.up, adapters.map(|a| &a.up), Some(&mut shared))?;
+            let gate = self.project(input, &layer.gate, update, Projection::Gate, Some(&mut shared))?;
+            let up = self.project(input, &layer.up, update, Projection::Up, Some(&mut shared))?;
             (gate, up)
         };
         let hidden = self.gelu_mul(&gate, &up, mini)?;
         drop((gate, up));
-        self.project(&hidden, &layer.down, adapters.map(|a| &a.down), None)
+        self.project(&hidden, &layer.down, update, Projection::Down, None)
     }
 
     const LONG_PROMPT: usize = 4096;
@@ -933,6 +951,7 @@ impl GemmaBackend {
         &self,
         x: Tensor,
         i: usize,
+        update: &LayerUpdate<'_>,
         feedback: Option<&varloop::Feedback<'_>>,
         ple: Option<&Tensor>,
         mini: bool,
@@ -955,9 +974,9 @@ impl GemmaBackend {
                 && ((rows <= 256 && rows % 64 > 32) || pad <= rows / 16)
             {
                 let padded = input.pad_with_zeros(1, 0, pad)?;
-                self.mlp(&padded, l, None, mini)?.narrow(1, 0, rows)?
+                self.mlp(&padded, l, update, mini)?.narrow(1, 0, rows)?
             } else {
-                self.mlp(&input, l, feedback.map(|f| f.adapters()), mini)?
+                self.mlp(&input, l, update, mini)?
             };
             drop(input);
             if let Some(moe) = &l.moe {
@@ -1127,7 +1146,7 @@ impl GemmaBackend {
         anyhow::bail!("Gemma GEMM tables require CUDA half precision ({name})")
     }
 
-    // Rotations within a step share offset and dtype. A compact second pass has one shorter set of positions.
+    // Rotations within a step share offset and dtype. Sparse tables are scoped to one workset pass in layers().
     fn rotary<'a>(
         &self,
         n: usize,
@@ -1905,16 +1924,23 @@ impl GemmaBackend {
         // forward. Only an actual continuation chunk needs the cache after step returns.
         let discard_kv = self.discard_unused_kv();
         let mut active: Vec<Option<Kv>> = vec![None; self.cfg.layers.len()];
+        let vl = self.weights.get().varloop.as_ref();
         let mut run = |i: usize,
+                       pass: usize,
                        mut x: Tensor,
                        feedback: Option<&varloop::Feedback<'_>>,
-                       capture: Option<&mut varloop::Workset>|
+                       workset: Option<&mut varloop::Workset>|
          -> Result<Tensor> {
             let c = &self.cfg.layers[self.range.start + i];
             let l = &self.weights.get().layers[i];
             let (batch, n, _) = x.dims3()?;
-            let adapters = feedback.map(|f| f.adapters());
+            let update = LayerUpdate::new(vl, i, pass, feedback);
             let positions = feedback.and_then(|f| f.positions());
+            if feedback.is_some_and(varloop::Feedback::starts_workset) {
+                // Reselection changes positions without changing the sparse length. The full prompt is
+                // strictly longer, so its tables survive for the coda and no old sparse tables accumulate.
+                rotations.retain(|r: &Rotary| r.cos.dims()[1] != n);
+            }
             let reduced = !positions_ro.is_empty();
             let rotary = if reduced {
                 self.rotary(batch, c, 0, Some(&positions_ro), &mut rotations, mini)?
@@ -1937,9 +1963,9 @@ impl GemmaBackend {
             // Feedback mixes Q, K and V independently. On readout only K and V share an input.
             let mut shared = (feedback.is_none() && !c.shared_kv).then(packed::SharedInput::default);
             let query = if readout {
-                self.project(&q.narrow(1, first, 1)?, &l.q, None, None)?
+                self.project(&q.narrow(1, first, 1)?, &l.q, &update, Projection::Q, None)?
             } else {
-                self.project(&q, &l.q, adapters.map(|a| &a.q), shared.as_mut())?
+                self.project(&q, &l.q, &update, Projection::Q, shared.as_mut())?
             }
             .reshape((batch, n - first, c.heads, c.head_dim))?;
             drop(q);
@@ -1957,12 +1983,10 @@ impl GemmaBackend {
                 active[c.kv_source].as_ref().context("Gemma KV producer not run")?.clone()
             } else {
                 let key = self
-                    .project(&k, l.k.as_ref().context("Gemma key weight")?, adapters.map(|a| &a.k), shared.as_mut())?
+                    .project(&k, l.k.as_ref().context("Gemma key weight")?, &update, Projection::K, shared.as_mut())?
                     .reshape((batch, n, c.kv_heads, c.head_dim))?;
                 let value = match &l.v {
-                    Some(w) => self
-                        .project(&v, w, adapters.and_then(|a| a.v.as_ref()), shared.as_mut())?
-                        .reshape(key.shape())?,
+                    Some(w) => self.project(&v, w, &update, Projection::V, shared.as_mut())?.reshape(key.shape())?,
                     None => key.clone(),
                 };
                 #[cfg(feature = "cuda")]
@@ -1988,11 +2012,8 @@ impl GemmaBackend {
                 gates.checkpoint()?;
                 return Ok(x.narrow(1, first, 1)?);
             }
-            if let Some(workset) = capture {
-                workset.record(i, &query, &kv)?;
-            }
-            let kv = match feedback {
-                Some(f) => f.update_kv(kv)?,
+            let kv = match workset {
+                Some(w) => w.update(i, &query, kv, feedback)?,
                 None => kv,
             };
             let last_only = reduced || last_query;
@@ -2057,20 +2078,20 @@ impl GemmaBackend {
             } else {
                 attended
             };
-            let attn = self.project(&attended, &l.o, adapters.map(|a| &a.o), None)?;
+            let attn = self.project(&attended, &l.o, &update, Projection::O, None)?;
             drop(attended);
             x = self.residual(&x, &attn, &l.post_attn_norm, mini)?;
             drop(attn);
-            x = self.finish_layer(x, i, feedback, short_ple.as_ref().or(ple), mini)?;
+            x = self.finish_layer(x, i, &update, feedback, short_ple.as_ref().or(ple), mini)?;
             gates.checkpoint()?;
             Ok(x)
         };
         // Intermediate chunks only populate the cache. Their returned
         // hidden state is discarded by read_prompt before the final readout.
         let layers = if cache_next { last_kv.map(|i| i + 1) } else { None }.unwrap_or(self.range.len());
-        match &self.weights.get().varloop {
+        match vl {
             Some(vl) => vl.forward(self, x, prompt.codes, run),
-            None => (0..layers).try_fold(x, |h, i| run(i, h, None, None)),
+            None => (0..layers).try_fold(x, |h, i| run(i, 0, h, None, None)),
         }
     }
 

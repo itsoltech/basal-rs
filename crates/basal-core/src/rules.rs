@@ -153,6 +153,9 @@ fn check_backend(manifest: &ModelManifest, served: &Value) -> Result<()> {
         ensure!(served[key].is_null() || digest(&served[key], 16), "{key} needs a content digest");
     }
     ensure!(served["dual_reading"].is_null(), "dual reading is not available on this runtime");
+    for (field, expected) in manifest.varloop_signature() {
+        ensure!(dumps_sorted(&served[field]) == dumps_sorted(&expected), "{field} differs from the loaded model");
+    }
     ensure!(
         served["layout"] == manifest.layout.as_str()
             || (served["layout"].is_null() && manifest.layout == crate::prompt::PromptLayout::Canonical),
@@ -171,7 +174,7 @@ fn check_backend(manifest: &ModelManifest, served: &Value) -> Result<()> {
         "prompt_format or orders differ from the loaded model"
     );
     if manifest.fused_u1_default {
-        let point = manifest.varloop.as_ref().context("missing Compact VarLoop operating point")?;
+        let point = manifest.varloop().context("missing Compact VarLoop operating point")?;
         let metal = point.options["basal_rs"]["backend"] == "metal";
         let (device, gemm) = if metal { ("metal", "dense") } else { ("cuda", "fused") };
         ensure!(
@@ -179,8 +182,7 @@ fn check_backend(manifest: &ModelManifest, served: &Value) -> Result<()> {
                 && served["dtype"] == "Bf16"
                 && served["quant"]["u1_gemm"] == gemm
                 && served["quant"]["fp8"].is_null()
-                && served["varloop_options"].is_object()
-                && point.matches(served),
+                && served["varloop_options"].is_object(),
             "Compact decision rules require the loaded VarLoop settings and matching BF16 projections"
         );
     }

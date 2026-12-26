@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use basal_core::calibration::{snapshot_identity, CalibrationSource, ServedIdentity};
+use basal_core::calibration::{snapshot_identity, CalibrationSource, ServedIdentity, VarLoopExit, VarLoopSettings};
 use basal_core::engine::AutoOrderSettings;
 use basal_core::manifest::ModelLoadOptions;
 use basal_core::overflow::{ContextOverflow, OverflowSettings};
@@ -55,6 +55,18 @@ pub(crate) struct ModelOptions {
     #[arg(long)]
     #[serde(default)]
     pub gemma_host_layers: Option<usize>,
+    /// Cortex core passes (1..=4, bounded by the checkpoint's max_passes)
+    #[arg(long)]
+    #[serde(default)]
+    varloop_passes: Option<u64>,
+    /// Cortex pre-coda exit threshold (0..=1 or off, otherwise the checkpoint default)
+    #[arg(long, value_name = "TAU|off")]
+    #[serde(default, deserialize_with = "varloop_exit")]
+    varloop_exit_tau: Option<VarLoopExit>,
+    /// Cortex pre-coda LoopCD strength relative to pass one (finite, nonnegative, default 0)
+    #[arg(long)]
+    #[serde(default)]
+    varloop_contrast_omega: Option<f64>,
     /// Opt in to trained exits: off (head-capable full depth) or a policy from thresholds.json
     #[arg(long)]
     #[serde(default)]
@@ -117,7 +129,31 @@ pub(crate) struct ModelOptions {
     pub truncate_head: Option<f64>,
 }
 
+// YAML model options are flattened. Accept numeric scalars as well as the CLI spelling.
+fn varloop_exit<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<VarLoopExit>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input {
+        Number(f64),
+        Text(String),
+    }
+    Option::<Input>::deserialize(d)?
+        .map(|value| match value {
+            Input::Number(tau) => Ok(VarLoopExit::Threshold(tau)),
+            Input::Text(text) => text.parse().map_err(serde::de::Error::custom),
+        })
+        .transpose()
+}
+
 impl ModelOptions {
+    pub(crate) fn varloop(&self) -> VarLoopSettings {
+        VarLoopSettings {
+            passes: self.varloop_passes,
+            exit_tau: self.varloop_exit_tau,
+            contrast_omega: self.varloop_contrast_omega,
+        }
+    }
+
     pub(crate) fn is_edge(&self) -> bool {
         self.mode.as_deref() == Some("edge")
     }
@@ -189,6 +225,7 @@ impl ModelOptions {
             || self.table_offload.is_some()
             || self.gemma_host_layers.is_some()
             || self.exits_enabled()
+            || self.varloop() != VarLoopSettings::default()
             || self.think.is_some()
             || self.has_think_options()
             || self.layout.is_some()
@@ -220,6 +257,9 @@ impl ModelOptions {
         if cli.gemma_host_layers.is_some() {
             self.gemma_host_layers = cli.gemma_host_layers;
         }
+        self.varloop_passes = cli.varloop_passes.or(self.varloop_passes);
+        self.varloop_exit_tau = cli.varloop_exit_tau.or(self.varloop_exit_tau);
+        self.varloop_contrast_omega = cli.varloop_contrast_omega.or(self.varloop_contrast_omega);
         if cli.early_exit.is_some() {
             self.early_exit.clone_from(&cli.early_exit);
         }
@@ -306,6 +346,10 @@ impl ModelOptions {
         if self.is_edge() || self.wants_tables() {
             ensure!(self.gemma_host_layers.unwrap_or(0) == 0, "Edge and table offload conflict with gemma_host_layers");
             ensure!(
+                self.varloop() == VarLoopSettings::default(),
+                "VarLoop requires Cortex and cannot be used with Edge GGUF or table offload"
+            );
+            ensure!(
                 !self.exits_enabled() && !thinking && !self.has_think_options(),
                 "Edge and table offload do not support trained exits or thinking"
             );
@@ -320,6 +364,7 @@ impl ModelOptions {
         if let Some(layout) = &self.layout {
             PromptLayout::parse(layout)?;
         }
+        self.varloop().validate()?;
         self.auto_orders()?;
         self.overflow()?;
         Ok(())
@@ -533,7 +578,7 @@ impl ModelOptions {
             Some((repo, revision)) => ServedIdentity { model: repo, revision: Some(revision) },
             None => ServedIdentity { model: source, revision: None },
         };
-        let mut manifest = ModelManifest::load_with_options(
+        let mut manifest = ModelManifest::load_with_varloop(
             dir,
             ModelLoadOptions {
                 orders,
@@ -553,6 +598,7 @@ impl ModelOptions {
                 int8_w8a16: self.is_w8a16(),
                 served_identity: Some(identity),
             },
+            self.varloop(),
         )
         .context("loading model prompt and calibration settings")?;
         if self.is_edge() || self.wants_tables() {
