@@ -456,6 +456,14 @@ impl Audio {
         let n = x.dim(2)?;
         #[cfg(feature = "cuda")]
         let valid_tensor = Tensor::from_vec(valid.iter().map(|v| u32::from(*v)).collect::<Vec<_>>(), n, dev)?;
+        #[cfg(not(feature = "cuda"))]
+        let window_mask = {
+            // Fixed windows include eleven past frames and the current frame. The artificial
+            // prefix must stay invisible even if all real frames in the window are invalid.
+            let mut mask = vec![f32::MIN; 11];
+            mask.extend(valid.iter().map(|&v| if v { 0.0 } else { -1e9 }));
+            Tensor::from_vec(mask, n + 11, dev)?.unfold(0, 12, 1)?.unsqueeze(1)?
+        };
         x = linear(&x.permute((0, 2, 3, 1))?.reshape((n, 1024))?, &self.input)?;
         let times = (Tensor::arange(0u32, 512, dev)?.to_dtype(dt)? * -((10000.0f64).ln() / 511.0))?.exp()?;
         let positions: Vec<u32> = (0..=12).rev().collect();
@@ -483,32 +491,20 @@ impl Audio {
                 .to_dtype(dt)?;
             #[cfg(not(feature = "cuda"))]
             let attended = {
-                let mut rows = Vec::with_capacity(n);
-                // Upstream mask uses dist < (context_left - 1): 11 past frames and the current frame.
-                // Relative positions still use the 13-vector blocked shift (index 12 - lag).
-                for i in 0..n {
-                    let first = i.saturating_sub(11);
-                    let len = i - first + 1;
-                    let mut heads = Vec::with_capacity(8);
-                    for head in 0..8 {
-                        let query = q.narrow(0, i, 1)?.narrow(1, head, 1)?.reshape((1, 128))?;
-                        let keys = k.narrow(0, first, len)?.narrow(1, head, 1)?.reshape((len, 128))?;
-                        let values = v.narrow(0, first, len)?.narrow(1, head, 1)?.reshape((len, 128))?;
-                        let indexes: Vec<u32> = (first..=i).map(|j| (12 - (i - j)) as u32).collect();
-                        let rel = relative
-                            .narrow(1, head, 1)?
-                            .squeeze(1)?
-                            .contiguous()?
-                            .index_select(&Tensor::from_vec(indexes, len, dev)?, 0)?;
-                        let scores = query.matmul(&keys.t()?)? + query.matmul(&rel.t()?)?;
-                        let mut scores = ((scores? / 50.0)?.tanh()? * 50.0)?;
-                        let mask: Vec<f32> = valid[first..=i].iter().map(|b| if *b { 0.0 } else { -1e9 }).collect();
-                        scores = scores.broadcast_add(&Tensor::from_vec(mask, (1, len), dev)?)?;
-                        heads.push(candle_nn::ops::softmax_last_dim(&scores)?.matmul(&values)?);
-                    }
-                    rows.push(Tensor::cat(&heads, 1)?.to_dtype(dt)?);
-                }
-                Tensor::cat(&rows, 0)?
+                // Candle's MLX kernels take a single batch stride. Pack [frame, head]
+                // into that axis to avoid per-head uploads and 1..8-column GEMVs.
+                // The batched FP32 reductions can round differently from per-row products.
+                let windows = |x: &Tensor| -> candle_core::Result<Tensor> {
+                    x.pad_with_zeros(0, 11, 0)?.unfold(0, 12, 1)?.transpose(2, 3)?.reshape((n * 8, 12, 128))
+                };
+                let content =
+                    q.reshape((n * 8, 1, 128))?.matmul(&windows(&k)?.transpose(1, 2)?)?.reshape((n, 8, 12))?;
+                // Relative index 12 - lag runs from 1 to 12 in each window.
+                let rel = relative.narrow(0, 1, 12)?.transpose(0, 1)?.contiguous()?;
+                let position = q.transpose(0, 1)?.contiguous()?.matmul(&rel.transpose(1, 2)?)?.transpose(0, 1)?;
+                let scores = (((content + position)? / 50.0)?.tanh()? * 50.0)?.broadcast_add(&window_mask)?;
+                let probs = candle_nn::ops::softmax_last_dim(&scores)?.reshape((n * 8, 1, 12))?;
+                probs.matmul(&windows(&v)?)?.reshape((n, 1024))?.to_dtype(dt)?
             };
             let attn = layer.post.forward(&attended)?;
             x = (x + norm(&attn.clamp(-1e10, 1e10)?, Some(&layer.post_attn), 1e-6)?)?;
@@ -813,7 +809,7 @@ impl Encoders {
                     layer.add_n(2, crate::prod(&[n, 1024, x.d]));
                 }
                 // attention: clamp, norm, q/k/v clips with f32 copies and scalings, relative keys, the attention
-                // output (fused f32 on CUDA; per-row results and their concatenation elsewhere), cast, post clip,
+                // output (fused f32 on CUDA; batched local attention elsewhere), cast, post clip,
                 // clamp, norm, residual
                 layer.add(crate::prod(&[n, 1024, x.d]));
                 norm_work(&mut layer, x, n * 1024);
@@ -823,7 +819,16 @@ impl Encoders {
                 }
                 layer.add(crate::prod(&[n, 1024, 4]));
                 if !x.cuda {
-                    layer.add_n(2, crate::prod(&[n, 1024, x.d]));
+                    // The shared window mask stays live through the output projection.
+                    t.add(crate::prod(&[n + 11, 4]));
+                    // Zero prefixes, padded and packed K/V, transposed Q and relative keys,
+                    // two score products, sum, scale, tanh, rescale, masked scores and softmax.
+                    layer.add_n(2, crate::prod(&[11, 1024, 4]));
+                    layer.add_n(2, crate::prod(&[n + 11, 1024, 4]));
+                    layer.add_n(2, crate::prod(&[n, 12, 1024, 4]));
+                    layer.add(crate::prod(&[n, 1024, 4]));
+                    layer.add(crate::prod(&[12, 1024, 4]));
+                    layer.add_n(8, crate::prod(&[n, 8, 12, 4]));
                 }
                 layer.add(crate::prod(&[n, 1024, x.d]));
                 clip_work(&mut layer, x, n, 1024, 1024);

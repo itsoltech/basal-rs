@@ -28,10 +28,129 @@ Dla Omni 2.0 Nano i Mini dostępne są też tekstowe tryby z upstreamu 3.0.7.
 [Instrukcja Edge](EDGE.md) opisuje wybór między lokalnym GGUF a checkpointem
 safetensors z tabelami na hoście, konfigurację YAML oraz dobór kalibracji.
 
+## Apple Silicon
+
+W [kompilacji z bieżących źródeł](../README.md#budowanie) macOS wybiera Metal
+i urządzenie 0. Poniższe polecenia uruchamiają osobne serwery. Obsługa nowych
+modeli na Macu jest eksperymentalna. Na [M1 Pro z 32 GiB RAM](../reports/metal-m1-pr44-2026-12-21/README.md)
+potwierdziliśmy zgodność decyzji z upstream FP32 dla krótkich tekstów w Nano
+z tabelami na hoście (48/48) i w Pico (56/56). W [osobnym pomiarze](../reports/metal-mini-2026-12-21/README.md)
+Bielik 3.0 Mini FP16 uzyskał 48/48 zgodnych decyzji, a Omni 2.0 Mini BF16
+z tabelami na hoście 46/46. Dla Omni Mini użyliśmy wszystkich tensorów
+tekstowych bez koderów mediów. Zmieniony skrót wyłączył certyfikowane
+progi. Próby nie obejmowały mediów ani Cortex. Nie ustaliliśmy minimalnej
+ilości pamięci potrzebnej do uruchomienia modeli na Macu.
+
+Na Apple Silicon Nano w BF16 i FP16 (`nano-last-token.v2`) przetwarza tylko
+pozycję odpowiedzi w ostatnich 20 warstwach dla pojedynczego tekstu
+dwukierunkowego od 2 do 512 tokenów. Wcześniejsze warstwy korzystają ze
+wspólnych macierzy kluczy i wartości dla ośmiu głów przy wejściu bez
+dopełnienia. Pico w FP32 (`pico-deltanet.v3`) wykonuje rekurencję DeltaNet
+całego fragmentu w jednym wywołaniu GPU. Dla wejść do 512 tokenów łączy
+też konwolucję z SiLU i liczy wspólnie głowy uwagi.
+
+Obie ścieżki wymagają domyślnych ustawień `--kernels fused`
+i `--inference-mode auto` oraz adaptacyjnego planu. Zmieniają kolejność
+obliczeń i sygnaturę planu. Opcja `--kernels candle` wyłącza zmiany opisane
+w [pierwszym](../reports/metal-fast-2026-12-21/README.md)
+i [drugim pomiarze czasu na M1 Pro](../reports/metal-second-2026-12-21/README.md).
+
+Na M1 Pro z `--table-offload on` i `--dtype auto` tekstowy Omni 2.0
+Mini wybiera FP16 przy tych samych ustawieniach, bez kwantyzacji.
+Jawne `--dtype bf16` zachowuje BF16. Wybór FP16 przez `auto` wymaga
+jawnego `on` dla tabel. Pozostałe układy Apple zachowują domyślną
+precyzję BF16. Ostatni pomiar jakości Omni Mini w BF16 dotyczy v9.
+Dla v14 nie powtórzyliśmy tego pomiaru. `--kernels candle` wyłącza też automatyczny wybór FP16
+w tym modelu. Żeby porównać obie ścieżki w tej samej precyzji,
+ustaw ją jawnie.
+
+Profil `mini-last-token.v14` obsługuje BF16 na Apple Silicon i FP16
+na M1 Pro. Dla pojedynczego tekstu bez dopełnienia cztery głowy
+zapytania współdzielą klucze i wartości. Przy odczycie ostatniego
+tokenu ostatnie 18 warstw aktualizuje tylko pozycję odpowiedzi.
+Do 4096 tokenów globalna uwaga jest dwukierunkowa. Dłuższy tekst
+dzielimy na fragmenty z przyczynową uwagą globalną i zachowujemy
+klucze i wartości poprzednich fragmentów. Warstwy z oknem widzą
+do 512 tokenów. W FP16 iloczyny uwagi używają akumulacji FP32,
+a softmax zaokrągla wynik do FP16. Mini Preview pozostaje przy
+ogólnej ścieżce Gemmy.
+
+W Mini FP16 na M1 Pro przy 32–512 wierszach MLP może dopełnić
+wejście zerami do wielokrotności 32. Dopełnienie obejmuje najwyżej
+1/16 liczby wierszy albo, przy maksymalnie 256 wierszach, kończy
+ostatni kafel 64 zajęty w ponad połowie. Po MLP odcinamy dodane wiersze.
+Trzy kafle po 64 wiersze liczymy bez grupowania w pary. Dla niepełnych
+kafli projekcji przy 32–256 wierszach kernel Clamp powtarza przy odczycie
+ostatni wiersz i pomija nadmiarowe wyniki przy zapisie. Gdy potok
+jest niedostępny, silnik używa wcześniejszej ścieżki Steel.
+[Pomiar względem Edge](../reports/metal-mini-short-2026-12-26/README.md)
+dotyczy wersji Clamp przed dodaniem tego powrotu do Steel.
+
+Bielik 3.0 Mini w FP16 na M1 Pro przy adaptacyjnym planie, domyślnych
+kernelach i trybie inferencji, bez kwantyzacji i diagnostycznych zmian
+uwagi, używa `bielik-sdpa.v4`. SDPA w FP16 obsługuje pełne sekwencje
+dwukierunkowe od 2 do 4096 tokenów i pojedyncze dłuższe sekwencje
+przyczynowe bez prefiksu. Pozostałe układy drzewa korzystają z uwagi
+FP32. Odczyt logitów liter w partii używa takiej samej redukcji
+GEMV w FP32 jak pojedyncze pytanie.
+
+[Porównanie z Edge i MLX na M1 Pro](../reports/metal-context-2026-12-21/README.md)
+podaje czasy, różnice względem FP32, granice kontekstu i zużycie pamięci.
+Wersje planów zmieniają ich sygnatury. Pomiary dotyczą tekstu,
+jednego klienta i pełnych wag wydawcy.
+
+W [pomiarze na M1 Pro](../reports/metal-mini-norm-2026-12-21/README.md)
+mediany czasu odpowiedzi Omni Mini w v2 spadły o 15–21% względem v1.
+Użyliśmy tabel na hoście i kopii wag z pominięciem nieużywanych bloków
+tabeli osadzeń warstw. Wynik dotyczy czterech sprawdzonych tekstów.
+Do pracy używaj pełnych wag wydawcy. Dla Bielika oba warianty łączące
+normalizację z dodawaniem dały niestabilne wyniki lub wydłużyły czas,
+więc nie wprowadziliśmy tej fuzji.
+
+Na [pełnych wagach na M1 Pro](../reports/metal-mini-full-2026-12-21/README.md)
+Omni Mini w BF16 z `--table-offload on` skrócił medianę czasu o 14,68–20,05%
+względem v1 na czterech tekstach od 64 do 512 tokenów. W osobnej serii
+przy przejściu z 512 na 513 tokenów mediana v2 wzrosła z 1,08 do 2,56 s.
+Przy 513, 640, 768 i 1024 tokenach `--dtype f16` skróciło czas względem
+BF16 o 12,76–13,54%. Dla tych wejść porównaliśmy decyzje obu precyzji
+bez osobnej referencji FP32. W Bieliku SDPA dało 1,85–2,79% krótsze czasy
+i większe maksymalne odchylenie prawdopodobieństwa po kalibracji
+od FP32 na zestawie bench.
+
+```sh
+basal serve --model 3.0-mini
+basal serve --model omni-2.0-mini --table-offload on
+basal serve --model omni-2.0-nano --table-offload on
+basal serve --model omni-2.0-mini --media
+basal serve --model cortex-1.0-max-compact
+```
+
+| Rodzina | Domyślna precyzja na Metal | Ograniczenia |
+|---|---|---|
+| Bielik 3.0 | FP16 | Wejście tekstowe. |
+| [Pico](PICO.md) | FP32 | Tekst. Można wybrać FP16. |
+| [Omni](OMNI.md) | Dekoder BF16, dla tekstowego Mini 2.0 na M1 Pro z `--table-offload on` domyślnie FP16. Kodery obrazu i audio FP32 | Dla tekstu w Nano i Mini 2.0 opcja `--table-offload on` wczytuje z pliku wybrane wiersze osadzeń. Wyłącz ją przy `--media`. |
+| Cortex 1.0 | BF16 | Tekst. Max Compact i Expert Compact wymagają BF16. |
+
+Dla Gemmy zalecamy macOS 14 lub nowszy z obsługą BF16 w Metal.
+CPU i GPU korzystają ze wspólnej pamięci. Silnik rozwija wagi [U1](U1.md)
+przy ładowaniu. W Expert Compact dotyczy to także wszystkich ekspertów.
+Rozmiar pliku Compact może więc znacznie zaniżać pamięć potrzebną do pracy.
+Do wag dolicz bufory robocze, kontekst i ewentualne kodery mediów.
+
+Max Compact i Expert Compact zapisują w `varloop_options.basal_rs`
+`backend: metal` oraz `u1_gemm: dense`. Przy kalibracji dla CUDA silnik zachowuje
+temperatury i wyłącza progi. Z `--strict-calibration` odrzuca taką konfigurację.
+Reguły decyzyjne muszą odpowiadać rzeczywistemu trybowi wykonania.
+
+Zostaw `quantization: none` i `state_cache_mb: 0`. Metal nie używa profilu
+Omni v5 ani jego `recheck`. W8A16 (`--mode int8`), fuzje U1, FP8, podział warstw
+i repliki wymagają CUDA. [Edge z GGUF](EDGE.md) korzysta z oddzielnej biblioteki.
+
 ## Max Compact i Expert Compact
 
-Oba modele wymagają jednej [karty NVIDIA z CUDA](INSTALL.md#linux-x86_64-nvidia-i-macos-bez-homebrew)
-i BF16. Ich obsługa pojawiła się po wydaniu basal-rs 0.1.18.
+Oba modele wymagają jednego GPU z BF16. Dla [Apple Silicon](#apple-silicon)
+obowiązują opisane wyżej zasady pamięci i kalibracji. Poniższe wyniki dotyczą CUDA.
 Po [kompilacji CUDA](../README.md#budowanie) wybierz jedno z poniższych
 poleceń. Opcjonalne `--device N` wskazuje kartę.
 
@@ -55,12 +174,12 @@ wyniosła 3,96 punktu procentowego. W jednym przypadku tylko Rust przekroczył
 próg 0,90. Przed włączeniem automatyzacji sprawdź progi na własnych danych.
 
 - Użyj `dtype: auto` lub `dtype: bf16` z domyślnymi `quantization: none` i
-  `state_cache_mb: 0`. Silnik automatycznie wybiera `fused` dla spakowanych
+  `state_cache_mb: 0`. Na CUDA silnik automatycznie wybiera `fused` dla spakowanych
   wag [U1](U1.md). Nie włączaj `BASAL_GEMMA_FP8`, `--inference-mode balanced`,
   `--media`, `--replica-devices` ani `--layer-split`.
 - Expert Compact trzyma wszystkich ekspertów na GPU i wymaga `gemma_host_layers: 0`.
   W Max Compact można [przenieść MLP do RAM](U1.md#wagi-mlp-w-ram-i-kalibracja).
-- Użyj `CALIBRATION.json` z tej samej rewizji i domyślnego `--orders 1`.
+- Na CUDA użyj `CALIBRATION.json` z tej samej rewizji i domyślnego `--orders 1`.
   `--strict-calibration` odrzuca niedopasowaną kalibrację. Zasady porównania
   z grafem CUDA BF16 opisuje [eksport referencji](BENCHMARKS.md#cortex-compact).
 
@@ -80,7 +199,7 @@ opisuje wszystkie 20 poleceń, wymagania sprzętowe i dodatkowe pakiety.
 | HTTP i media | Rust udostępnia `/v1/capabilities`, multipart, cache odpowiedzi z TTL i [klasyfikację czatu](CHAT.md). Może też przekazywać czat do osobnego serwera. Zarządzanie procesem vLLM zapewnia `serve-upstream`. |
 | Ponowny odczyt i routing | Rust wykonuje warunkowy drugi odczyt tekstu i obrazów. `basal router` uruchamia w Pythonie kaskady, eskalację, łączenie odpowiedzi i model zapasowy. |
 | Obliczenia i pamięć | Rust udostępnia [VarLoop i podstawowy LoopCD dla Cortex](#sterowanie-varloop), [kontrolery V6 i V7](#kontrolery-v6-i-v7), [FP8 row](FP8.md), [U1 W4A16](U1.md) i [cache stanu Llama](STATE_CACHE.md). Tryby `dual`, `prefix_bidir` i izolacja opcji wymagają zgodnego modelu oraz `serve-upstream`. |
-| Omni 2.0 Nano i Mini | [Edge](EDGE.md) wywołuje bibliotekę upstream przez ABI 1. Backend CUDA basal-rs obsługuje tabele na hoście i W8A16 dla Mini od SM80. |
+| Omni 2.0 Nano i Mini | [Edge](EDGE.md) wywołuje bibliotekę upstream przez ABI 1. CUDA i Metal obsługują tabele na hoście. W8A16 dla Mini wymaga CUDA od SM80. |
 | Nawigacja | [MCP w Rust](MCP.md) obsługuje `navigate` i `read_page` przez HTTP i stdio. Budowanie drzewa i czytanie PDF przez `basal navigate` wymaga Pythona. |
 | Trening i narzędzia | Trening LoRA, adaptery, interpolację, eksport GGUF, `selfcheck`, `agree` i `viz` wykonują oryginalne narzędzia Pythona. Serwer Rust czyta GGUF wyłącznie w trybie Edge. Nie przyjmuje dystrybucji MLX ani ModelOpt FP8. |
 
@@ -142,6 +261,9 @@ wczesnego wyjścia z `varloop.json`. Aby zachować dotychczasowe ustawienia, pom
 wszystkie trzy opcje. Zmiana liczby przebiegów, progu lub siły kontrastu może
 zmienić decyzję modelu.
 
+Na Metal nie zweryfikowaliśmy jeszcze wyników inferencji Cortex ze zmienioną
+liczbą przebiegów, innym progiem wyjścia ani z włączonym LoopCD.
+
 ```sh
 basal serve --model cortex-1.0-max --varloop-passes 1
 basal serve --model cortex-1.0-max --varloop-passes 3 --varloop-exit-tau off --varloop-contrast-omega 0.1
@@ -184,6 +306,7 @@ promptu może się różnić.
 ### Kontrolery V6 i V7
 
 Żaden z dziewięciu przypiętych modeli Cortex 1.0 nie zawiera wag kontrolera.
+Nie sprawdziliśmy działania V6 ani V7 podczas inferencji na Metal.
 Przy ładowaniu lokalnego modelu Cortex Gemma 4 Rust szuka obok `varloop.json`
 najpierw `v7_controller.safetensors`, a następnie `v6_controller.safetensors`.
 Jeśli są oba pliki, używa V7. Nie trzeba zmieniać opcji serwera.

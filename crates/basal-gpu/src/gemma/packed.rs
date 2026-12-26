@@ -202,8 +202,7 @@ impl PackedWeights {
         self.gauge.chunk_long()
     }
 
-    /// U1 reserves every decoder projection in the layer before dense FP8 selection.
-    #[cfg(feature = "cuda")]
+    /// U1 covers every decoder projection in this layer, including host-resident MLPs.
     pub(super) fn is_u1_layer(&self, layer: usize) -> bool {
         self.gauge.u1_layers().contains(&layer)
     }
@@ -337,10 +336,13 @@ impl PackedWeights {
     }
 
     pub(super) fn load(&self, name: &str, shape: &[usize], dtype: DType, dev: &Device) -> Result<Option<Embedding>> {
-        ensure!(!self.chunk_long() || dev.is_cuda(), "packed Compact embedding requires CUDA");
+        ensure!(
+            !self.chunk_long() || dev.is_cuda() || dev.is_metal(),
+            "packed Compact embedding requires CUDA or Metal"
+        );
         let Some(matrix) = self.projection(name, shape, dtype, dev)? else { return Ok(None) };
         #[cfg(feature = "cuda")]
-        if self.chunk_long() {
+        if self.chunk_long() && dev.is_cuda() {
             let Matrix::U1 { shape: (rows, cols), weights, .. } = matrix else {
                 bail!("expected a packed Compact embedding");
             };
@@ -354,17 +356,9 @@ impl PackedWeights {
     }
 
     /// Both expert stacks are packed even in layers whose shared projections stay in BF16.
-    #[cfg(feature = "cuda")]
-    pub(super) fn expert_stack(
-        &self,
-        layer: usize,
-        projection: &str,
-        shape: [usize; 3],
-        device: &Device,
-    ) -> Result<(Tensor, Tensor)> {
+    fn expert_source(&self, layer: usize, projection: &str, shape: [usize; 3]) -> Result<Source<'_>> {
         ensure!(self.packed_experts(), "U1 checkpoint has no packed experts");
         ensure!(matches!(projection, "gate_up_proj" | "down_proj"), "unknown U1 expert projection {projection}");
-        let device = device.as_cuda_device()?;
         let [e, n, k] = shape;
         let len = e.checked_mul(n).and_then(|v| v.checked_mul(k)).context("U1 expert element count overflow")?;
         ensure!(
@@ -374,9 +368,36 @@ impl PackedWeights {
         let name = format!("model.layers.{layer}.experts.{projection}");
         let (q_file, q_start) = self.section(&format!("{name}.qweight"), Dtype::U8, [e, n, k / 2])?;
         let (s_file, s_start) = self.section(&format!("{name}.scales"), Dtype::F16, [e, n, k / 32])?;
-        let source = Source { q_file, q_start, s_file, s_start, len, signed_scales: true };
+        Ok(Source { q_file, q_start, s_file, s_start, len, signed_scales: true })
+    }
+
+    pub(super) fn metal_expert_stack(
+        &self,
+        layer: usize,
+        projection: &str,
+        shape: [usize; 3],
+        device: &Device,
+    ) -> Result<Tensor> {
+        // The last dimension and the decoder tile both contain whole groups of 32.
+        // Decode the contiguous stack in file order, preserving the expert axis.
+        self.expert_source(layer, projection, shape)?
+            .dense(&shape, DType::BF16, device)
+            .with_context(|| format!("loading model.layers.{layer}.experts.{projection}"))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(super) fn expert_stack(
+        &self,
+        layer: usize,
+        projection: &str,
+        shape: [usize; 3],
+        device: &Device,
+    ) -> Result<(Tensor, Tensor)> {
+        let device = device.as_cuda_device()?;
+        let source = self.expert_source(layer, projection, shape)?;
+        let [e, n, k] = shape;
         let (codes, scales) = cuda::Packed::upload(&source, DType::BF16, device)
-            .with_context(|| format!("loading {name}"))?
+            .with_context(|| format!("loading model.layers.{layer}.experts.{projection}"))?
             .into_tensors();
         Ok((codes.reshape((e, n, k / 2))?, scales.reshape((e, n, k / 32))?))
     }

@@ -174,13 +174,16 @@ fn check_backend(manifest: &ModelManifest, served: &Value) -> Result<()> {
         "prompt_format or orders differ from the loaded model"
     );
     if manifest.fused_u1_default {
+        let point = manifest.varloop().context("missing Compact VarLoop operating point")?;
+        let metal = point.options["basal_rs"]["backend"] == "metal";
+        let (device, gemm) = if metal { ("metal", "dense") } else { ("cuda", "fused") };
         ensure!(
-            served["device"] == "cuda"
+            served["device"] == device
                 && served["dtype"] == "Bf16"
-                && served["quant"]["u1_gemm"] == "fused"
+                && served["quant"]["u1_gemm"] == gemm
                 && served["quant"]["fp8"].is_null()
                 && served["varloop_options"].is_object(),
-            "Compact decision rules require the loaded VarLoop settings and fused BF16 on CUDA"
+            "Compact decision rules require the loaded VarLoop settings and matching BF16 projections"
         );
     }
     Ok(())

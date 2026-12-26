@@ -425,6 +425,11 @@ static GEMMA_TWO_WAY: Profile = gemma(
     },
 );
 
+static METAL_BIELIK_MINI: Profile = Profile { id: basal_gpu::plan::METAL_BIELIK_MINI, ..LLAMA_GENERIC };
+
+// Mini Preview has the same dimensions, but is a separate checkpoint.
+static METAL_OMNI_MINI: Profile = Profile { id: basal_gpu::plan::METAL_OMNI_MINI, ..GEMMA_TWO_WAY };
+
 // Separate the Expert Compact online attention plan from the shared two-way profile.
 static EXPERT_COMPACT: Profile =
     Profile { id: "cortex-expert-compact.v1", kernel_set: KernelSet::GemmaExpertCompactV1, ..GEMMA_TWO_WAY };
@@ -543,7 +548,7 @@ pub static CATALOG: [CatalogEntry; 26] = [
         "Remek/basal-3.0-mini",
         "a05d0ba2b6da4ba370a0f95c9a51c2dcb8db3a5d",
         9.52,
-        &LLAMA_GENERIC,
+        if basal_gpu::METAL_BACKEND && cfg!(target_arch = "aarch64") { &METAL_BIELIK_MINI } else { &LLAMA_GENERIC },
     ),
     entry(
         ModelId::Basal30Max,
@@ -575,7 +580,7 @@ pub static CATALOG: [CatalogEntry; 26] = [
         "Remek/basal-omni-2.0-mini",
         "b536a8ad60f8dde12560378b4f36042197387012",
         15.91,
-        &GEMMA_TWO_WAY,
+        if basal_gpu::METAL_BACKEND && cfg!(target_arch = "aarch64") { &METAL_OMNI_MINI } else { &GEMMA_TWO_WAY },
     ),
     entry(
         ModelId::Omni20Max,
@@ -700,7 +705,7 @@ pub(crate) fn by_name(name: &str) -> Option<&'static CatalogEntry> {
     CATALOG.iter().find(|m| m.name() == name)
 }
 
-/// These checkpoints require fused CUDA BF16 projections. Ultra Compact retains its optional fused mode.
+/// These checkpoints require BF16 projections (fused on CUDA, dense on Metal). Ultra Compact retains its optional fused mode.
 pub(crate) fn fused_compact(name: &str) -> Option<ModelId> {
     by_name(name).map(|m| m.id).filter(|id| matches!(id, ModelId::Cortex10MaxCompact | ModelId::Cortex10ExpertCompact))
 }

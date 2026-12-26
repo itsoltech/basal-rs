@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 #[cfg(feature = "cuda")]
 use crate::gemma_ops::{attention_pack, short_omni_shape, Pack};
-use crate::plan::GemmaOps;
+use crate::plan::{GemmaOps, MetalPath};
 use crate::{GateOwners, Lineage, OnStage, Precision, Readout, StageGates};
 
 #[cfg(feature = "cuda")]
@@ -67,6 +67,7 @@ impl Layer {
 
 struct Weights {
     varloop: Option<varloop::VarLoop>,
+    u1_host_mlp_layers: Vec<usize>,
     #[cfg(feature = "cuda")]
     empty_mask_group: Tensor,
     embed: Option<packed::Embedding>,
@@ -122,9 +123,47 @@ impl Kv {
     }
 }
 
+// Keep each four-query group together when changing between token-major
+// and KV-major layout. The single-token transpose is only a view.
+fn mini_heads(x: &Tensor, dt: DType) -> candle_core::Result<Tensor> {
+    #[cfg(target_os = "macos")]
+    if dt == DType::F16 && x.dtype() == dt && x.is_contiguous() && x.layout().start_offset().is_multiple_of(8) {
+        let (a, b, width) = x.dims3()?;
+        if a > 1 && b > 1 && matches!(width, 256 | 512 | 1024 | 2048) {
+            return x.apply_op1_no_bwd(&crate::fused::MiniHeads);
+        }
+    }
+    x.transpose(0, 1)?.to_dtype(dt)?.contiguous()
+}
+
+// Head-major K/V for the final Mini query. Each of the two kinds of
+// attention keeps only its latest producer for the rest of this prompt.
+struct ReadoutKv {
+    source: usize,
+    key: Tensor,
+    value: Tensor,
+}
+
+impl ReadoutKv {
+    fn attend(slot: &mut Option<Self>, q: &Tensor, kv: &Kv, c: &GemmaLayerConfig, window: usize) -> Result<Tensor> {
+        if slot.as_ref().is_none_or(|r| r.source != c.kv_source) {
+            // The unpadded query is the last token. Its entire visible range
+            // is a suffix of the source, even on a continuation chunk.
+            let keys = kv.k.dim(1)?;
+            let len = if c.sliding { keys.min(window) } else { keys };
+            let prepare = |x: &Tensor| mini_heads(&x.narrow(1, keys - len, len)?.squeeze(0)?, x.dtype());
+            *slot = Some(Self { source: c.kv_source, key: prepare(&kv.k)?, value: prepare(&kv.v)? });
+        }
+        let r = slot.as_ref().context("missing Mini readout KV")?;
+        let scores = q.reshape((2, 4, c.head_dim))?.matmul(&r.key.transpose(1, 2)?)?;
+        let probs = scores.apply_op1_no_bwd(&crate::fused::MiniSoftmax(None))?;
+        Ok(probs.matmul(&r.value)?.reshape((1, 1, 8 * c.head_dim))?)
+    }
+}
+
 pub struct GemmaBackend {
     pub(crate) dev: Device,
-    /// The CUDA ordinal `dev` was opened with ([`crate::gpu_device`]).
+    /// The GPU ordinal `dev` was opened with ([`crate::gpu_device`]).
     pub(crate) device: usize,
     cfg: GemmaConfig,
     two_way: Option<TwoWay>,
@@ -140,6 +179,7 @@ pub struct GemmaBackend {
     precision: Precision,
     attention_dtype: DType,
     ops: GemmaOps,
+    metal_readout: Option<MetalPath>,
     readout: Readout,
     gate: Option<(Arc<Gate>, WorkClass)>,
     /// Stop token of background work (the controller's; following stages are driven by it).
@@ -276,9 +316,8 @@ impl GemmaBackend {
         point: Option<&basal_core::calibration::VarLoopPoint>,
     ) -> Result<Self> {
         cfg.validate()?;
-        ensure!(cfg!(feature = "cuda"), "Gemma 4 currently requires the CUDA backend");
         let dev = crate::gpu_device(device)?;
-        ensure!(dev.is_cuda(), "Gemma 4 currently requires the CUDA backend");
+        ensure!(dev.is_cuda() || dev.is_metal(), "Gemma 4 requires CUDA or Metal");
         Self::load_on(
             dir,
             cfg,
@@ -313,6 +352,7 @@ impl GemmaBackend {
         };
         let table_offload = matches!(placement, Placement::Offloaded { .. });
         let w8a16 = matches!(placement, Placement::Offloaded { w8a16: true });
+        ensure!(!w8a16 || dev.is_cuda(), "W8A16 requires CUDA");
         #[cfg(feature = "cuda")]
         if w8a16 {
             use candle_core::cuda_backend::WrapErr;
@@ -328,11 +368,8 @@ impl GemmaBackend {
         let packed = packed::PackedWeights::open(dir, cfg)?;
         let chunk_long = packed.as_ref().is_some_and(packed::PackedWeights::chunk_long);
         let experts = packed.as_ref().filter(|weights| weights.packed_experts());
-        ensure!(
-            !chunk_long || (dev.is_cuda() && precision.compute() == DType::BF16),
-            "Max Compact and Expert Compact require CUDA BF16"
-        );
-        ensure!(experts.is_none() || host_layers == 0, "Expert Compact requires all experts on CUDA");
+        ensure!(!chunk_long || precision == Precision::Bf16, "Max Compact and Expert Compact require BF16");
+        ensure!(experts.is_none() || host_layers == 0, "Expert Compact requires all experts on the GPU");
         #[cfg(feature = "cuda")]
         let fp8_layers = fp8::layers(cfg, &dev, two_way.is_some(), precision, host_layers, packed.as_ref())?;
         let varloop = if cfg.text_only {
@@ -508,13 +545,19 @@ impl GemmaBackend {
         );
         let packed_ple = cfg.layers.len().checked_mul(cfg.per_layer_input).context("PLE dimension overflow")?;
         let encoders = if media {
-            // FP16 is a decoder precision; media towers retain their original BF16 weights and bounds.
-            Some(crate::gemma_encoders::Encoders::load(cfg, &|name, shape| load_as(name, shape, DType::BF16))?)
+            // Convert on the host for Metal, including clip bounds and image positions.
+            let dtype = if dev.is_metal() { DType::F32 } else { DType::BF16 };
+            Some(crate::gemma_encoders::Encoders::load(cfg, &|name, shape| load_as(name, shape, dtype))?)
         } else {
             None
         };
+        // Metal expands U1 into dense matrices, so the loaded projection no longer identifies U1.
+        let u1_host_mlp_layers = (0..host_layers)
+            .filter(|&i| cfg.moe.is_none() && packed.as_ref().is_some_and(|p| p.is_u1_layer(i)))
+            .collect();
         let weights = Weights {
             varloop,
+            u1_host_mlp_layers,
             w8a16,
             #[cfg(feature = "cuda")]
             lt: match (&dev, precision.compute()) {
@@ -593,6 +636,7 @@ impl GemmaBackend {
             precision,
             attention_dtype: DType::F32,
             ops: GemmaOps::Reference,
+            metal_readout: None,
             readout,
             gate: None,
             stop: None,
@@ -743,6 +787,7 @@ impl GemmaBackend {
             return Err(crate::InferenceConfigError::PlanMismatch("stage count"));
         }
         self.apply_stage_policy(&stages[0]);
+        self.metal_readout = plan.metal_path;
         for (stage, policy) in self.following.iter_mut().zip(&stages[1..]) {
             stage.apply_stage_policy(policy);
         }
@@ -763,6 +808,41 @@ impl GemmaBackend {
 
     fn expert_fused(&self) -> bool {
         self.packed_experts && self.optimized()
+    }
+
+    fn block_norm(&self, x: &Tensor, weight: Option<&Tensor>, mini: bool) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if mini
+            && matches!(x.dtype(), DType::BF16 | DType::F16)
+            && x.is_contiguous()
+            && matches!(x.dim(D::Minus1)?, 256 | 512 | 2560)
+        {
+            let unit = if weight.is_none() {
+                Some(self.weights.get().unit_norm.narrow(0, 0, x.dim(D::Minus1)?)?)
+            } else {
+                None
+            };
+            if let Some(w) = weight.or(unit.as_ref()).filter(|w| w.dtype() == x.dtype() && w.is_contiguous()) {
+                return Ok(x.apply_op2_no_bwd(w, &crate::fused::MiniOp::Norm(self.cfg.rms_eps as f32))?);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = mini;
+        self.decoder_norm(x, weight, self.cfg.rms_eps)
+    }
+
+    fn residual(&self, x: &Tensor, y: &Tensor, w: &Tensor, mini: bool) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if mini
+            && self.cfg.hidden == 2560
+            && [x, y, w]
+                .iter()
+                .all(|t| t.dtype() == DType::F16 && t.is_contiguous() && t.layout().start_offset().is_multiple_of(4))
+        {
+            let op = crate::fused::MiniNormAdd::Residual { eps: self.cfg.rms_eps as f32 };
+            return Ok(y.apply_op3_no_bwd(x, w, &op)?);
+        }
+        Ok((x + self.block_norm(y, Some(w), mini)?)?)
     }
 
     fn decoder_norm(&self, x: &Tensor, weight: Option<&Tensor>, eps: f64) -> Result<Tensor> {
@@ -830,14 +910,14 @@ impl GemmaBackend {
         Ok(x.gelu()?)
     }
 
-    fn mlp(&self, input: &Tensor, layer: &Layer, update: &LayerUpdate<'_>) -> Result<Tensor> {
+    fn mlp(&self, input: &Tensor, layer: &Layer, update: &LayerUpdate<'_>, mini: bool) -> Result<Tensor> {
         let (gate, up) = {
             let mut shared = packed::SharedInput::default();
             let gate = self.project(input, &layer.gate, update, Projection::Gate, Some(&mut shared))?;
             let up = self.project(input, &layer.up, update, Projection::Up, Some(&mut shared))?;
             (gate, up)
         };
-        let hidden = self.gelu_mul(&gate, &up)?;
+        let hidden = self.gelu_mul(&gate, &up, mini)?;
         drop((gate, up));
         self.project(&hidden, &layer.down, update, Projection::Down, None)
     }
@@ -874,13 +954,30 @@ impl GemmaBackend {
         update: &LayerUpdate<'_>,
         feedback: Option<&varloop::Feedback<'_>>,
         ple: Option<&Tensor>,
+        mini: bool,
     ) -> Result<Tensor> {
         let l = &self.weights.get().layers[i];
         let run = |residual: &Tensor| -> Result<Tensor> {
             let mixed = feedback.map(|f| f.feedforward(residual)).transpose()?;
             let ff = mixed.as_ref().unwrap_or(residual);
-            let input = self.decoder_norm(ff, Some(&l.pre_mlp_norm), self.cfg.rms_eps)?;
-            let mut mlp = self.mlp(&input, l, update)?;
+            let input = self.block_norm(ff, Some(&l.pre_mlp_norm), mini)?;
+            // The MLP acts independently on each token. A partial 64-row
+            // tile already computes the missing rows in all three GEMMs.
+            // The M1 Pro sweep covered up to 256 rows. Otherwise keep the 1/16 padding limit.
+            let rows = input.dim(1)?;
+            let pad = rows.next_multiple_of(32) - rows;
+            let mut mlp = if mini
+                && feedback.is_none()
+                && input.dtype() == DType::F16
+                && (32..=512).contains(&rows)
+                && pad != 0
+                && ((rows <= 256 && rows % 64 > 32) || pad <= rows / 16)
+            {
+                let padded = input.pad_with_zeros(1, 0, pad)?;
+                self.mlp(&padded, l, update, mini)?.narrow(1, 0, rows)?
+            } else {
+                self.mlp(&input, l, update, mini)?
+            };
             drop(input);
             if let Some(moe) = &l.moe {
                 mlp = moe.forward(ff, &mlp, self.cfg.rms_eps, |x, w| {
@@ -892,14 +989,19 @@ impl GemmaBackend {
                 })?;
             }
             drop(mixed);
-            let mut x = (residual + self.decoder_norm(&mlp, Some(&l.post_mlp_norm), self.cfg.rms_eps)?)?;
+            let mut x = self.residual(residual, &mlp, &l.post_mlp_norm, mini)?;
             drop(mlp);
             if let (Some(ple), Some(gate), Some(proj), Some(w)) = (ple, &l.ple_gate, &l.ple_projection, &l.ple_norm) {
                 let gate = self.linear(&x, gate)?;
                 let up = ple.narrow(2, i, 1)?.squeeze(2)?;
-                let signal =
-                    if self.two_way.is_some() { self.gelu_mul(&gate, &up)? } else { (self.gelu(&gate)? * up)? };
-                x = (x + self.decoder_norm(&self.linear(&signal, proj)?, Some(w), self.cfg.rms_eps)?)?;
+                let signal = if mini && gate.dtype() == DType::F16 {
+                    self.gelu_mul(&gate, &up.contiguous()?, true)?
+                } else if self.two_way.is_some() {
+                    self.gelu_mul(&gate, &up, false)?
+                } else {
+                    (self.gelu(&gate)? * up)?
+                };
+                x = self.residual(&x, &self.linear(&signal, proj)?, w, mini)?;
             }
             self.layer_scale(&x, &l.scalar)
         };
@@ -909,7 +1011,18 @@ impl GemmaBackend {
         self.compact_blocks(x, 2048, |part, _| run(part))
     }
 
-    fn gelu_mul(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+    fn gelu_mul(&self, gate: &Tensor, up: &Tensor, mini: bool) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if mini
+            && matches!(gate.dtype(), DType::BF16 | DType::F16)
+            && up.dtype() == gate.dtype()
+            && gate.is_contiguous()
+            && up.is_contiguous()
+        {
+            return Ok(gate.apply_op2_no_bwd(up, &crate::fused::MiniOp::GeluMul)?);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = mini;
         #[cfg(feature = "cuda")]
         if self.optimized() {
             return Ok(crate::gemma_ops::gelu_mul(gate, up, self.two_way.is_some())?);
@@ -929,6 +1042,22 @@ impl GemmaBackend {
                 let w = w.to_dtype(x.dtype())?;
                 return Ok(crate::cublaslt::matmul_nt(lt, &x.contiguous()?.reshape((batch * n, k))?, &w)?
                     .reshape((batch, n, out))?);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if self.metal_readout == Some(MetalPath::MiniReadout)
+            && batch == 1
+            && x.dtype() == DType::F16
+            && w.dtype() == DType::F16
+            && x.is_contiguous()
+            && w.is_contiguous()
+        {
+            let (_, rows, k) = x.dims3()?;
+            let n = w.dim(0)?;
+            // Keep Candle's GEMV for the single readout. A 32-row tile
+            // avoids half-empty 64-row groups on a short final tile.
+            if (32..=Self::OMNI_LONG_LIMIT).contains(&rows) && k >= 512 && n >= 512 {
+                return Ok(crate::gemm::mini_projection(&x.reshape((rows, k))?, w)?.reshape((1, rows, n))?);
             }
         }
         if self.optimized() && self.two_way.is_some() {
@@ -1025,6 +1154,7 @@ impl GemmaBackend {
         offset: usize,
         positions: Option<&[u32]>,
         cache: &'a mut Vec<Rotary>,
+        mini: bool,
     ) -> Result<&'a Rotary> {
         let d = cfg.head_dim;
         let half = d / 2;
@@ -1041,12 +1171,16 @@ impl GemmaBackend {
                 let inv: Vec<f32> = (0..half)
                     .map(|j| if j < rotary { 1.0 / theta.powf((2 * j) as f32 / d as f32) } else { 0.0 })
                     .collect();
-                let mut cos = Vec::with_capacity(n * d);
-                let mut sin = Vec::with_capacity(n * d);
+                // Metal rope_thd reads one angle per pair. Broadcast RoPE
+                // on the other paths needs both copies in the head dimension.
+                let copies = if mini { 1 } else { 2 };
+                let width = copies * half;
+                let mut cos = Vec::with_capacity(n * width);
+                let mut sin = Vec::with_capacity(n * width);
                 for i in 0..n {
                     let pos = positions.map_or(offset + i, |p| p[i] as usize);
                     let angles: Vec<f32> = inv.iter().map(|f| *f * pos as f32).collect();
-                    for _ in 0..2 {
+                    for _ in 0..copies {
                         cos.extend(angles.iter().map(|a| a.cos()));
                         sin.extend(angles.iter().map(|a| a.sin()));
                     }
@@ -1056,8 +1190,8 @@ impl GemmaBackend {
                     head_dim: d,
                     theta: cfg.rope_theta,
                     fraction: cfg.rotary_fraction,
-                    cos: Tensor::from_vec(cos, (1, n, 1, d), &self.dev)?.to_dtype(self.precision.compute())?,
-                    sin: Tensor::from_vec(sin, (1, n, 1, d), &self.dev)?.to_dtype(self.precision.compute())?,
+                    cos: Tensor::from_vec(cos, (1, n, 1, width), &self.dev)?.to_dtype(self.precision.compute())?,
+                    sin: Tensor::from_vec(sin, (1, n, 1, width), &self.dev)?.to_dtype(self.precision.compute())?,
                 });
                 index
             }
@@ -1065,11 +1199,18 @@ impl GemmaBackend {
         Ok(&cache[index])
     }
 
-    fn rotate(&self, raw: &Tensor, weight: Option<&Tensor>, r: &Rotary, start: usize) -> Result<Tensor> {
-        let x = self.decoder_norm(raw, weight, self.cfg.rms_eps)?;
+    fn rotate(&self, raw: &Tensor, weight: Option<&Tensor>, r: &Rotary, start: usize, mini: bool) -> Result<Tensor> {
+        let x = self.block_norm(raw, weight, mini)?;
         let n = x.dim(1)?;
         let cos = r.cos.narrow(1, start, n)?;
         let sin = r.sin.narrow(1, start, n)?;
+        if mini {
+            return Ok(candle_nn::rotary_emb::rope_thd(
+                &x,
+                &cos.reshape((n, r.head_dim / 2))?,
+                &sin.reshape((n, r.head_dim / 2))?,
+            )?);
+        }
         #[cfg(feature = "cuda")]
         if self.optimized() && matches!(x.dtype(), DType::F16 | DType::BF16) {
             return Ok(crate::gemma_ops::rope(&x, &cos, &sin)?);
@@ -1176,6 +1317,61 @@ impl GemmaBackend {
         let query = q.reshape((kv_heads, heads / kv_heads, d))?.to_dtype(dtype)?;
         let key = k.squeeze(0)?.transpose(0, 1)?.to_dtype(dtype)?.contiguous()?;
         Ok(query.matmul(&key.transpose(1, 2)?)?)
+    }
+
+    // One K/V head serves every query head. Keep Q and the output in token-major
+    // order and multiply by the original K/V matrices, without expanding either.
+    fn nano_attention(q: &Tensor, kv: &Kv, sliding: bool, causal: &Tensor) -> Result<Tensor> {
+        let (_, n, heads, dim) = q.dims4()?;
+        let query = q.reshape((n * heads, dim))?.to_dtype(DType::F32)?;
+        let key = kv.k.reshape((n, dim))?.to_dtype(DType::F32)?;
+        let scores = query.matmul(&key.t()?)?;
+        let scores = if sliding {
+            scores.reshape((n, heads, n))?.broadcast_add(causal)?.reshape((n * heads, n))?
+        } else {
+            scores
+        };
+        let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+        let value = kv.v.reshape((n, dim))?.to_dtype(DType::F32)?;
+        Ok(probs.matmul(&value)?.to_dtype(q.dtype())?.reshape((1, n, heads * dim))?)
+    }
+
+    // Each KV head serves four consecutive query heads. A tile ends
+    // at its last visible key, so the kernel can infer each row's position.
+    // Unmasked global layers attend to the whole two-way prompt.
+    fn mini_attention(q: &Tensor, kv: &Kv, offset: usize, window: Option<usize>) -> Result<Tensor> {
+        let (_, n, _, dim) = q.dims4()?;
+        let past = window.map_or(0, |w| offset.min(w - 1));
+        ensure!(kv.k.dim(1)? == past + n && kv.k.dims() == kv.v.dims(), "Mini attention cache length");
+        // FP16 inputs use the half GEMM with float accumulators. The
+        // softmax reduction stays in float; only its output rounds to half.
+        let dt = if q.dtype() == DType::F16 { DType::F16 } else { DType::F32 };
+        let key = mini_heads(&kv.k.squeeze(0)?, dt)?;
+        let value = mini_heads(&kv.v.squeeze(0)?, dt)?;
+        let mut tiles = Vec::new();
+        // Smaller sliding tiles avoid multiplying up to 511 masked keys
+        // per row. Bound each global score tile by 128 MiB at eight heads
+        // even in FP32, shrinking from 512 to 32 queries as the cache grows.
+        let tile = if window == Some(512) { 128 } else { QUERY_TILE.min((128 << 20) / ((past + n) * 8 * 4)).max(1) };
+        for start in (0..n).step_by(tile) {
+            let len = tile.min(n - start);
+            let groups = q.narrow(1, start, len)?.reshape((len, 2, 4 * dim))?;
+            let query = mini_heads(&groups, dt)?.reshape((2, len * 4, dim))?;
+            let (first, end) = window.map_or((0, n), |w| ((past + start + 1).saturating_sub(w), past + start + len));
+            // Metal GEMM takes the stride between KV heads from the view.
+            let k = key.narrow(1, first, end - first)?;
+            let scores = query.matmul(&k.transpose(1, 2)?)?;
+            let probs = if window.is_none() && dt == DType::F32 {
+                candle_nn::ops::softmax_last_dim(&scores)?
+            } else {
+                scores.apply_op1_no_bwd(&crate::fused::MiniSoftmax(window))?
+            };
+            let v = value.narrow(1, first, end - first)?;
+            let out = probs.matmul(&v)?;
+            let merged = mini_heads(&out.reshape((2, len, 4 * dim))?, q.dtype())?;
+            tiles.push(merged.reshape((1, len, 8 * dim))?);
+        }
+        Ok(Tensor::cat(&tiles, 1)?)
     }
 
     fn grouped_readout(
@@ -1412,7 +1608,8 @@ impl GemmaBackend {
             let window = if c.sliding { self.cfg.sliding_window } else { 0 };
             return Ok(crate::gemma_ops::expert_attention(q, &kv.k, &kv.v, window, mask.two_way)?);
         }
-        let group_readout = self.packed_experts
+        let group_readout = (self.metal_readout.is_some() && mask.last_only)
+            || self.packed_experts
             || (self.chunk_long && k_len > Self::LONG_PROMPT)
             || (self.ops.is_omni() && !mask.two_way);
         if group_readout && batch == 1 && n == 1 && c.heads > c.kv_heads {
@@ -1454,6 +1651,37 @@ impl GemmaBackend {
             .reshape((batch, n, c.heads * c.head_dim))?)
     }
 
+    fn layer_inputs(&self, context: Tensor, identity: Tensor, w: &Tensor, factor: f64, mini: bool) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if mini && self.cfg.per_layer_input == 256 && w.dtype() == DType::F16 {
+            let op = crate::fused::MiniNormAdd::Ple { factor: factor as f32, eps: self.cfg.rms_eps as f32 };
+            return Ok(context.apply_op3_no_bwd(&identity, w, &op)?);
+        }
+        // Omni 2 uses Python scalars, with only the result rounded to the model dtype.
+        let dt = context.dtype();
+        let scaled = |x: Tensor, factor: f64| -> Result<Tensor> {
+            if self.two_way.is_some() {
+                return Ok((x.to_dtype(DType::F32)? * factor)?.to_dtype(dt)?);
+            }
+            Ok((x * factor)?)
+        };
+        let identity = (identity * rounded((self.cfg.per_layer_input as f64).sqrt(), dt))?;
+        let context = scaled(context, factor)?;
+        let sum = (self.block_norm(&context, Some(w), mini)? + identity)?;
+        scaled(sum, std::f64::consts::FRAC_1_SQRT_2)
+    }
+
+    fn mini_prompt(&self, prompt: Prompt<'_>, batch: usize, tokens: usize, readouts: &[usize]) -> bool {
+        self.metal_readout == Some(MetalPath::MiniReadout)
+            && tokens <= Self::OMNI_LONG_LIMIT
+            && !self.chunk_long
+            && self.weights.get().varloop.is_none()
+            && batch == 1
+            && prompt.media.is_none()
+            && prompt.padding.is_none()
+            && readouts == [tokens - 1]
+    }
+
     #[expect(clippy::too_many_arguments, reason = "validated prompt dimensions, continuation and stage execution")]
     fn step(
         &self,
@@ -1487,7 +1715,7 @@ impl GemmaBackend {
             if let Some(moe) = &self.cfg.moe {
                 width = width.max(2 * moe.intermediate);
             }
-            ensure!(n <= i32::MAX as usize / width, "Gemma whole prompt exceeds CUDA indexing range");
+            ensure!(n <= i32::MAX as usize / width, "Gemma whole prompt exceeds device indexing range");
         }
         let (mut x, ple) = {
             let dt = self.precision.compute();
@@ -1541,20 +1769,12 @@ impl GemmaBackend {
                 if matches!(ple_ids, Cow::Owned(_)) {
                     indices = packed::Indices::new(&ple_ids);
                 }
-                let identity = (embed.rows(&mut indices, &self.dev)?.to_dtype(dt)?
-                    * rounded((self.cfg.per_layer_input as f64).sqrt(), dt))?
-                .reshape((batch, n, self.cfg.layers.len(), self.cfg.per_layer_input))?;
-                // Omni 2 uses Python scalars, with only the result rounded to the model dtype.
-                let scaled = |x: Tensor, factor: f64| -> Result<Tensor> {
-                    if self.two_way.is_some() {
-                        return Ok((x.to_dtype(DType::F32)? * factor)?.to_dtype(dt)?);
-                    }
-                    Ok((x * factor)?)
-                };
-                let context = scaled(self.linear(&x, proj)?, (self.cfg.hidden as f64).sqrt().recip())?
-                    .reshape(identity.shape())?;
-                let sum = (self.decoder_norm(&context, Some(w), self.cfg.rms_eps)? + identity)?;
-                Some(scaled(sum, std::f64::consts::FRAC_1_SQRT_2)?)
+                let shape = (batch, n, self.cfg.layers.len(), self.cfg.per_layer_input);
+                let identity = embed.rows(&mut indices, &self.dev)?.to_dtype(dt)?.reshape(shape)?;
+                let context = self.linear(&x, proj)?.reshape(shape)?;
+                let factor = (self.cfg.hidden as f64).sqrt().recip();
+                let mini = dt == DType::F16 && self.mini_prompt(prompt, batch, n, readouts);
+                Some(self.layer_inputs(context, identity, w, factor, mini)?)
             } else {
                 None
             };
@@ -1646,36 +1866,57 @@ impl GemmaBackend {
         let mut rotations = Vec::new();
         // After the last KV producer, shared layers cannot change other tokens' keys or values.
         let (batch, tokens, _) = x.dims3()?;
-        // One causal sequence per chunk, with no right padding. The cache
-        // holds only producer layers. Later layers cannot affect future chunks.
-        let document = self.ops.is_omni()
-            && !prompt.two_way
-            && batch == 1
-            && readouts == [tokens - 1]
-            && (offset > 0 || cache_next);
+        // Two-way prompts use at most 4096 keys. Causal chunks also have a
+        // prefix, so bound their global score tiles separately below.
+        let mini = self.mini_prompt(prompt, batch, tokens, readouts);
+        // One causal sequence per chunk. Only producers populate the cache.
+        let omni = self.ops.is_omni() || mini;
+        let document = omni && !prompt.two_way && batch == 1 && readouts == [tokens - 1] && (offset > 0 || cache_next);
         let document_cache = document
             && media.is_none()
             && prompt.total_tokens > 2 * self.ops.prefill_chunk()
             && prompt.total_tokens <= Self::OMNI_DOCUMENT_LIMIT;
-        let collapse = self.ops.is_omni()
-            && (prompt.two_way || document)
+        // Once every K/V source has run, the remaining layers only update the
+        // selected query. They still attend to the full prompt at its original positions.
+        let collapse = ((omni && (prompt.two_way || document))
+            || (self.metal_readout == Some(MetalPath::NanoReadout)
+                && prompt.two_way
+                && batch == 1
+                && tokens <= self.cfg.sliding_window))
             && media.is_none()
             && (2..=Self::OMNI_LONG_LIMIT).contains(&tokens)
             && self.range.len() == self.cfg.layers.len();
         let last_kv = if collapse { self.cfg.layers.iter().rposition(|c| !c.shared_kv) } else { None };
-        // Share one [batch, 1, 1, keys] mask across all reduced sliding layers.
-        // When every live prefix fits the window, right padding alone suffices.
-        let window = self.cfg.sliding_window;
-        let last_window = if prompt.two_way && last_kv.is_some() && readouts.iter().any(|&last| last >= window) {
-            let mut rows = vec![f32::NEG_INFINITY; batch * tokens];
-            for (row, &last) in rows.chunks_exact_mut(tokens).zip(readouts) {
-                let end = last + 1;
-                row[end.saturating_sub(window)..end].fill(0.0);
+        let nano_mask = if self.metal_readout == Some(MetalPath::NanoReadout)
+            && collapse
+            && offset == 0
+            && prompt.padding.is_none()
+        {
+            let mut rows = vec![f32::NEG_INFINITY; tokens * tokens];
+            for (i, row) in rows.chunks_exact_mut(tokens).enumerate() {
+                row[..=i].fill(0.0);
             }
-            Some(Tensor::from_vec(rows, (batch, 1, 1, tokens), &self.dev)?)
+            Some(Tensor::from_vec(rows, (tokens, 1, tokens), &self.dev)?)
         } else {
             None
         };
+        let window = self.cfg.sliding_window;
+        let end = offset + tokens;
+        // Share one [batch, 1, 1, keys] mask across all reduced sliding layers.
+        // When every live prefix fits the window, right padding alone suffices.
+        let mini_readout = mini && x.dtype() == DType::F16;
+        let mut readout_kv = [None, None];
+        let last_window =
+            if !mini_readout && prompt.two_way && last_kv.is_some() && readouts.iter().any(|&last| last >= window) {
+                let mut rows = vec![f32::NEG_INFINITY; batch * tokens];
+                for (row, &last) in rows.chunks_exact_mut(tokens).zip(readouts) {
+                    let end = last + 1;
+                    row[end.saturating_sub(window)..end].fill(0.0);
+                }
+                Some(Tensor::from_vec(rows, (batch, 1, 1, tokens), &self.dev)?)
+            } else {
+                None
+            };
         let mut short_ple = None;
         let mut positions_ro = Vec::new();
 
@@ -1702,15 +1943,16 @@ impl GemmaBackend {
             }
             let reduced = !positions_ro.is_empty();
             let rotary = if reduced {
-                self.rotary(batch, c, 0, Some(&positions_ro), &mut rotations)?
+                self.rotary(batch, c, 0, Some(&positions_ro), &mut rotations, mini)?
             } else {
-                self.rotary(n, c, offset, positions, &mut rotations)?
+                self.rotary(n, c, offset, positions, &mut rotations, mini)?
             };
-            // VarLoop's final coda layer feeds only the decision at the last unpadded token.
-            // Keep K/V over the full prompt, including in the causal fallback.
-            let readout = self.chunk_long && i + 1 == self.cfg.layers.len();
+            // Mini's last KV producer and VarLoop's final coda need just
+            // the last query. Both must still project every key and value.
+            let last_query = mini && Some(i) == last_kv;
+            let readout = last_query || (self.chunk_long && i + 1 == self.cfg.layers.len());
             let first = if readout { n - 1 } else { 0 };
-            let normalize = |v: &Tensor| self.decoder_norm(v, Some(&l.input_norm), self.cfg.rms_eps);
+            let normalize = |v: &Tensor| self.block_norm(v, Some(&l.input_norm), mini);
             let [q, k, v] = match feedback {
                 Some(f) => f.qkv(&x, normalize)?,
                 None => {
@@ -1728,11 +1970,11 @@ impl GemmaBackend {
             .reshape((batch, n - first, c.heads, c.head_dim))?;
             drop(q);
             let query = if reduced {
-                self.rotate(&query.reshape((1, batch, c.heads, c.head_dim))?, Some(&l.q_norm), rotary, 0)?
+                self.rotate(&query.reshape((1, batch, c.heads, c.head_dim))?, Some(&l.q_norm), rotary, 0, mini)?
                     .reshape(query.shape())?
             } else {
                 self.compact_blocks(query, 1024, |part, start| {
-                    self.rotate(part, Some(&l.q_norm), rotary, first + start)
+                    self.rotate(part, Some(&l.q_norm), rotary, first + start, mini)
                 })?
             };
             // From the third chunk onward concatenation would repeatedly copy past rows.
@@ -1749,8 +1991,8 @@ impl GemmaBackend {
                 };
                 #[cfg(feature = "cuda")]
                 drop(shared);
-                let key = self.rotate(&key, l.k_norm.as_ref(), rotary, 0)?;
-                let value = self.decoder_norm(&value, None, self.cfg.rms_eps)?;
+                let key = self.rotate(&key, l.k_norm.as_ref(), rotary, 0, mini)?;
+                let value = self.block_norm(&value, None, mini)?;
                 if global_cache {
                     Kv::append_document(&mut cache[i], &key, &value, offset, prompt.total_tokens)?
                 } else if let Some(past) = &cache[i] {
@@ -1764,18 +2006,34 @@ impl GemmaBackend {
                 }
             };
             drop((k, v));
+            // The final producer has already appended its global KV. Nothing
+            // consumes the hidden state of an intermediate Mini chunk.
+            if last_query && global_cache && cache_next {
+                gates.checkpoint()?;
+                return Ok(x.narrow(1, first, 1)?);
+            }
             let kv = match workset {
                 Some(w) => w.update(i, &query, kv, feedback)?,
                 None => kv,
             };
-            let padding = if reduced && c.sliding { last_window.as_ref().or(mask.padding) } else { mask.padding };
-            let mask = AttentionMask { positions, padding, last_only: reduced, ..mask };
+            let last_only = reduced || last_query;
+            let padding = if last_only && c.sliding { last_window.as_ref().or(mask.padding) } else { mask.padding };
+            let mask = AttentionMask { positions, padding, last_only, ..mask };
             if readout && n > 1 {
                 // A narrow view alone would keep the whole residual live through attention.
                 x = x.narrow(1, first, 1)?.force_contiguous()?;
             }
             let position = if reduced && document { offset + readouts[0] } else { offset + first };
-            let attended = self.attention(&query, &kv, c, position, &mask, &l.head_map)?;
+            let attended = if mini_readout && last_only {
+                ReadoutKv::attend(&mut readout_kv[usize::from(c.sliding)], &query, &kv, c, window)?
+            } else if mini && !last_only && (c.sliding || end <= Self::OMNI_DOCUMENT_LIMIT) {
+                let span = if c.sliding { Some(window) } else { (!prompt.two_way).then_some(end) };
+                Self::mini_attention(&query, &kv, offset, span)?
+            } else if let Some(mask) = nano_mask.as_ref().filter(|_| !reduced && c.kv_heads == 1 && c.heads == 8) {
+                Self::nano_attention(&query, &kv, c.sliding, mask)?
+            } else {
+                self.attention(&query, &kv, c, position, &mask, &l.head_map)?
+            };
             drop(query);
             if c.shared_kv || !cache_next {
                 cache[i] = None;
@@ -1808,19 +2066,23 @@ impl GemmaBackend {
                     shape[1] = 1;
                     Ok(t.flatten(0, 1)?.index_select(&indices, 0)?.reshape(shape)?)
                 };
-                x = select(&x)?;
-                short_ple = ple.map(select).transpose()?;
                 positions_ro.extend(readouts.iter().map(|&p| (offset + p) as u32));
                 rotations.clear();
-                select(&attended)?
+                short_ple = ple.map(select).transpose()?;
+                if last_query {
+                    attended
+                } else {
+                    x = select(&x)?;
+                    select(&attended)?
+                }
             } else {
                 attended
             };
             let attn = self.project(&attended, &l.o, &update, Projection::O, None)?;
             drop(attended);
-            x = (x + self.decoder_norm(&attn, Some(&l.post_attn_norm), self.cfg.rms_eps)?)?;
+            x = self.residual(&x, &attn, &l.post_attn_norm, mini)?;
             drop(attn);
-            x = self.finish_layer(x, i, &update, feedback, short_ple.as_ref().or(ple))?;
+            x = self.finish_layer(x, i, &update, feedback, short_ple.as_ref().or(ple), mini)?;
             gates.checkpoint()?;
             Ok(x)
         };
@@ -2129,6 +2391,14 @@ impl GemmaBackend {
         }
         Ok(output)
     }
+    fn encoder_dtype(&self) -> DType {
+        if self.dev.is_metal() || self.precision == Precision::F32 {
+            DType::F32
+        } else {
+            DType::BF16
+        }
+    }
+
     fn begin_media_on(&mut self, media: &basal_core::media::ProcessedMedia, gates: &mut StageGates<'_>) -> Result<()> {
         gates.switch_to(0)?;
         let encoders = self.weights.get().encoders.as_ref().context("media encoders not enabled")?;
@@ -2141,13 +2411,8 @@ impl GemmaBackend {
             ensure!(values.iter().all(|v| v.is_finite()), "non-finite media features");
             // background work may stop or yield between encoder blocks; online classes keep one checkpoint per item
             let mut between_blocks = || gates.background_checkpoint();
-            let features = encoders.encode(
-                item,
-                if self.precision == Precision::F16 { DType::BF16 } else { self.precision.compute() },
-                &self.dev,
-                self.attention_dtype,
-                &mut between_blocks,
-            )?;
+            let features =
+                encoders.encode(item, self.encoder_dtype(), &self.dev, self.attention_dtype, &mut between_blocks)?;
             encoded.push((item.kind(), features));
             gates.checkpoint()?;
         }
@@ -2419,19 +2684,30 @@ impl Backend for GemmaBackend {
         gates.end(result)
     }
     fn describe(&self) -> Value {
-        let mut description = json!({"backend":"cuda", "device": self.device, "architecture":if self.cfg.unified {"gemma4_unified"} else {"gemma4"},
+        let metal = self.dev.is_metal();
+        let mut description = json!({"backend":if metal {"metal"} else {"cuda"}, "device": self.device, "architecture":if self.cfg.unified {"gemma4_unified"} else {"gemma4"},
             "precision":format!("{:?}",self.precision), "attention_products":format!("{:?}",self.attention_dtype),
             "fused_weighted_norm":self.optimized(), "fused_rope":self.optimized(),
             "fused_value_norm":self.optimized(), "fused_gelu_mul":self.optimized(),
             "fused_layer_scale":self.optimized(), "text_padding_multiple":if self.optimized() {8} else {32},
             "chunk_kv_retention":if self.discard_unused_kv() {"continuation chunks only"} else {"original"},
-            "attention_accumulation":"F32", "softmax":"F32 with positional masks on CUDA", "query_tile_max":QUERY_TILE,
+            "attention_accumulation":"F32", "softmax":if metal {"F32 with dense masks on Metal"} else {"F32 with positional masks on CUDA"}, "query_tile_max":QUERY_TILE,
             "score_workspace_mib":self.ops.score_mib(), "long_attention":"unique GQA K/V", "prefill_chunk":self.ops.prefill_chunk(),
             "short_attention_batch":if self.optimized() {32} else {1}, "text_bucket_tokens":32,
             "text_batch_max":32, "text_batch_tokens_max":8192,
-            "gemm":"covered invariant table shapes share a GEMM; otherwise fixed per-prompt GEMMs",
+            "gemm":if metal {"Candle Metal"} else {"covered invariant table shapes share a GEMM; otherwise fixed per-prompt GEMMs"},
             "readout":"FP32 code rows, final logit softcap", "state_cache":false,
-            "encoder_weights":"BF16", "encoder_compute":if self.precision==Precision::F32 {"F32"} else {"BF16"}});
+            "encoder_weights":if metal {"F32"} else {"BF16"}, "encoder_compute":format!("{:?}",self.encoder_dtype())});
+        if let Some(path) = self.metal_readout {
+            description["metal_path"] = json!(path.id());
+            if path == MetalPath::MiniReadout {
+                description["softmax"] = json!("F32 with positional masks on Mini tiles, dense masks on fallback");
+                if self.precision == Precision::F16 {
+                    description["gemm"] = json!("Candle Metal with Mini Steel projection tiles");
+                    description["attention_products"] = json!("F16 on Mini tiles and last query, F32 on fallback");
+                }
+            }
+        }
         if let Some(limits) = self.two_way {
             description["two_way"] = json!({"max_prompt":limits.max_prompt,"max_record":limits.max_record,
                 "global_attention":"whole prompt excluding padding", "sliding_attention":"causal text",
@@ -2448,24 +2724,14 @@ impl Backend for GemmaBackend {
             description["gemm"] = json!("native E4M3 MMA for dense row FP8 projections");
         }
         #[cfg(feature = "cuda")]
-        {
-            // Every U1 layer keeps attention on CUDA. Its three MLP projections move together.
-            let mut fused = false;
-            let mut host_mlp = Vec::new();
-            for (i, layer) in self.range.clone().zip(&self.weights.get().layers) {
-                if let packed::Matrix::U1 { fused: mode, .. } = &layer.q {
-                    fused |= mode.is_some();
-                    if matches!(&layer.gate, packed::Matrix::Dense(w) if w.device().is_cpu()) {
-                        host_mlp.push(i);
-                    }
-                }
-            }
-            if fused {
-                description["u1_gemm"] = json!("fused");
-            }
-            if !host_mlp.is_empty() {
-                description["u1_host_mlp_layers"] = json!(host_mlp);
-            }
+        if self.weights.get().layers.iter().any(|l| matches!(l.q, packed::Matrix::U1 { fused: Some(_), .. })) {
+            description["u1_gemm"] = json!("fused");
+        }
+        if metal && self.chunk_long {
+            description["u1_gemm"] = json!("dense");
+        }
+        if !self.weights.get().u1_host_mlp_layers.is_empty() {
+            description["u1_host_mlp_layers"] = json!(self.weights.get().u1_host_mlp_layers);
         }
         if let Some(vl) = &self.weights.get().varloop {
             description["architecture"] = json!(if self.cfg.unified { "gemma4_unified_text" } else { "gemma4_text" });
@@ -2537,6 +2803,7 @@ impl Backend for GemmaBackend {
             precision: self.precision,
             attention_dtype: self.attention_dtype,
             ops: self.ops,
+            metal_readout: self.metal_readout,
             readout: self.readout,
             gate: None,
             stop: None,
@@ -2622,7 +2889,7 @@ impl Backend for GemmaBackend {
             let Some(encoders) = self.weights.get().encoders.as_ref() else {
                 return DeviceWorkBound::Unknown("media encoders are not loaded on this model".into());
             };
-            let dt = if self.precision == Precision::F16 { DType::BF16 } else { self.precision.compute() };
+            let dt = self.encoder_dtype();
             let dims = crate::gemma_encoders::EncoderDims {
                 d: Self::bytes(dt),
                 ea: Self::bytes(self.attention_dtype),

@@ -41,7 +41,7 @@ impl Table {
 
     pub(super) fn rows(&self, ids: &[u32], dev: &Device) -> Result<Tensor> {
         ensure!(!ids.is_empty() && ids.iter().all(|&id| (id as usize) < self.vocab), "Gemma table row out of range");
-        ensure!(ids.len() <= i32::MAX as usize / self.width, "Gemma table lookup exceeds CUDA indexing range");
+        ensure!(ids.len() <= i32::MAX as usize / self.width, "Gemma table lookup exceeds device indexing range");
         let stride = self.width * 2;
         let tile = TILE_BYTES / stride;
         let mut buffer = vec![0; tile.min(ids.len()) * stride];

@@ -137,14 +137,14 @@ wejścia JSONL. [Batch API](docs/BATCHES.md#zmiana-wersji-planera) nadal używa 
 | Basal 3.0 Mini i Max | Bielik z odczytem dwukierunkowym. [Wybór modelu i kalibracja](docs/UPSTREAM_3.0.md) |
 | Basal Omni 2.0 Nano, Mini Preview, Mini i Max | Gemma 4 i Unified z odczytem dwukierunkowym. [Konfiguracja](docs/UPSTREAM_3.0.md) |
 | Basal Cortex 1.0 Max, Edge, Expert, Expert Edge, Ultra, Ultra Edge i Ultra Compact | [VarLoop z 1–4 przebiegami i LoopCD](docs/UPSTREAM_3.0.md#sterowanie-varloop), eksperci MoE i wagi U1. [Wymagania i ograniczenia](docs/UPSTREAM_3.0.md) |
-| Basal Cortex 1.0 Max Compact i Expert Compact | [Uruchomienie](docs/UPSTREAM_3.0.md#max-compact-i-expert-compact) na jednej karcie CUDA z BF16. Tylko tekst. Porównania z upstream BF16 dla [Max](reports/upstream-306-2026-12-14/README.md) i [Expert](reports/compact-numerics-2026-12-14/README.md). |
-| `Remek/basal-omni-pico` (0.8B), alias `pico` | tekstowy Qwen3.5; CUDA RTX 4060: decyzje zgodne z upstream FP32 w zbadanych zestawach; Metal niepotwierdzony; [użycie i ograniczenia](docs/PICO.md), [zgodność](reports/pico-rtx4060-2026-10-26/README.md), [wydajność v2 i różnice BF16](reports/pico-speed-rtx4060-2026-10-26/README.md), [C1 5k w v3](reports/pico-long-c1-rtx4060-2026-10-26/README.md) |
+| Basal Cortex 1.0 Max Compact i Expert Compact | [Uruchomienie](docs/UPSTREAM_3.0.md#max-compact-i-expert-compact) na jednym GPU z BF16 (CUDA lub Metal). Tylko tekst. Porównania z upstream BF16 dla [Max](reports/upstream-306-2026-12-14/README.md) i [Expert](reports/compact-numerics-2026-12-14/README.md). |
+| `Remek/basal-omni-pico` (0.8B), alias `pico` | tekstowy Qwen3.5; CUDA RTX 4060: decyzje zgodne z upstream FP32 w zbadanych zestawach; [Metal M1 Pro, 56/56 zgodnych decyzji w FP32](reports/metal-m1-pr44-2026-12-21/README.md); [użycie i ograniczenia](docs/PICO.md), [zgodność](reports/pico-rtx4060-2026-10-26/README.md), [wydajność v2 i różnice BF16](reports/pico-speed-rtx4060-2026-10-26/README.md), [C1 5k w v3](reports/pico-long-c1-rtx4060-2026-10-26/README.md) |
 | `Remek/basal-1.5-max` (11B), rewizja `be1b5ee7` | CUDA, Metal ([M2 Max](reports/metal-m2-max-1.5/README.md), [M1 Pro](reports/metal-m1-pro-1.5/README.md)) |
 | `Remek/basal-1.5-4.5B`, rewizja `784a683b` | CUDA ([zgodność](reports/compat-1.5-small/README.md), [wydajność](reports/perf-1.5-small/README.md)), Metal ([M2 Max](reports/metal-m2-max-1.5/README.md), [M1 Pro](reports/metal-m1-pro-1.5/README.md)) |
 | `Remek/basal-1.5-mini` (1.5B), rewizja `1978d070` | CUDA ([zgodność](reports/compat-1.5-small/README.md), [wydajność](reports/perf-1.5-small/README.md)), Metal ([M2 Max](reports/metal-m2-max-1.5/README.md), [M1 Pro](reports/metal-m1-pro-1.5/README.md)) |
 | `Remek/basal-1.0-4.5B`, rewizja `b9528804` | CUDA, Metal ([M1 Pro](reports/metal-m1-pro/README.md)) |
 | basal-2.0 mini / 4.5B / max, podstawowe BF16 | format 2, CUDA H100 i Metal M2 Max; Intel mini/4.5B, max niepotwierdzony; [wyniki i ograniczenia](reports/upstream-2.0-final-2026-10-14/README.md); [kontrakt i aliasy](docs/UPSTREAM_2.0.md) |
-| basal-omni mini / max, podstawowe BF16 | natywne Gemma 4 / Unified, CUDA; [realne media, kontekst i wydajność](reports/upstream-2.0-final-2026-10-14/README.md); [obraz i audio](docs/OMNI.md) |
+| basal-omni mini / max, podstawowe BF16 | natywne Gemma 4 / Unified, CUDA i Metal; [realne media, kontekst i wydajność](reports/upstream-2.0-final-2026-10-14/README.md); [obraz i audio](docs/OMNI.md) |
 
 [Pico v4 na RTX 4060](reports/pico-parallel-rtx4060-2026-10-26/README.md):
 C1/5080 tokenów 536,42 ms wobec 553,58 ms eager upstream w ABBA.
@@ -306,6 +306,33 @@ nie zależy od tego, z czym trafi do partii (bitowo te same logity
 pojedynczo, w partii i pod obciążeniem HTTP).
 
 ### Apple Silicon
+
+[Uruchamianie nowych modeli na Metal](docs/UPSTREAM_3.0.md#apple-silicon)
+obejmuje Bielika 3.0, Omni i Cortex. Obsługa Gemmy na Macu jest eksperymentalna.
+Na M1 Pro sprawdziliśmy [krótkie wejścia tekstowe w Omni 2.0 Nano i Pico](reports/metal-m1-pr44-2026-12-21/README.md)
+i czas odpowiedzi przy 64–512 tokenach. [Pierwszy pomiar](reports/metal-fast-2026-12-21/README.md)
+obejmuje odczyt Nano i rekurencję Pico. [Drugi pomiar](reports/metal-second-2026-12-21/README.md)
+obejmuje też współdzielenie prefiksu przez cztery pytania w Pico.
+[Porównanie obu Mini](reports/metal-mini-2026-12-21/README.md)
+obejmuje eksport Omni 2.0 Mini BF16 i czasy odpowiedzi Bielika 3.0 Mini FP16.
+W [kolejnej serii bez kwantyzacji](reports/metal-mini-norm-2026-12-21/README.md)
+Omni Mini skrócił medianę czasu odpowiedzi o 15–21% dla sprawdzonych
+tekstów o długości 64–512 tokenów. W tej serii obliczenia Bielika
+pozostały bez zmian.
+Na [pełnych wagach obu modeli](reports/metal-mini-full-2026-12-21/README.md)
+sprawdziliśmy też FP16 i BF16 w Omni po przekroczeniu 512 tokenów
+oraz wpływ SDPA na czas odpowiedzi Bielika.
+[Porównanie z Edge i MLX na M1 Pro](reports/metal-context-2026-12-21/README.md)
+obejmuje 53 długości dla Omni i 14 dla Bielika. Czasy Bielika dotyczą
+wersji SDPA v3. W obecnej wersji `bielik-sdpa.v4` zmieniły się obliczenia
+wsadowe.
+W [pomiarze krótkich wejść Omni Mini FP16](reports/metal-mini-short-2026-12-26/README.md)
+wariant Clamp miał krótszą medianę czasu niż upstream Edge na 51 z 52
+długości od 62 do 512 tokenów. Mediana przyspieszenia wyniosła 1,042×. Przy 62 tokenach
+Edge był szybszy o 0,064 ms. Wersja z automatycznym powrotem do Steel
+nie ma osobnego pomiaru.
+
+Poniższe pomiary dotyczą starszych modeli.
 
 Apple Silicon (Metal), pojedyncza decyzja (mediana, metodyka basal-bench)
 wobec upstream v1.5.0 z MLX: ścieżka serwowana (bf16) i ten sam backend w
@@ -872,7 +899,7 @@ Nie łącz jej z losowaniem. Bez uwierzytelniania wszyscy klienci współdzielą
 | `strict_calibration` | `false` | Przy niedopasowanej kalibracji wartość `true` blokuje start. Domyślnie silnik ostrzega i zachowuje tylko temperatury. |
 | `auto_tau`, `auto_band` | `0.6`, `[0.2, 0.8]` | progi drugiego porządku przy `orders: auto`; wszystkie liczby muszą być skończone i w `[0,1]`, LO ≤ HI, dokładnie dwie granice |
 | `gemm_table` | `auto` | tabela algorytmów cuBLASLt (opis niżej); `pinned` albo `sha256:<digest>`: tryb odtwarzalny, tylko tabela przypięta przez profil modelu albo wskazana digestem, jej brak to błąd; `none`: Llama dobiera algorytmy przy pierwszym użyciu, Gemma wykonuje osobne GEMM dla promptów; albo ścieżka tabeli |
-| `dtype` | `auto` | Llama i Omni 2.0 Nano wybierają `f16`, podobnie Omni mini/max/1.1 max na RTX 6000 Ada oraz Omni Ultra na H100 PCIe. Pozostałe Gemmy wybierają `bf16`. Jawne `f16`, `bf16` lub `f32` mają pierwszeństwo, o ile model je obsługuje. Max Compact i Expert Compact przyjmują tylko `auto` lub `bf16`. |
+| `dtype` | `auto` | Llama i Omni 2.0 Nano wybierają `f16`, podobnie Omni mini/max/1.1 max na RTX 6000 Ada oraz Omni Ultra na H100 PCIe. Tekstowy Omni 2.0 Mini na [M1 Pro z tabelami na hoście](docs/UPSTREAM_3.0.md#apple-silicon) wybiera `f16` przy jawnym `--table-offload on` i pozostałych ustawieniach domyślnych. Pozostałe Gemmy wybierają `bf16`. Jawne `f16`, `bf16` lub `f32` mają pierwszeństwo, o ile model je obsługuje. Max Compact i Expert Compact przyjmują tylko `auto` lub `bf16`. |
 | `inference_mode` | `auto` | dobór attention; `accurate`: pierwotne attention Llamy lub iloczyny FP32 Gemmy; `balanced`: CUDA Llama f16, softmax i akumulacja f32, prawdopodobieństwa hi/lo |
 | `quantization` | `none` | Dodatkowa kwantyzacja projekcji Llamy na CUDA z `dtype` f16. `q8_0` używa wag 8-bitowych, eksperymentalne `q4_k` wag 4-bitowych przy K podzielnym przez 256. Omni i Cortex wymagają `none`, również dla checkpointów [U1](docs/U1.md). |
 | `device` | 0 | GPU modelu: indeks urządzenia CUDA widoczny dla procesu; modele z tym samym `device` dzielą GPU, z różnymi liczą jednocześnie; Metal i Intel: tylko 0 |

@@ -7,7 +7,7 @@ use basal_core::pack::Packed;
 use candle_core::{DType, Tensor};
 use serde_json::json;
 
-use super::{is_short, norm, Qwen35Backend, State, CHUNK, MAX_GROUP};
+use super::{norm, Qwen35Backend, State, CHUNK, MAX_GROUP};
 use crate::{Readout, StageGates};
 
 /// The prompt of every readout of a packed tree row: its ancestor-or-self tokens, which must have contiguous
@@ -82,9 +82,14 @@ impl Qwen35Backend {
             return 0;
         }
         let first = &prompts[0];
+        // Metal uses different reductions for short and long prompts. Never
+        // continue a branch from a prefix computed with a different policy.
+        if self.metal_recurrence && prompts.iter().any(|p| self.is_short(p.len()) != self.is_short(first.len())) {
+            return 0;
+        }
         let common =
             (0..first.len()).take_while(|&i| prompts.iter().all(|p| i + 1 < p.len() && p[i] == first[i])).count();
-        if self.arbitrary_prefix && prompts.iter().all(|p| is_short(p.len())) {
+        if self.arbitrary_prefix && prompts.iter().all(|p| self.is_short(p.len())) {
             common
         } else {
             common / self.chunk * self.chunk
@@ -96,7 +101,7 @@ impl Qwen35Backend {
         let mut states = self.fresh_states();
         if !prefix.is_empty() {
             gates.switch_to(0)?;
-            self.prefill(prefix, is_short(prompt_len), 0, &mut states, gates)?;
+            self.prefill(prefix, self.is_short(prompt_len), 0, &mut states, gates)?;
         }
         Ok(states)
     }
@@ -115,7 +120,7 @@ impl Qwen35Backend {
             ensure!(group.iter().all(|ids| self.valid_prompt(ids)), "invalid Qwen3.5 prompt");
             gates.switch_to(0)?;
             let mut states = vec![prefix.to_vec(); group.len()];
-            let short_contexts = group.iter().map(|p| is_short(p.len())).collect::<Vec<_>>();
+            let short_contexts = group.iter().map(|p| self.is_short(p.len())).collect::<Vec<_>>();
             let suffixes: Vec<_> = group.iter().map(|p| &p[common..]).collect();
             let hidden = self.prefill_many(&suffixes, &short_contexts, common, &mut states, gates)?;
             for (last, codes) in hidden.iter().zip(codes) {
@@ -140,7 +145,7 @@ impl Qwen35Backend {
             None => (0, self.fresh_states()),
         };
         ensure!(start < ids.len() && start % self.chunk == 0, "invalid Qwen3.5 prefix boundary");
-        let last = self.prefill(&ids[start..], is_short(ids.len()), start, &mut states, gates)?;
+        let last = self.prefill(&ids[start..], self.is_short(ids.len()), start, &mut states, gates)?;
         self.readout(&last, codes)
     }
 

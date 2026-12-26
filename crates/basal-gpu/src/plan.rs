@@ -244,10 +244,12 @@ impl BackendKind {
         }
     }
 
-    /// The backend of Gemma (Omni) models: CUDA only.
+    /// Gemma uses the Candle backends only.
     pub const fn gemma() -> Self {
         if cfg!(feature = "cuda") {
             Self::Cuda
+        } else if crate::METAL_BACKEND {
+            Self::Metal
         } else {
             Self::None
         }
@@ -692,9 +694,16 @@ impl ExecutionPolicy {
                 "family": "llama", "backend": backend.as_str(), "attention": attention.as_str(),
                 "device_default": {"rule": device_default.id(), "kernels": default_kernels},
             }),
-            Self::Gemma { stages } => json!({
-                "family": "gemma", "stages": stages.iter().map(GemmaStagePolicy::identity).collect::<Vec<_>>(),
-            }),
+            Self::Gemma { stages } => {
+                let mut policy = json!({
+                    "family": "gemma", "stages": stages.iter().map(GemmaStagePolicy::identity).collect::<Vec<_>>(),
+                });
+                // Preserve existing CUDA plan digests.
+                if crate::METAL_BACKEND {
+                    policy["backend"] = json!("metal");
+                }
+                policy
+            }
         }
     }
 }
@@ -855,6 +864,81 @@ impl std::error::Error for PlanError {
     }
 }
 
+/// Dedicated catalog profile for the measured Omni 2.0 Mini checkpoint.
+pub const METAL_OMNI_MINI: &str = "omni-2.0-mini-metal.v1";
+
+/// Catalog profile for the two-way Bielik 3.0 Mini checkpoint.
+pub const METAL_BIELIK_MINI: &str = "bielik-3.0-mini-metal.v1";
+
+/// Only these Metal paths change rounding relative to the original Candle graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MetalPath {
+    NanoReadout,
+    MiniReadout,
+    BielikAttention,
+    PicoRecurrence,
+}
+
+impl MetalPath {
+    fn select(profile: &str, arch: &Architecture, rule: &DispatchRule, o: &PlanOptions) -> Option<Self> {
+        if !crate::METAL_BACKEND
+            || !cfg!(target_arch = "aarch64")
+            || o.kernels != Kernels::Fused
+            || o.mode != InferenceMode::Auto
+            || o.reproducibility == Reproducibility::Pinned
+            || o.quantization != Quantization::None
+        {
+            return None;
+        }
+        match (arch, rule, o.precision) {
+            #[cfg(target_os = "macos")]
+            (Architecture::Llama(c), DispatchRule::LlamaV1 { .. }, Precision::F16)
+                if profile == METAL_BIELIK_MINI
+                    && (c.num_layers, c.hidden, c.intermediate) == (60, 2048, 11008)
+                    && (c.heads, c.kv_heads, c.head_dim) == (16, 2, 128)
+                    && !DiagnosticOverrides::process().att_present()
+                    && DiagnosticOverrides::process().att_sg().is_none()
+                    && crate::is_metal_m1_pro() =>
+            {
+                Some(Self::BielikAttention)
+            }
+            (Architecture::Gemma4(c), DispatchRule::GemmaTwoWayV1, Precision::Bf16 | Precision::F16)
+                if !c.text_only && !c.unified && c.moe.is_none() && c.sliding_window == 512 =>
+            {
+                match (c.hidden, c.layers.len()) {
+                    (1536, 35) => Some(Self::NanoReadout),
+                    (2560, 42)
+                        if profile == METAL_OMNI_MINI
+                            && (o.precision == Precision::Bf16 || crate::is_metal_m1_pro())
+                            && c.layers.iter().all(|l| l.heads == 8 && l.kv_heads == 2) =>
+                    {
+                        Some(Self::MiniReadout)
+                    }
+                    _ => None,
+                }
+            }
+            (Architecture::Qwen35(c), DispatchRule::Qwen35V4, Precision::F32)
+                if c.layers.len() == 24
+                    && c.linear_value_heads == 16
+                    && c.linear_key_dim == 128
+                    && c.linear_value_dim == 128 =>
+            {
+                Some(Self::PicoRecurrence)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::NanoReadout => "nano-last-token.v2",
+            Self::MiniReadout => "mini-last-token.v14",
+            Self::BielikAttention => "bielik-sdpa.v4",
+            Self::PicoRecurrence => "pico-deltanet.v3",
+        }
+    }
+}
+
 /// The frozen plan of one model instance. Invariants: the policy matches the family and stage count of the
 /// instance it was frozen for; with [`Reproducibility::Pinned`] the GEMM table is bundled or pinned by digest and
 /// a Llama GEMM fallback is [`GemmFallback::Refused`].
@@ -865,6 +949,7 @@ pub struct ResolvedExecutionPlan {
     rule: &'static str,
     options: PlanOptions,
     policy: ExecutionPolicy,
+    pub(crate) metal_path: Option<MetalPath>,
     gemm: GemmPolicy,
     overrides: DiagnosticOverrides,
     gpus: Value,
@@ -977,6 +1062,7 @@ impl ResolvedExecutionPlan {
             profile: profile.to_string(),
             kernel_set,
             rule: rule.id(),
+            metal_path: MetalPath::select(profile, arch, rule, &options),
             options,
             policy,
             gemm: GemmPolicy { table, fallback },
@@ -1031,6 +1117,13 @@ impl ResolvedExecutionPlan {
     /// Canonical JSON of every input of the plan's decisions (no paths: the GEMM table is named by digest).
     pub fn identity(&self) -> Value {
         let o = &self.options;
+        let mut policy = self.policy.identity();
+        if let Some(path) = self.metal_path {
+            policy["metal_path"] = json!(path.id());
+            if path == MetalPath::MiniReadout && o.precision == Precision::F16 {
+                policy["mini_tile_products"] = json!("f16_with_f32_accumulation");
+            }
+        }
         json!({
             "schema": PLAN_SCHEMA,
             "profile": self.profile,
@@ -1043,7 +1136,7 @@ impl ResolvedExecutionPlan {
             "quantization": o.quantization.as_str(),
             "reproducibility": match o.reproducibility { Reproducibility::Adaptive => "adaptive", Reproducibility::Pinned => "pinned" },
             "gpus": self.gpus,
-            "policy": self.policy.identity(),
+            "policy": policy,
             "gemm": {
                 "table": self.gemm.table.as_ref().map(|t| json!({"sha256": t.digest, "provenance": t.provenance.as_str()})),
                 "fallback": match self.gemm.fallback { GemmFallback::RuntimeTiming => "runtime_timing", GemmFallback::FixedPerPrompt => "fixed_per_prompt", GemmFallback::Batched => "batched", GemmFallback::Refused => "refused", GemmFallback::NotApplicable => "not_applicable" },

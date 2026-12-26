@@ -148,9 +148,14 @@ impl Qwen35Backend {
             let active = mixed_rows.len();
             let mixed = match &layer.mixer {
                 Mixer::Attention(w) => self.attention(w, input, &mut states[i], row)?,
-                Mixer::DeltaNet(w) => {
-                    self.delta(w, input, &mut states[i], projected.as_ref().map(|p| &p[active]), gates)?
-                }
+                Mixer::DeltaNet(w) => self.delta(
+                    w,
+                    input,
+                    &mut states[i],
+                    projected.as_ref().map(|p| &p[active]),
+                    self.metal_recurrence && row.short_context,
+                    gates,
+                )?,
             };
             mixed_rows.push(mixed);
         }
