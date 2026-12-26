@@ -86,6 +86,35 @@ fn mini_tile(dev: &candle_core::MetalDevice, aligned: bool) -> Option<ComputePip
     (*id == device.registry_id()).then(|| pair[usize::from(aligned)].clone())
 }
 
+// Keep the two tail kernels separate from the stock Steel specialization.
+// An incompatible loader or compiler must not disable the existing tiles.
+fn mini_tail(dev: &candle_core::MetalDevice, bm: usize) -> Option<ComputePipeline> {
+    use objc2_metal::MTLComputePipelineState;
+    use std::sync::OnceLock;
+
+    static TAIL: OnceLock<Option<(u64, [ComputePipeline; 2])>> = OnceLock::new();
+    let device = dev.device();
+    let (id, pair) = TAIL
+        .get_or_init(|| {
+            if std::env::var_os("CANDLE_METAL_ENABLE_FAST_MATH").is_some() {
+                return None;
+            }
+            let mut source = String::from(candle_metal_kernels::source::MLX_GEMM);
+            source.push('\n');
+            source.push_str(include_str!("mini_tail.metal"));
+            let lib = device.new_library_with_source(&source, None).ok()?;
+            let compile = |rows: usize| {
+                let f = lib.get_function(&format!("mini_tail_{rows}"), None).ok()?;
+                let p = device.new_compute_pipeline_state_with_function(&f).ok()?;
+                (p.as_ref().threadExecutionWidth() == 32 && p.max_total_threads_per_threadgroup() >= 2 * rows)
+                    .then_some(p)
+            };
+            Some((device.registry_id(), [compile(32)?, compile(64)?]))
+        })
+        .as_ref()?;
+    (*id == device.registry_id()).then(|| pair[usize::from(bm == 64)].clone())
+}
+
 struct GemmNt(GemmConfig, Option<ComputePipeline>);
 
 impl CustomOp2 for GemmNt {
@@ -172,18 +201,27 @@ pub fn gemm_nt(x: &Tensor, w: &Tensor, cfg: GemmConfig) -> Result<Tensor> {
 /// together to reuse a weight tile when there is a partial 64-row group.
 pub(crate) fn mini_projection(x: &Tensor, w: &Tensor) -> Result<Tensor> {
     let (m, k) = x.dims2()?;
-    if !(1..=32).contains(&(m % 64)) {
+    let short = (1..=32).contains(&(m % 64));
+    let sw = m.div_ceil(32).next_power_of_two().ilog2().min(3) as i32;
+    let cfg = if short {
+        // Limit the group to four row tiles for the Mini down projection.
+        GemmConfig::new((32, 32, 32, 1, 2), if k == 10240 { sw.min(2) } else { sw })
+    } else {
         // On M1 Pro, three 64-row tiles ran faster without pairing.
         let pair = m >= 128 && m.div_ceil(64) != 3;
-        return gemm_nt(x, w, GemmConfig::new((64, 32, 32, 2, 2), i32::from(pair)));
-    }
-    let sw = m.div_ceil(32).next_power_of_two().ilog2().min(3) as i32;
+        GemmConfig::new((64, 32, 32, 2, 2), i32::from(pair))
+    };
     if m <= 512 && x.dtype() == DType::F16 && k.is_multiple_of(32) && w.dim(0)?.is_multiple_of(32) {
-        if let Some(p) = mini_tile(x.device().as_metal_device()?, m.is_multiple_of(32)) {
-            // Limit the group to four row tiles for the Mini down projection.
-            let cfg = GemmConfig::new((32, 32, 32, 1, 2), if k == 10240 { sw.min(2) } else { sw });
+        let dev = x.device().as_metal_device()?;
+        // Only M may have a partial tile. Use the measured range of the two loaders.
+        let tail = (32..=256).contains(&m) && !m.is_multiple_of(cfg.bm);
+        let pipeline = if tail { mini_tail(dev, cfg.bm) } else { None };
+        if let Some(p) = pipeline.or_else(|| if short { mini_tile(dev, m.is_multiple_of(32)) } else { None }) {
             return x.apply_op2_no_bwd(w, &GemmNt(cfg, Some(p)));
         }
     }
-    gemm_nt(x, w, GemmConfig::new((32, 64, 16, 1, 2), sw))
+    if short {
+        return gemm_nt(x, w, GemmConfig::new((32, 64, 16, 1, 2), sw));
+    }
+    gemm_nt(x, w, cfg)
 }
